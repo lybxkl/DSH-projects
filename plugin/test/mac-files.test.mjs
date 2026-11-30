@@ -8,6 +8,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, utimesSync, rmSync,
 import { tmpdir, homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { zstdCompressSync } from 'node:zlib'
 import { MacReader, MacReaderClient, maskSecrets } from '../lib/mac-reader.mjs'
 import { MacFiles, macFilesMode } from '../lib/mac-files.js'
 import { DeviceGateway } from '../lib/device-gateway.js'
@@ -172,6 +173,29 @@ test('a search finds files by content, by name and by time, newest first, and sh
   assert.deepEqual([single.totalFiles, single.files.length, single.complete], [1, 1, true])
   assert.deepEqual((await search({ path: 'b/image.bin', query: 'hello world' })).files, [])
   assert.deepEqual((await search({ path: 'b', query: 'hello world' })).files, [])
+})
+
+test('dsh v4 zstd sessions can be searched and read with decompressed offsets and the same secret masking', async t => {
+  const { base, put } = folder(t, 'mira-reader-zstd-'), root = join(base, 'records'), path = join('a', 'session.v4.jsonl.zstd')
+  const middle = Math.floor(SESSION.length / 2)
+  put('records/' + path, Buffer.concat([zstdCompressSync(SESSION.slice(0, middle)), zstdCompressSync(SESSION.slice(middle))]))
+  const reader = new MacReader({ roots: [{ name: 'records', label: 'DSH 会话', path: root }], maxRequests: 100_000 })
+  const found = await reader.handle('search', { root: 'records', path: 'a', query: 'hello world' })
+  assert.deepEqual(found.files.map(file => file.path), [path])
+  const [hit] = found.files[0].hits
+  assert.match(hit.snippet, /Hello World，这是回复/)
+  assert.ok(hit.snippet.includes(MARK) && !SECRET_PARTS.some(part => hit.snippet.includes(part)), hit.snippet)
+  const read = await reader.handle('read', { root: 'records', path, offset: hit.offset, max_bytes: 500 })
+  assert.ok(read.text.startsWith('Hello World，这是回复'))
+  assert.equal(read.size, Buffer.byteLength(SESSION))
+  assert.ok(!SECRET_PARTS.some(part => read.text.includes(part)))
+  const named = await reader.handle('search', { root: 'records', path, query: 'api_key' })
+  assert.ok(named.files[0].hits[0].snippet.includes('api_key') && named.files[0].hits[0].snippet.includes(MARK))
+  for (const query of [SECRET, SECRET.slice(4, 12), KEY, 'abcdefghijklmnop'])
+    assert.deepEqual((await reader.handle('search', { root: 'records', path, query })).files, [], query)
+  const broken = join('a', 'broken.jsonl.zstd')
+  put('records/' + broken, Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('broken')]))
+  await refused(reader.handle('read', { root: 'records', path: broken }), /损坏的 zstd/)
 })
 
 test('a read gives a stretch of text and where to carry on; keys and embedded data never come out, wherever it starts', async t => {

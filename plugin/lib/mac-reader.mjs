@@ -6,13 +6,17 @@
  * Nothing is written, nothing is run. Node built-ins only.
  */
 import { appendFileSync, realpathSync, renameSync, statSync } from 'node:fs'
-import { open, readdir, realpath, stat } from 'node:fs/promises'
+import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
 
 export const READER_OPS = ['roots', 'list', 'search', 'read']
 const ROOT_NAME = /^[a-z][a-z0-9-]{0,31}$/
 const CHUNK = 1024 * 1024
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+const MAX_ZSTD_PACKED = 64 * 1024 * 1024
+const MAX_ZSTD_TEXT = 128 * 1024 * 1024
 const SNIPPET_BEFORE = 100, SNIPPET_AFTER = 220
 /** How much text on each side of what is returned is also checked for keys (and never returned). */
 const PAD = 600
@@ -101,6 +105,63 @@ function decode(bytes) {
   let start = 0
   while (start < Math.min(3, bytes.length) && (bytes[start] & 0xc0) === 0x80) start++
   return new TextDecoder().decode(bytes.subarray(start, bytes.length - brokenTail(bytes)))
+}
+
+/** One zstd frame's byte length, so concatenated DSH frames can be decompressed independently. */
+function zstdFrameSize(bytes, start) {
+  if (start + 4 > bytes.length) throw fail('这是损坏的 zstd 文件，读不了')
+  const magic = bytes.readUInt32LE(start)
+  if ((magic & 0xfffffff0) === 0x184d2a50) {
+    if (start + 8 > bytes.length) throw fail('这是损坏的 zstd 文件，读不了')
+    return 8 + bytes.readUInt32LE(start + 4)
+  }
+  if (magic !== 0xfd2fb528) throw fail('这是损坏的 zstd 文件，读不了')
+  let at = start + 4
+  const descriptor = bytes[at++], single = Boolean(descriptor & 0x20), checksum = Boolean(descriptor & 0x04)
+  const dictionarySize = [0, 1, 2, 4][descriptor & 3], contentFlag = descriptor >> 6
+  const contentSize = contentFlag === 0 ? (single ? 1 : 0) : [0, 2, 4, 8][contentFlag]
+  at += (single ? 0 : 1) + dictionarySize + contentSize
+  for (;;) {
+    if (at + 3 > bytes.length) throw fail('这是损坏的 zstd 文件，读不了')
+    const header = bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16)
+    at += 3
+    const last = header & 1, type = (header >> 1) & 3, size = header >>> 3
+    if (type === 3) throw fail('这是损坏的 zstd 文件，读不了')
+    at += type === 1 ? 1 : size
+    if (at > bytes.length) throw fail('这是损坏的 zstd 文件，读不了')
+    if (last) break
+  }
+  if (checksum) at += 4
+  if (at > bytes.length) throw fail('这是损坏的 zstd 文件，读不了')
+  return at - start
+}
+
+/** DSH v4 stores transcripts as concatenated zstd frames; offsets after this point are decompressed byte offsets. */
+async function zstdText(file) {
+  const handle = await open(file, 'r')
+  try {
+    const magic = Buffer.alloc(4)
+    const { bytesRead } = await handle.read(magic, 0, magic.length, 0)
+    if (bytesRead < magic.length || !magic.equals(ZSTD_MAGIC)) return null
+    if ((await handle.stat()).size > MAX_ZSTD_PACKED) throw fail('压缩会话文件太大，读不了')
+  } finally { await handle.close() }
+  const packed = await readFile(file), chunks = []
+  let size = 0, offset = 0
+  try {
+    while (offset < packed.length) {
+      const length = zstdFrameSize(packed, offset), frame = packed.subarray(offset, offset + length)
+      offset += length
+      if ((frame.readUInt32LE(0) & 0xfffffff0) === 0x184d2a50) continue
+      const plain = zstdDecompressSync(frame)
+      size += plain.length
+      if (size > MAX_ZSTD_TEXT) throw fail('解压后的会话文件太大，读不了')
+      chunks.push(plain)
+    }
+  } catch (error) {
+    if (error.expected) throw error
+    throw fail('这是损坏的 zstd 文件，读不了')
+  }
+  return Buffer.concat(chunks, size)
 }
 
 /**
@@ -300,7 +361,28 @@ export class MacReader {
    * Up to three places in one file where `needle` occurs (letters match in either case), each with a snippet.
    * A place inside a key or inside embedded data is not reported at all, so a search cannot be used to guess a key.
    */
+  async scanBuffer(buffer, needle, stopAt) {
+    const key = Buffer.from(needle, 'utf8'), anyCase = /[a-z]/i.test(needle)
+    const hay = buffer.toString('latin1'), target = key.toString('latin1')
+    const loweredHay = anyCase ? hay.toLowerCase() : null, loweredTarget = anyCase ? target.toLowerCase() : null
+    const hits = []
+    let from = 0, tried = -Infinity, partial = false
+    while (hits.length < 3) {
+      if (this.now() > stopAt) { partial = true;break }
+      const found = (loweredHay ?? hay).indexOf(loweredTarget ?? target, from)
+      if (found < 0) break
+      from = found + target.length
+      if (found - tried <= SNIPPET_AFTER) continue
+      tried = found
+      const snippet = await this.snippet(buffer, found, key.length)
+      if (snippet) hits.push({ offset: found, snippet })
+    }
+    return { hits, partial }
+  }
+
   async scan(file, needle, stopAt) {
+    const packed = await zstdText(file)
+    if (packed) return this.scanBuffer(packed, needle, stopAt)
     const key = Buffer.from(needle, 'utf8'), anyCase = /[a-z]/i.test(needle)
     const lowered = anyCase ? key.toString('latin1').toLowerCase() : null
     const handle = await open(file, 'r'), hits = []
@@ -339,7 +421,11 @@ export class MacReader {
   /** The text around one place, secrets masked; null when the place itself lies in a key or in embedded data. */
   async snippet(handle, offset, length) {
     const from = Math.max(0, offset - SNIPPET_BEFORE - PAD), bytes = Buffer.allocUnsafe(offset - from + length + SNIPPET_AFTER + PAD)
-    const { bytesRead } = await handle.read(bytes, 0, bytes.length, from)
+    let bytesRead
+    if (Buffer.isBuffer(handle)) {
+      bytes.set(handle.subarray(from, from + bytes.length))
+      bytesRead = Math.min(bytes.length, Math.max(0, handle.length - from))
+    } else bytesRead = (await handle.read(bytes, 0, bytes.length, from)).bytesRead
     // Extra text on both sides is looked at, not shown: a key that starts before the snippet is still recognised.
     const cut = at => Math.min(Math.max(at - from, 0), bytesRead)
     const part = (start, end) => decode(bytes.subarray(cut(start), cut(end)))
@@ -356,11 +442,22 @@ export class MacReader {
     if (!given(path)) throw fail('read 需要 path')
     const at = await this.locate(root, path)
     if (!at.stat.isFile()) throw fail('这不是文件；目录用 list 看')
-    const size = at.stat.size, start = offset ?? 0
+    const packed = await zstdText(at.real)
+    const size = packed ? packed.length : at.stat.size, start = offset ?? 0
     if (!Number.isInteger(start) || start < 0 || start > size) throw fail(`offset 要在 0 到 ${size} 之间`)
     // Some text before and after the stretch is looked at, not returned: a key that starts before the offset or ends
     // after the cut is still recognised, so reading from the middle of a key shows nothing of it.
     const lead = Math.min(start, PAD)
+    if (packed) {
+      const raw = packed.subarray(start - lead, Math.min(packed.length, start + CHUNK)), bytesRead = raw.length
+      const window = raw.subarray(Math.min(lead, bytesRead), bytesRead)
+      if (window.subarray(0, 4096).includes(0)) throw fail('这不是文本文件，读不了')
+      const { bytes, consumed } = squeeze(window, whole(maxBytes, 12_000, 500, 30_000), start + window.length >= size)
+      const head = decode(raw.subarray(0, Math.min(lead, bytesRead))), body = decode(bytes)
+      const text = head + body + decode(window.subarray(consumed, consumed + PAD))
+      const nextOffset = start + consumed
+      return { root, path: at.rel, size, mtime: iso(at.stat.mtimeMs), offset: start, nextOffset, eof: nextOffset >= size, text: shown(text, hidden(text), head.length, head.length + body.length) }
+    }
     const handle = await open(at.real, 'r')
     try {
       const raw = Buffer.allocUnsafe(Math.min(lead + CHUNK, size - start + lead))
