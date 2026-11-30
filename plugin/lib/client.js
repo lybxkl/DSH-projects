@@ -2279,6 +2279,9 @@ window.__ModuleLoader__.load({
 				.sort((a, b) => b.at - a.at).slice(0, 5);
 			void hash;
 			return h("nav", { className: "mp-workspaces", "aria-label": "个人助理与项目" },
+				h("div", { className: "mp-native-sessions" },
+					h("button", { type: "button", className: "mp-native-sessions-head", title: "打开官方会话页", onClick: () => shell.showNative?.() },
+						h(Icon, { name: "panel", size: 14 }), h("span", null, "官方会话页"))),
 				h("div", { className: "mp-workspaces-head" }, h("span", null, "项目"), h("button", { type: "button", "aria-label": "新建项目", onClick: () => window.dispatchEvent(new CustomEvent("mira-projects:create")) }, "+")),
 				projectRows,
 				!snap.projects.length ? h("div", { className: "mp-workspace-empty" }, "还没有项目，点上面的 + 新建") : null,
@@ -4699,7 +4702,7 @@ window.__ModuleLoader__.load({
 
 		function ProjectsIcon({ size }) {
 			const s = size || 20;
-			return h("svg", { width: s, height: s, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+			return h("svg", { width: s, height: s, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true, "data-mira-projects-entry": "" },
 				h("path", { d: "M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v4A2.5 2.5 0 0 1 13.5 12H9l-3.2 2.6c-.3.25-.8.03-.8-.37V12.0A2.5 2.5 0 0 1 4 9.5z" }),
 				h("path", { d: "M18.5 8.5h.0A1.5 1.5 0 0 1 20 10v4.5a2.5 2.5 0 0 1-2 2.45V19l-2.8-2.1H12a2 2 0 0 1-2-2" }));
 		}
@@ -4836,6 +4839,9 @@ html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp
 .mp-workspaces .mp-workspace-selected{background:var(--dsw-alias-interactive-bg-active);font-weight:500}
 .mp-workspaces .mp-workspace-within{background:var(--dsw-alias-interactive-bg-hover);font-weight:500}
 .mp-workspace-empty{padding:8px 8px;font-size:14px;color:var(--dsw-alias-label-tertiary);line-height:24px}
+.mp-native-sessions{margin:-4px -4px 8px;padding-bottom:8px;border-bottom:.5px solid var(--dsw-alias-border-primary,rgba(0,0,0,.08))}
+.mp-workspaces .mp-native-sessions-head{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;color:var(--dsw-alias-label-secondary)}
+.mp-native-sessions-head>span{flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp-workspace-group-label,.mp-workspace-archive>summary{padding:8px 8px 4px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary)}.mp-workspace-archive>summary{cursor:pointer}
 .mp-workspace-dot{width:6px;height:6px;background:var(--dsw-alias-label-caption,var(--rx-gray-9));border-radius:50%;flex:none}
 .mp-workspace-working{background:var(--dsw-alias-state-business-primary,var(--rx-blue-9))}
@@ -5798,8 +5804,12 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 						window.history.pushState({ ...window.history.state, miraProjectsPanel: active }, "", window.location.pathname + window.location.search);
 					}
 				});
-				// DSH's Mira entry opens her Session even when its panel is already the selected one (a click then changes nothing).
-				const entryClick = e => { if (e.target?.closest?.("button")?.querySelector("[data-mira-entry]")) openMira(); };
+				// A selected Mira or Projects entry still restores its sidebar when the panel itself does not change.
+				const entryClick = e => {
+					const button = e.target?.closest?.("button");
+					if (button?.querySelector("[data-mira-entry]")) openMira();
+					else if (button?.querySelector("[data-mira-projects-entry]")) shell.showNav?.();
+				};
 				document.addEventListener("click", entryClick, true);
 				if (ctx.layout.panelInfo.getSnapshot().activePanelId === HOME_ID && (!isHomeRoute() || homeIsFallbackOnly())) openMira();
 				return () => { off(); document.removeEventListener("click", entryClick, true); window.removeEventListener("popstate", restore); window.removeEventListener("hashchange", restore);window.removeEventListener("mira-projects:navigate", restore);window.removeEventListener("mira-personal:navigate", restore);window.removeEventListener("mira-projects:create", create); };
