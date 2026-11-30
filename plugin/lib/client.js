@@ -57,6 +57,11 @@ window.__ModuleLoader__.load({
 		const ACTION_URL = "api/mira-projects/action";
 		const DOCK_URL = "api/mira-projects/dock";
 		const FILE_URL = "api/mira-projects/file";
+		const PAGE_VIEWS = {
+			today: { title: "今日看板", url: "api/mira-projects/today/view" },
+			workers: { title: "开发者视图", url: "api/mira-projects/workers/view" },
+		};
+		const pageViewURL = page => new URL(PAGE_VIEWS[page].url, document.baseURI).href;
 		const fileURL = (projectId, fileId, revision) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, ...(revision ? { revision: String(revision) } : {}) });
 
 		async function act(op, body) {
@@ -1829,6 +1834,14 @@ window.__ModuleLoader__.load({
 					h("button", { type: "submit", className: "mp-btn mp-btn-strong", disabled: busy || !ready || !projectId || !text.trim() }, busy ? "正在交接…" : "发送给项目")));
 		}
 
+		function EmbeddedPageDialog({ page, onClose }) {
+			const dialog = useRef(null), view = PAGE_VIEWS[page];
+			useEffect(() => { const previous = document.activeElement;dialog.current?.showModal();return () => { if (previous?.isConnected) previous.focus(); }; }, []);
+			return h("dialog", { ref: dialog, className: "mp4-page-dialog", "aria-label": view.title, onCancel: e => { e.preventDefault();onClose(); } },
+				h("header", { className: "mp4-page-dialog-head" }, h("strong", null, view.title), h(IconButton, { name: "close", label: `关闭${view.title}`, onClick: onClose })),
+				h("iframe", { className: "mp4-page-dialog-frame", title: view.title, src: pageViewURL(page) }));
+		}
+
 		function RetentionDialog({ data, onClose }) {
 			const dialog = useRef(null), [policy, setPolicy] = useState(() => ({ rawDays: data.policy.rawDays, summaryDays: data.policy.summaryDays })), [revision, setRevision] = useState(data.policy.revision), [dirty, setDirty] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(null), [notice, setNotice] = useState(null);
 			useEffect(() => { const previous = document.activeElement;dialog.current?.showModal();return () => { if (previous?.isConnected) previous.focus(); }; }, []);
@@ -2256,6 +2269,11 @@ window.__ModuleLoader__.load({
 
 		// ---------------------------------------------------------------- left column (every screen)
 
+		function recentTasks(snap) {
+			return allTasks(snap).filter(({ t }) => !t.resolved && t.state !== "done")
+				.sort((a, b) => (b.t.updatedAt || 0) - (a.t.updatedAt || 0)).slice(0, 5);
+		}
+
 		function WorkspaceProjects({ wide }) {
 			// A sub-agent counts as the Session that sent it out, so the place it belongs to stays marked.
 			const snap = useSnapshot(), hash = useRoute(), onScreen = useOnScreenSession(), here = useRootSession(onScreen);
@@ -2274,9 +2292,8 @@ window.__ModuleLoader__.load({
 						waiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait" }, `${waiting} 待处理`) : running ? h("small", { className: "mp-workspace-meta" }, `${running} 进行中`) : null));
 			});
 			// 最近 holds conversations only (tasks); a project's own chat is reached from its row above.
-			const recent = allTasks(snap).filter(({ t }) => !t.resolved)
-				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), selected: Boolean(onScreen && here === t.sessionId), open: () => openTask(p.id, t) }))
-				.sort((a, b) => b.at - a.at).slice(0, 5);
+			const recent = recentTasks(snap)
+				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), selected: Boolean(onScreen && here === t.sessionId), open: () => openTask(p.id, t) }));
 			void hash;
 			return h("nav", { className: "mp-workspaces", "aria-label": "个人助理与项目" },
 				h("div", { className: "mp-native-sessions" },
@@ -3586,13 +3603,14 @@ window.__ModuleLoader__.load({
 					attention ? row("飞书主动提醒", ATTENTION_MODES[attention.mode] || attention.mode, () => setDialog(dialog === "attention" ? null : "attention")) : null,
 					dialog === "attention" && attention ? h("div", { className: "mp4-setup" }, h(AttentionSwitch, { attention }), h(AskMira, { text: "把飞书主动提醒改成：" })) : null,
 					snap.retention ? row("资料保留", retentionLine(snap.retention.policy), () => setDialog("retention")) : null,
-					row("今日看板", "", () => window.open("api/mira-projects/today/view", "_blank", "noopener"), "popout"),
+					row("今日看板", "", () => setDialog("today"), "popout"),
 					), h("p", { className: "mp4-k mp4-adv-k" }, "高级"), h("div", { className: "mp4-setlist" },
 					row("记忆", "关于你和工作的记录", () => openTab("mira-projects-mira-memory")),
 					row("助理与模型", "每个助理什么时候醒、读到什么、用什么模型", () => openTab("mira-projects-mira-agents")),
 					row("我的技能", skills.some(s => s.proposal) ? `${skills.filter(s => s.proposal).length} 份做事说明的修改等你看` : `${skills.length} 个执行者的做事说明，会从你的反馈里改进`, () => setDialog(dialog === "skills" ? null : "skills")),
 					dialog === "skills" ? h(SkillsPanel, { skills }) : null,
-					row("开发者视图", "查看各环节的输入与输出", () => window.open("api/mira-projects/workers/view", "_blank", "noopener"), "popout"))),
+					row("开发者视图", "查看各环节的输入与输出", () => setDialog("workers"), "popout"))),
+				PAGE_VIEWS[dialog] ? h(EmbeddedPageDialog, { page: dialog, onClose: () => setDialog(null) }) : null,
 				dialog === "retention" && snap.retention ? h(RetentionDialog, { data: snap.retention, onClose: () => setDialog(null) }) : null,
 				dialog === "connectors" ? h(ConnectorsWorkspace, { data: snap.connectors, onClose: () => setDialog(null), onSource: openSource }) : null,
 				dialog === "observations" ? h(ObservationWorkspace, { revision: snap.rev, retentionVersion: `${snap.retention?.policy?.revision}:${snap.retention?.expired}:${snap.retention?.cleaned}`, now: snap.retention?.now, onClose: () => setDialog(null), onSource: openSource }) : null);
@@ -3751,8 +3769,8 @@ window.__ModuleLoader__.load({
 				["邮件与飞书来源", () => setDialog("connectors")],
 				snap.retention ? ["资料保留", () => setDialog("retention")] : null,
 				latestOwner && (snap.projects || []).length ? ["把上一句交给项目…", () => setDialog({ handoff: { messageId: latestOwner.id, text: latestOwner.text, refs: [] } })] : null,
-				["今日看板", () => window.open("api/mira-projects/today/view", "_blank", "noopener")],
-				["开发者视图", () => window.open("api/mira-projects/workers/view", "_blank", "noopener")],
+				["今日看板", () => setDialog("today")],
+				["开发者视图", () => setDialog("workers")],
 			];
 			if (snap.loaded && snap.enabled === false) return h("div", { className: "mp-page mp-center" }, "当前环境未开启个人助理");
 			return h(React.Fragment, null, h(SessionFrame, {
@@ -3775,6 +3793,7 @@ window.__ModuleLoader__.load({
 					h(Composer, { members: [{ kind: "human", id: "owner", name: "我" }, { kind: "assistant", id: "mira", name: "个人助理", role: "memory" }], project: { members: [] }, placeholder: "发消息或交代一件事", draftKey: "personal:chat", onSend: text => send(text, true) })),
 				panel: h(SidePanel, { tabs, info, guides, wide, onWide: () => setWide(v => !v), onHide: () => setPanelOpen(false) }, panelBody),
 			}),
+				PAGE_VIEWS[dialog] ? h(EmbeddedPageDialog, { page: dialog, onClose: () => setDialog(null) }) : null,
 				dialog === "retention" && snap.retention ? h(RetentionDialog, { data: snap.retention, onClose: () => setDialog(null) }) : null,
 				dialog === "connectors" ? h(ConnectorsWorkspace, { data: snap.connectors, onClose: () => setDialog(null), onSource: ref => { setDialog(null); openSource(ref); } }) : null,
 				dialog === "observations" ? h(ObservationWorkspace, { revision: snap.rev, retentionVersion: `${snap.retention?.policy?.revision}:${snap.retention?.expired}:${snap.retention?.cleaned}`, now: snap.retention?.now, onClose: () => setDialog(null), onSource: ref => { setDialog(null); openSource(ref); } }) : null,
@@ -5647,6 +5666,8 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-dfile:has(+.mp4-dfile){border-bottom:0;border-bottom-left-radius:0;border-bottom-right-radius:0}.mp4-dfile+.mp4-dfile{margin-top:0;border-top-color:var(--mp4-t-line);border-top-left-radius:0;border-top-right-radius:0}
 .mp4-crumb .mp4-crumb-up{height:24px}
 .mp4-sec>.mp4-dfile+.mp4-dfile{margin-top:-4px}.mp4-filepane .mp4-sec>.mp4-dfile+.mp4-dfile{margin-top:-8px}
+.mp4-page-dialog{box-sizing:border-box;width:min(1440px,calc(100vw - 32px));height:min(960px,calc(100dvh - 32px));max-width:none;max-height:calc(100dvh - 32px);padding:0;border:.5px solid var(--mp4-t-border);border-radius:12px;background:var(--mp4-bg,#fff);color:var(--mp4-fg,#111);overflow:hidden}.mp4-page-dialog[open]{display:flex;flex-direction:column}.mp4-page-dialog::backdrop{background:#0005}.mp4-page-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex:none;min-height:44px;padding:8px 12px 8px 16px;border-bottom:.5px solid var(--mp4-t-border);font-size:14px;line-height:24px}.mp4-page-dialog-frame{display:block;flex:1;min-width:0;min-height:0;width:100%;border:0;background:var(--mp4-bg,#fff)}
+@media(max-width:900px){.mp4-page-dialog{width:100vw;height:100dvh;max-height:100dvh;border:0;border-radius:0}}
 `;
 
 
@@ -5831,6 +5852,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
+		exports.recentTasks = recentTasks; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
 	}
