@@ -557,9 +557,10 @@ test('the page’s operations reach the same actions: undo, seen, and registerin
     assert.equal(item.forgottenWhy, 'undone')
     assert.equal((await post({ op: 'aboutUndo', itemId: 'ab_nope' })).status, 400)
     assert.equal((await post({ op: 'aboutAck', itemIds: 'x' })).status, 400)
-    assert.equal((await post({ op: 'buttonSent', text: '看看今天有什么要我决定的' })).status, 200)
+    env.hubActions.miraPrompt = async body => { env.hubActions.cannedText(body); return { ok: true, sessionId: 'session-test' } }
+    assert.equal((await post({ op: 'miraPrompt', text: '看看今天有什么要我决定的' })).status, 200)
     assert.deepEqual([...cannedTexts(env.hub())], ['看看今天有什么要我决定的'])
-    assert.equal((await post({ op: 'buttonSent', text: '' })).status, 400)
+    assert.equal((await post({ op: 'miraPrompt', text: '' })).status, 400)
     const typed = await post({ op: 'aboutAdd', text: '我在北京', source: { kind: 'auto', category: 'fact', quote: '伪造' } })
     assert.deepEqual(env.hub().about.get(typed.body.itemId).source, { kind: 'typed' }, 'the page cannot pose as the background reader')
   } finally { dispose() }
