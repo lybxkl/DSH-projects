@@ -30,12 +30,23 @@ dsh --profile web        # 启动，在浏览器里打开它给的地址
 ```
 
 <details>
-<summary>想从源码装</summary>
+<summary>从 GitHub 安装</summary>
 
 ```sh
-git clone https://github.com/hovocope135-tech/DSH-projects
-cd DSH-projects/plugin
-dsh plugin --profile web add "$(pwd)"    # 把插件装进 DeepSeek Harness
+dsh plugin --profile web add github:lybxkl/DSH-projects
+dsh --profile web
+```
+
+仓库根目录就是插件包入口，不需要指定 `plugin` 子目录。
+</details>
+
+<details>
+<summary>从本地源码安装</summary>
+
+```sh
+git clone https://github.com/lybxkl/DSH-projects
+cd DSH-projects
+dsh plugin --profile web add "$(pwd)/plugin"
 dsh --profile web
 ```
 

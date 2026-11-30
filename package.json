@@ -1,0 +1,55 @@
+{
+  "name": "dsh-mira-projects",
+  "version": "0.1.0",
+  "description": "DSH-projects: a context layer for DeepSeek Harness. Projects, tasks, one decisions board and a personal assistant, so every agent gets exactly the context it needs.",
+  "type": "module",
+  "main": "./plugin/lib/index.js",
+  "exports": {
+    ".": "./plugin/lib/index.js",
+    "./client": "./plugin/lib/client.js",
+    "./runtime": "./plugin/lib/runtime/postgres.js",
+    "./control": "./plugin/lib/runtime/control.js",
+    "./package.json": "./package.json",
+    "./files": "./plugin/lib/files.js",
+    "./storage": "./plugin/lib/storage.js",
+    "./repositories": "./plugin/lib/repositories.js",
+    "./migrations": "./plugin/lib/runtime/migrations.js",
+    "./devices": "./plugin/lib/devices.js",
+    "./observation-client": "./plugin/lib/observation-client.js"
+  },
+  "files": [
+    "plugin/lib",
+    "plugin/cordis.patch.yml"
+  ],
+  "scripts": {
+    "test": "node --experimental-sqlite --import ./plugin/test/setup.mjs --test plugin/test/*.test.mjs",
+    "test:package": "node --test plugin/test/package-root.test.mjs"
+  },
+  "engines": {
+    "dsh": ">=0.2.0 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./plugin/cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.0.5",
+    "@deepseek-ai/dsh-agent": ">=0.2.1-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.5 <0.3.0"
+  },
+  "license": "MIT"
+}

@@ -30,12 +30,23 @@ dsh --profile web        # start it and open the address it prints
 ```
 
 <details>
-<summary>Install from source</summary>
+<summary>Install from GitHub</summary>
 
 ```sh
-git clone https://github.com/hovocope135-tech/DSH-projects
-cd DSH-projects/plugin
-dsh plugin --profile web add "$(pwd)"    # add the plugin to DeepSeek Harness
+dsh plugin --profile web add github:lybxkl/DSH-projects
+dsh --profile web
+```
+
+The repository root is the plugin package entry; no `plugin` subdirectory is needed.
+</details>
+
+<details>
+<summary>Install from local source</summary>
+
+```sh
+git clone https://github.com/lybxkl/DSH-projects
+cd DSH-projects
+dsh plugin --profile web add "$(pwd)/plugin"
 dsh --profile web
 ```
 
