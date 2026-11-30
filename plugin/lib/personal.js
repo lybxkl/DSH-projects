@@ -515,10 +515,10 @@ function insideRoot(filePath, root) {
  */
 export function restrictPersonalAgent(agent, hubTools, attachmentRoot) {
   const allowed = new Set([...hubTools, ...PERSONAL_NATIVE_TOOLS, ...(attachmentRoot ? ['read'] : [])])
-  agent.ctx.tools.presentAs('native')
-  const denied = agent.ctx.tools.schemas().map(t => t.name).filter(name => !allowed.has(name))
+  const denied = agent.ctx.tools.registrations.getAll().map(t => t.name).filter(name => !allowed.has(name))
   if (denied.length) agent.ctx.tools.restrict({ deny: denied })
   agent.ctx.tools.guard(exec => {
+    if (exec.name === 'run_code') return
     if (!allowed.has(exec.name)) return '个人助理不直接跑命令或改文件；要动手的事用 hub_task_open 交给项目，或由用户操作'
     if (exec.name === 'read' && !insideRoot(exec.arguments?.file_path, attachmentRoot)) return `个人助理只能读用户发给她的附件（消息里给出的保存路径，绝对路径）；${hubTools.has('hub_mac_files') ? '用户自己电脑上的文件用 hub_mac_files 读，' : ''}别的文件交给项目执行者去读`
   })

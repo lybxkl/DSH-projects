@@ -41,7 +41,9 @@ export class Driver {
     this.store = store
     this.workspaces = new ThreadWorkspaces(store)
     this.makeMessage = makeMessage
+    this.makeOwnerMessage = text.makeOwnerMessage ?? makeMessage
     this.controller = undefined
+    this.ensuring = new Map()
     this.slots = new Map()
     /** agent id → active woken turn */
     this.turns = new Map()
@@ -265,6 +267,16 @@ export class Driver {
   }
 
   async ensureAgent(project, key) {
+    const pendingKey = `${project.id}|${key}`, pending = this.ensuring.get(pendingKey)
+    if (pending !== undefined) return pending
+    const job = this.ensureAgentOnce(project, key).finally(() => {
+      if (this.ensuring.get(pendingKey) === job) this.ensuring.delete(pendingKey)
+    })
+    this.ensuring.set(pendingKey, job)
+    return job
+  }
+
+  async ensureAgentOnce(project, key) {
     const controller = this.controller
     const thread = key.startsWith('w:') ? project.threads.get(key.slice(2)) : undefined
     if (thread !== undefined && !(this.repositories && await this.repositories.ensureThread(project, thread))) this.workspaces.ensure(project, thread)

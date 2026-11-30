@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { ProjectStore, MIRA, COORDINATOR, EXECUTOR_ID, OLD_COORDINATOR_PERSONA, workerKey } from '../lib/store.js'
 import { rolePrompt, wakeText, cadenceLine } from '../lib/protocol.js'
 import { Actions, finalText } from '../lib/actions.js'
-import { ensureHub, HUB_ID, hubRolePrompt, renderHubItem, threadNow } from '../lib/hub.js'
+import { ensureHub, HUB_ID, HubActions, hubRolePrompt, renderHubItem, threadNow } from '../lib/hub.js'
 import { PersonalMira } from '../lib/personal.js'
 import { Driver } from '../lib/driver.js'
 
@@ -327,20 +327,21 @@ test('a removed executor stays removed: the next task gets a fresh one, and a na
 
 // A DSH host with just enough to create, resume and wake sessions.
 function host(f) {
-  const agents = new Map(), followups = []
+  const agents = new Map(), followups = [], creates = []
   const ctx = { logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: () => undefined, sessions: { async flush() {} } }
   const text = { rolePrompt: () => 'role', wakeText: (_p, _k, _u, _r, notice) => `<mira-wake>${notice}`, continuityNotice: () => '[接续]', nudge: 'nudge', unanswered: 'unanswered' }
-  const driver = new Driver(ctx, f.store, c => c, text)
+  const driver = new Driver(ctx, f.store, c => c, { ...text, makeOwnerMessage: content => ({ content, source: { kind: 'user' } }) })
   driver.controller = {
     async create(request) {
+      creates.push(request.sessionId)
       const agent = { id: request.sessionId, status: 'idle', session: { id: request.sessionId, requestHeader: () => undefined }, ctx: { on() { return () => {} }, systemPrompt: { section() {} } },
-        followup(content) { followups.push({ session: request.sessionId, text: content[0].text }) }, async whenIdle() {} }
+        followup(message) { followups.push({ session: request.sessionId, text: (message.content ?? message)[0].text, source: message.source }) }, async whenIdle() {} }
       agents.set(agent.id, agent)
       return { sessionId: agent.id }
     },
     async resolveAgent(id) { return agents.has(id) ? { agent: agents.get(id) } : { error: new Error('not found') } },
   }
-  return { driver, followups }
+  return { driver, followups, creates, agents }
 }
 
 test('the project conversation is the project assistant\'s own DSH session: made when opened, reused, replaced after settings change with its continuity notice kept', async t => {
@@ -435,6 +436,49 @@ test('Mira\'s conversation is her own DSH session: words typed there are the own
   const prompt = hubRolePrompt(hub)
   assert.match(prompt, /直接打字的那一轮他就在看你这个会话：直接用文字回答/)
   assert.match(prompt, /填 "latest"/)
+})
+
+test('timeline suggestions share one Mira session, including concurrent first clicks, and arrive as owner turns', async t => {
+  const f = fixture(t), hub = f.hubStore.get(HUB_ID)
+  const { driver, followups, creates } = host({ store: f.hubStore })
+  const actions = new HubActions(f.hubStore, driver, f.store, f.actions)
+  const asks = ['我上次休息前在做什么？', '今天做了哪些事，各到哪一步了？', '今天谁找过我、要我跟进？']
+  const replies = await Promise.all(asks.map(text => actions.miraPrompt({ text })))
+  assert.equal(creates.length, 1, 'simultaneous first clicks must not race into separate conversations')
+  assert.deepEqual(replies.map(reply => reply.sessionId), asks.map(() => replies[0].sessionId))
+  assert.equal(hub.sessions.get(MIRA).sessionId, replies[0].sessionId)
+  await actions.miraPrompt({ text: '再补充一句' })
+  assert.equal(creates.length, 1, 'later suggestions reuse the same conversation')
+  assert.deepEqual(followups.map(({ session, text, source }) => [session, text, source.kind]), [...asks, '再补充一句'].map(text => [replies[0].sessionId, text, 'user']))
+  assert.deepEqual(hub.events.filter(e => e.type === 'owner.canned').map(e => e.text), [...asks, '再补充一句'])
+})
+
+test('Mira recovers a host-resolvable blank session instead of creating another conversation', async t => {
+  const f = fixture(t)
+  const { driver, creates, agents } = host({ store: f.hubStore })
+  const sessionId = await driver.openChat(f.hubStore.get(HUB_ID), MIRA)
+  const recovered = agents.get(sessionId)
+  agents.delete(sessionId)
+  const resolveAgent = driver.controller.resolveAgent
+  driver.controller.resolveAgent = async id => id === sessionId ? { agent: recovered } : resolveAgent(id)
+  const actions = new HubActions(f.hubStore, driver, f.store, f.actions)
+  const result = await actions.miraPrompt({ text: '继续上次的' })
+  assert.equal(result.sessionId, sessionId)
+  assert.equal(creates.length, 1, 'a session the host can resume is never replaced')
+})
+
+test('an unrecoverable Mira binding is replaced once, then every suggestion reuses its replacement', async t => {
+  const f = fixture(t), hub = f.hubStore.get(HUB_ID)
+  f.hubStore.append(HUB_ID, { type: 'session.bound', key: MIRA, sessionId: 'session-stale', node: 'local', assignee: MIRA, generation: 1, configRevision: 0 })
+  const { driver, followups, creates } = host({ store: f.hubStore })
+  const actions = new HubActions(f.hubStore, driver, f.store, f.actions)
+  const first = await actions.miraPrompt({ text: '第一个问题' })
+  const second = await actions.miraPrompt({ text: '第二个问题' })
+  assert.notEqual(first.sessionId, 'session-stale')
+  assert.equal(second.sessionId, first.sessionId)
+  assert.equal(creates.length, 1)
+  assert.equal(hub.sessions.get(MIRA).sessionId, first.sessionId)
+  assert.deepEqual(followups.map(({ session, source }) => [session, source.kind]), [[first.sessionId, 'user'], [first.sessionId, 'user']])
 })
 
 test('a task wake says how long ago the owner wrote there and how many messages went out since', () => {

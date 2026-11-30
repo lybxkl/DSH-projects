@@ -305,6 +305,17 @@ export class HubActions {
     return { ok: true }
   }
 
+  /** Send through the Host's Agent so a stale client summary never blocks Mira's one conversation. */
+  async miraPrompt({ text: value }) {
+    const clean = text(value, '内容', Infinity).replace(/\s+/g, ' ')
+    const { agent } = await this.hubDriver.ensureAgent(this.hub, MIRA)
+    this.hubDriver.registerScoped(agent)
+    this.cannedText({ text: clean })
+    agent.followup(this.hubDriver.makeOwnerMessage([{ type: 'text', text: clean }]))
+    await this.hubDriver.ctx.sessions.flush(agent.session)
+    return { ok: true, sessionId: agent.id }
+  }
+
   /** The owner drops one line of the assistant's global memory (工作); she may not write it back. */
   memoryForget({ section, text: value }) {
     if (!HUB_SECTIONS.includes(section)) throw new Error('没有这一栏')

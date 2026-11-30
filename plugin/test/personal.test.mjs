@@ -121,20 +121,20 @@ test('handoff context remains outside principal text and follows a cited task wi
 })
 
 test('personal agent tool policy denies native writes and future unlisted tools', () => {
-  let guard, policy, mode
-  const tools = { schemas: () => [{ name: 'hub_search' }, { name: 'bash' }, { name: 'write' }, { name: 'post_message' }],
-    presentAs: value => { mode = value }, restrict: value => { policy = value }, guard: fn => { guard = fn } }
+  let guard, policy
+  const tools = { registrations: { getAll: () => [{ name: 'hub_search' }, { name: 'bash' }, { name: 'write' }, { name: 'post_message' }] },
+    restrict: value => { policy = value }, guard: fn => { guard = fn } }
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search', 'hub_reply']))
-  assert.equal(mode, 'native')
   assert.deepEqual(policy.deny, ['bash', 'write', 'post_message'])
+  assert.equal(guard({ name: 'run_code' }), undefined)
   assert.equal(guard({ name: 'hub_search' }), undefined)
   assert.match(guard({ name: 'future_email_send' }), /用户操作/)
 })
 
 test('personal agent may search the web and schedule her own turns, but still not run commands', () => {
   let guard, policy
-  const tools = { schemas: () => [{ name: 'hub_search' }, { name: 'web_search' }, { name: 'web_fetch' }, { name: 'schedule_create' }, { name: 'bash' }, { name: 'write' }],
-    presentAs: () => {}, restrict: value => { policy = value }, guard: fn => { guard = fn } }
+  const tools = { registrations: { getAll: () => [{ name: 'hub_search' }, { name: 'web_search' }, { name: 'web_fetch' }, { name: 'schedule_create' }, { name: 'bash' }, { name: 'write' }] },
+    restrict: value => { policy = value }, guard: fn => { guard = fn } }
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search']))
   assert.deepEqual(policy.deny, ['bash', 'write'])
   for (const name of ['web_search', 'web_fetch', 'schedule_create']) assert.equal(guard({ name }), undefined)
@@ -150,8 +150,8 @@ test('personal agent may read files the owner attached and no other file', t => 
   writeFileSync(join(root, 'secrets.env'), 'KEY=x')
   symlinkSync(join(root, 'secrets.env'), join(attachments, 'v1/files/link.md'))
   let guard, policy
-  const tools = { schemas: () => [{ name: 'hub_search' }, { name: 'read' }, { name: 'write' }, { name: 'bash' }],
-    presentAs: () => {}, restrict: value => { policy = value }, guard: fn => { guard = fn } }
+  const tools = { registrations: { getAll: () => [{ name: 'hub_search' }, { name: 'read' }, { name: 'write' }, { name: 'bash' }] },
+    restrict: value => { policy = value }, guard: fn => { guard = fn } }
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search']), attachments)
   assert.deepEqual(policy.deny, ['write', 'bash'])
   assert.equal(guard({ name: 'read', arguments: { file_path: file } }), undefined)

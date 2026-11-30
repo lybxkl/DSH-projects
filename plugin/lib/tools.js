@@ -505,11 +505,11 @@ export function createTools({ defineTool, store, driver, actions, files, devices
  * DSH's `tools.register` takes no visibility option, so every plugin tool reaches every Session. Each project Session
  * masks the plugin tools that are not its own role's (Mira's hub tools among them) the moment it is set up; DSH's own
  * tools are not the plugin's to mask. Only tools the Session was offered are named, since DSH rejects unknown names.
- * @param {{ ctx: { tools: { schemas: () => { name: string }[], restrict: (filter: { deny: string[] }) => unknown } } }} agent
+ * @param {{ ctx: { tools: { registrations: { getAll: () => { name: string }[] }, restrict: (filter: { deny: string[] }) => unknown } } }} agent
  * @param {{ name: string, visible: (input: { agent: any }) => boolean }[]} tools - every plugin tool and who may see it.
  */
 export function maskPluginTools(agent, tools) {
-  const offered = new Set(agent.ctx.tools.schemas().map(t => t.name))
+  const offered = new Set(agent.ctx.tools.registrations.getAll().map(t => t.name))
   const denied = tools.filter(t => offered.has(t.name) && !t.visible({ agent })).map(t => t.name)
   if (denied.length) agent.ctx.tools.restrict({ deny: denied })
 }

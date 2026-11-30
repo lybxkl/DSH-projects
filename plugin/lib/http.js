@@ -649,7 +649,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'aboutAck': return json(hubOnly().aboutAck(body))
           case 'assistantLook': return json(lookOnly().save(body.look))
           case 'assistantLookDraft': return json(await lookOnly().draft(body.sentence))
-          case 'buttonSent': return json(hubOnly().cannedText(body))
+          case 'miraPrompt': return json(await hubOnly().miraPrompt(body))
           case 'hubMemoryForget': return json(hubOnly().memoryForget(body))
           case 'hubMemoryRestore': return json(hubOnly().memoryRestore(body))
           case 'hubRun': return json(hubOnly().request('owner', body.note))

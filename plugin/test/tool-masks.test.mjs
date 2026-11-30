@@ -29,9 +29,9 @@ function setup(t) {
   // A DSH agent as far as masking goes: the tools it would be offered (DSH's own among them) and its restrictions.
   const agent = id => {
     const masks = []
-    return { id, masks, ctx: { tools: { schemas: () => [...plugin.map(t => ({ name: t.name })), { name: 'bash' }, { name: 'web_search' }], restrict: filter => { masks.push(filter) } } } }
+    return { id, masks, ctx: { tools: { registrations: { getAll: () => [...plugin.map(t => ({ name: t.name })), { name: 'bash' }, { name: 'web_search' }] }, restrict: filter => { masks.push(filter) } } } }
   }
-  const offered = a => new Set(a.ctx.tools.schemas().map(s => s.name).filter(name => !a.masks.some(m => m.deny?.includes(name))))
+  const offered = a => new Set(a.ctx.tools.registrations.getAll().map(s => s.name).filter(name => !a.masks.some(m => m.deny?.includes(name))))
   return { store, plugin, projectTools, hubTools, agent, offered }
 }
 
@@ -58,6 +58,6 @@ test('a project Session is offered only its own role\'s plugin tools: never Mira
 
 test('masking names only tools the Session was offered, and does nothing when none are foreign', t => {
   const f = setup(t)
-  const bare = { id: 's-worker', ctx: { tools: { schemas: () => [{ name: 'bash' }], restrict: () => { throw Error('nothing to mask') } } } }
+  const bare = { id: 's-worker', ctx: { tools: { registrations: { getAll: () => [{ name: 'bash' }] }, restrict: () => { throw Error('nothing to mask') } } } }
   assert.doesNotThrow(() => maskPluginTools(bare, f.plugin), 'a tool DSH did not offer is never named (DSH rejects unknown names)')
 })

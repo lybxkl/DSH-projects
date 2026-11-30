@@ -65,6 +65,7 @@ export function apply(ctx, config = {}) {
   const store = new ProjectStore(root, ctx.logger)
   store.load()
   const makeMessage = content => createUserMessage({ content, source: { kind: 'mira-projects' } })
+  const makeOwnerMessage = content => createUserMessage({ content, source: { kind: 'user' } })
   // Every plugin tool and who may see it. DSH's tools.register has no visibility option, so a project Session masks the
   // ones that are not its role's when it is set up (Mira's Session keeps her own allow-list).
   const pluginTools = []
@@ -105,6 +106,7 @@ export function apply(ctx, config = {}) {
       // The personal assistant can be given its own model (hub_set_model, the 助理与模型 page) like any project assistant;
       // without this, a Session of an assistant with a model set cannot start (found 2026-11-18).
       installModelSelection,
+      makeOwnerMessage,
       rolePrompt: project => hubRolePrompt(project),
       liveContext: hubLiveContext,
       wakeText: hubWakeText,

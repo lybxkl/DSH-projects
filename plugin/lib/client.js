@@ -3023,7 +3023,7 @@ window.__ModuleLoader__.load({
 		 */
 		function MiraHistory({ today, waiting, openTaskBy }) {
 			const y = new Date(Date.now() - 86400e3), yKey = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, "0")}-${String(y.getDate()).padStart(2, "0")}`;
-			const yesterday = useShared("api/mira-projects/today?day=" + yKey, { timeline: [] }), snap = usePersonal();
+			const yesterday = useShared("api/mira-projects/today?day=" + yKey, { timeline: [] });
 			const [askError, setAskError] = useState(null);
 			// Only the assistant's own written judgment; a count of what waits is already on 待你决定.
 			const judge = today.recap?.latest?.headline || "";
@@ -3031,7 +3031,7 @@ window.__ModuleLoader__.load({
 			const live = today.computer?.live, fresh = live && Date.now() - live.at < 5 * 60e3;
 			const askMira = async text => {
 				setAskError(null);
-				try { await act("buttonSent", { text }); await shell.sessions.using(snap.sessionId, { source: "sidebarView" }, async ref => { await ref.ready; const r = await ref.binding.session.prompt([{ type: "text", text }], "queue"); if (r && r.ok === false) throw new Error(r.error?.message || "没发出去"); }); }
+				try { await act("miraPrompt", { text }); }
 				catch (e) { setAskError(String(e?.message || e)); }
 			};
 			// A burst of one project's events (newest first, each within 15 minutes of the next) is one stop on the rail.
@@ -3074,7 +3074,7 @@ window.__ModuleLoader__.load({
 					live ? h("p", { className: "mp4-live", title: "屏幕记录器最近一次截到的前台窗口。开着但一直在后台、没切到前面的应用不会出现在这里。" }, h(Dot, { tone: fresh ? "run" : "idle" }), live.app ? h(AppIcon, { name: live.app, size: 16 }) : null,
 						h("span", { className: "mp4-ell" }, fresh ? parts("正在记录", `前台：${live.app || ""}`, live.title && live.title !== live.app ? live.title : null) : parts(`上次记录 ${ago(live.at)}`, live.app))) : null,
 					live && fresh && (live.recent || []).length ? h("p", { className: "mp4-live-recent" }, `最近 10 分钟也在前台用过：${live.recent.join("、")}`) : null,
-					snap.sessionId ? h("div", { className: "mp4-sugs" }, HISTORY_ASKS.map(q => h("button", { key: q, type: "button", className: "mp4-sug", onClick: () => askMira(q) }, q))) : null,
+					h("div", { className: "mp4-sugs" }, HISTORY_ASKS.map(q => h("button", { key: q, type: "button", className: "mp4-sug", onClick: () => askMira(q) }, q))),
 					askError ? h("span", { className: "mp-error" }, askError) : null),
 				days.length === 0 ? h("p", { className: "mp4-muted" }, "还没有电脑记录和项目动态。") : null,
 				days.map(d => h(Section, { key: d.label, label: d.label }, h("div", { className: "mp4-tl-list" }, d.rows.map((e, i, rows) => item(d.label, e, i, rows))))));
@@ -3699,7 +3699,7 @@ window.__ModuleLoader__.load({
 			const suggestions = suggestionsFor(waiting, said);
 			const send = async text => {
 				setError(null);
-				try { await act("buttonSent", { text }); await shell.sessions.using(sessionId, { source: "sidebarView" }, async ref => { await ref.ready; const r = await ref.binding.session.prompt([{ type: "text", text }], "queue"); if (r && r.ok === false) throw new Error(r.error?.message || "没发出去"); }); }
+				try { await act("miraPrompt", { text }); }
 				catch (e) { setError(String(e?.message || e)); }
 			};
 			// E2E #3: an empty conversation shows what can be said here as starters. They only fill the composer; the owner finishes the sentence.
