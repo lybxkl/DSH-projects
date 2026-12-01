@@ -32,3 +32,19 @@ test('the two standalone views open inside the app instead of through window.ope
   assert.doesNotMatch(source, /window\.open\(["']api\/mira-projects\/(?:today|workers)\/view/)
   assert.match(source, /h\(EmbeddedPageDialog, \{ page: dialog/)
 })
+
+test('a project row menu exposes settings, automations, files, memory, archiving and deletion', () => {
+  const full = { name: '运营', files: [], threads: [
+    { state: 'done', resolved: false },
+    { state: 'done', resolved: true },
+    { state: 'working' },
+  ] }
+  assert.deepEqual([...client.projectContextItems(full)].filter(item => !item.separator).map(item => item.label),
+    ['打开项目', '项目设置', '自动任务', '共享文件', '项目记忆', '归档已完成的 1 个任务', '删除项目…'])
+  const bare = { name: '新项目', threads: [{ state: 'working' }] }
+  assert.deepEqual([...client.projectContextItems(bare)].filter(item => !item.separator).map(item => item.label),
+    ['打开项目', '项目设置', '自动任务', '项目记忆', '删除项目…'])
+  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(source, /onContextMenu: e => openMenu\(e, p\)/)
+  assert.match(source, /className: "mp4-context-menu"/)
+})

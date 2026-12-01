@@ -2101,13 +2101,13 @@ window.__ModuleLoader__.load({
 		 * Open a project the DSH way: the project conversation is the project assistant's own Session (made on first open),
 		 * with the project's tabs on the right. Falls back to the plugin's project page.
 		 */
-		async function openProject(projectId) {
+		async function openProject(projectId, kinds = [PROJECT_TASKS_KIND]) {
 			writePref("project", projectId);
 			if (shell.workspace) {
 				try {
 					const { sessionId } = await act("openChat", { projectId });
 					shell.workspace.openSession(sessionId);
-					revealTabs(sessionId, [PROJECT_TASKS_KIND]);
+					revealTabs(sessionId, kinds);
 					return sessionId;
 				} catch (_e) { /* fall through to the project page */ }
 			}
@@ -2274,11 +2274,110 @@ window.__ModuleLoader__.load({
 				.sort((a, b) => (b.t.updatedAt || 0) - (a.t.updatedAt || 0)).slice(0, 5);
 		}
 
+		function projectContextItems(project) {
+			const done = (project.threads || []).filter(t => !t.resolved && t.state === "done").length;
+			return [
+				{ id: "open", label: "打开项目", icon: "enter" },
+				{ id: "settings", label: "项目设置", icon: "sliders" },
+				{ id: "automations", label: "自动任务", icon: "clock" },
+				...(Array.isArray(project.files) ? [{ id: "files", label: "共享文件", icon: "folder" }] : []),
+				{ id: "memory", label: "项目记忆", icon: "note" },
+				{ id: "sep-1", separator: true },
+				...(done ? [{ id: "archive", label: `归档已完成的 ${done} 个任务`, icon: "check" }] : []),
+				{ id: "sep-2", separator: true },
+				{ id: "delete", label: "删除项目…", icon: "close", danger: true },
+			];
+		}
+
+		function ProjectContextMenu({ project, x, y, onClose, onOpen, onArchive, onDelete }) {
+			const ref = useRef(null), items = projectContextItems(project);
+			useLayoutEffect(() => {
+				const el = ref.current;
+				if (!el) return;
+				const box = el.getBoundingClientRect();
+				el.style.left = Math.max(8, Math.min(x, window.innerWidth - box.width - 8)) + "px";
+				el.style.top = Math.max(8, Math.min(y, window.innerHeight - box.height - 8)) + "px";
+				el.style.visibility = "visible";
+				el.querySelector("button")?.focus();
+			}, [x, y]);
+			useEffect(() => {
+				const close = e => { if (!ref.current?.contains(e.target)) onClose(); };
+				const escape = e => { if (e.key === "Escape") onClose(); };
+				document.addEventListener("pointerdown", close);
+				document.addEventListener("keydown", escape);
+				window.addEventListener("resize", onClose);
+				window.addEventListener("scroll", onClose, true);
+				return () => {
+					document.removeEventListener("pointerdown", close);
+					document.removeEventListener("keydown", escape);
+					window.removeEventListener("resize", onClose);
+					window.removeEventListener("scroll", onClose, true);
+				};
+			}, [onClose]);
+			const arrow = e => {
+				if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+				const buttons = [...ref.current.querySelectorAll("button:not(:disabled)")];
+				if (!buttons.length) return;
+				e.preventDefault();
+				const now = buttons.indexOf(document.activeElement);
+				const next = e.key === "Home" ? 0 : e.key === "End" ? buttons.length - 1 : e.key === "ArrowDown" ? (now + 1) % buttons.length : (now - 1 + buttons.length) % buttons.length;
+				buttons[next].focus();
+			};
+			const run = id => {
+				onClose();
+				if (id === "open" || id === "settings" || id === "automations" || id === "files" || id === "memory") onOpen(id);
+				else if (id === "archive") onArchive();
+				else if (id === "delete") onDelete();
+			};
+			return h("div", { ref, className: "mp4-context-menu", role: "menu", "aria-label": `${project.name} 的菜单`, style: { left: x, top: y, visibility: "hidden" }, onKeyDown: arrow },
+				items.map(item => item.separator ? h("div", { key: item.id, className: "mp4-context-sep", role: "separator" })
+					: h("button", { key: item.id, type: "button", role: "menuitem", className: item.danger ? "mp4-context-danger" : undefined, onClick: () => run(item.id) },
+						h(Icon, { name: item.icon, size: 15 }), h("span", null, item.label))));
+		}
+
+		function ProjectDeleteDialog({ project, onClose, onDeleted }) {
+			const dialog = useRef(null), [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			const count = (project.threads || []).length;
+			useEffect(() => { const previous = document.activeElement;dialog.current?.showModal();return () => { if (previous?.isConnected) previous.focus(); }; }, []);
+			const remove = async () => {
+				setBusy(true); setError(null);
+				try { await act("deleteProject", { projectId: project.id });onDeleted(); }
+				catch (e) { setError(String(e?.message || e)); }
+				finally { setBusy(false); }
+			};
+			return h("dialog", { ref: dialog, className: "mp-handoff-dialog", "aria-label": `删除项目 ${project.name}`, onCancel: e => { e.preventDefault();onClose(); } },
+				h("header", { className: "mp-trace-header" }, h("strong", null, "删除项目"), h(IconButton, { name: "close", label: "关闭删除项目", onClick: onClose })),
+				h("div", { className: "mp-handoff-form" },
+					h("p", null, h("b", null, `删除「${project.name}」？`)),
+					h("p", { className: "mp-hint" }, `${count ? `项目和它的 ${count} 个任务` : "这个项目"}会移进回收站，什么都不会被抹掉，随时能恢复。`),
+					error ? h("p", { className: "mp-error", role: "alert" }, error) : null,
+					h("div", { className: "mp-source-actions" }, h("button", { type: "button", className: "mp-btn", disabled: busy, onClick: onClose }, "取消"),
+						h("button", { type: "button", className: "mp-btn mp-btn-strong", disabled: busy, onClick: remove }, busy ? "正在移…" : "移进回收站"))));
+		}
+
 		function WorkspaceProjects({ wide }) {
 			// A sub-agent counts as the Session that sent it out, so the place it belongs to stays marked.
 			const snap = useSnapshot(), hash = useRoute(), onScreen = useOnScreenSession(), here = useRootSession(onScreen);
+			const [menu, setMenu] = useState(null), [deleting, setDeleting] = useState(null), [notice, setNotice] = useState(null);
 			if (!wide) return h("div", { className: "mp-workspaces-rail" });
 			const route = readRoute();
+			const openMenu = (event, project) => {
+				event.preventDefault();
+				setMenu({ project, x: event.clientX, y: event.clientY });
+			};
+			const openPanel = (project, id) => {
+				const kinds = { settings: ["mira-projects-project-settings"], automations: ["mira-projects-project-automations"], files: ["mira-projects-project-files"], memory: ["mira-projects-project-memory"] };
+				openProject(project.id, kinds[id]);
+			};
+			const archiveDone = async project => {
+				const done = (project.threads || []).filter(t => !t.resolved && t.state === "done");
+				if (!done.length) return;
+				setNotice(`正在归档「${project.name}」的 ${done.length} 个任务…`);
+				try {
+					for (const t of done) await act("updateThread", { projectId: project.id, threadId: t.id, resolved: true });
+					setNotice(`已归档「${project.name}」的 ${done.length} 个任务`);
+				} catch (e) { setNotice(`归档失败：${String(e?.message || e)}`); }
+			};
 			const projectRows = snap.projects.map(p => {
 				const threads = p.threads || [];
 				const waiting = threads.filter(isWaiting).length, running = threads.filter(isRunning).length;
@@ -2286,8 +2385,8 @@ window.__ModuleLoader__.load({
 				// Inside one of the project's tasks the row stays marked, lighter: the task's own row in 最近 is the selected one.
 				const selected = onScreen ? here === p.chatSessionId : route?.projectId === p.id;
 				const within = Boolean(onScreen) && !selected && threads.some(t => t.sessionId === here);
-				return h("div", { key: p.id, className: "mp-workspace-row" },
-					h("button", { type: "button", className: "mp-workspace-project" + (selected ? " mp-workspace-selected" : within ? " mp-workspace-within" : ""), "aria-current": selected ? "page" : within ? "true" : undefined, onClick: () => openProject(p.id) },
+				return h("div", { key: p.id, className: "mp-workspace-row", onContextMenu: e => openMenu(e, p) },
+					h("button", { type: "button", className: "mp-workspace-project" + (selected ? " mp-workspace-selected" : within ? " mp-workspace-within" : ""), "aria-current": selected ? "page" : within ? "true" : undefined, "aria-haspopup": "menu", onContextMenu: e => openMenu(e, p), onKeyDown: e => { if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) { e.preventDefault(); const box = e.currentTarget.getBoundingClientRect(); setMenu({ project: p, x: box.left + 24, y: box.bottom - 4 }); } }, onClick: () => openProject(p.id) },
 						h(ProjectMark, { p, size: 16, plain: true }), h("span", null, p.name),
 						waiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait" }, `${waiting} 待处理`) : running ? h("small", { className: "mp-workspace-meta" }, `${running} 进行中`) : null));
 			});
@@ -2295,18 +2394,22 @@ window.__ModuleLoader__.load({
 			const recent = recentTasks(snap)
 				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), selected: Boolean(onScreen && here === t.sessionId), open: () => openTask(p.id, t) }));
 			void hash;
-			return h("nav", { className: "mp-workspaces", "aria-label": "个人助理与项目" },
-				h("div", { className: "mp-native-sessions" },
-					h("button", { type: "button", className: "mp-native-sessions-head", title: "打开官方会话页", onClick: () => shell.showNative?.() },
-						h(Icon, { name: "panel", size: 14 }), h("span", null, "官方会话页"))),
-				h("div", { className: "mp-workspaces-head" }, h("span", null, "项目"), h("button", { type: "button", "aria-label": "新建项目", onClick: () => window.dispatchEvent(new CustomEvent("mira-projects:create")) }, "+")),
-				projectRows,
-				!snap.projects.length ? h("div", { className: "mp-workspace-empty" }, "还没有项目，点上面的 + 新建") : null,
-				recent.length ? h("div", { className: "mp-workspaces-head" }, h("span", null, "最近")) : null,
-				recent.map(r => h("button", { key: r.key, type: "button", className: "mp-workspace-thread mp-workspace-recent" + (r.selected ? " mp-workspace-selected" : ""), onClick: r.open },
-					h(StatusIcon, { status: r.status }),
-					h("span", null, h("span", { className: "mp-workspace-recent-title" }, r.title), h("small", { className: "mp-workspace-recent-meta" }, r.hint)))),
-				snap.error ? h("p", { role: "status", className: "mp-workspace-empty" }, "正在重新连接") : null);
+			return h(React.Fragment, null,
+				h("nav", { className: "mp-workspaces", "aria-label": "个人助理与项目" },
+					h("div", { className: "mp-native-sessions" },
+						h("button", { type: "button", className: "mp-native-sessions-head", title: "打开官方会话页", onClick: () => shell.showNative?.() },
+							h(Icon, { name: "panel", size: 14 }), h("span", null, "官方会话页"))),
+					h("div", { className: "mp-workspaces-head" }, h("span", null, "项目"), h("button", { type: "button", "aria-label": "新建项目", onClick: () => window.dispatchEvent(new CustomEvent("mira-projects:create")) }, "+")),
+					projectRows,
+					!snap.projects.length ? h("div", { className: "mp-workspace-empty" }, "还没有项目，点上面的 + 新建") : null,
+					recent.length ? h("div", { className: "mp-workspaces-head" }, h("span", null, "最近")) : null,
+					recent.map(r => h("button", { key: r.key, type: "button", className: "mp-workspace-thread mp-workspace-recent" + (r.selected ? " mp-workspace-selected" : ""), onClick: r.open },
+						h(StatusIcon, { status: r.status }),
+						h("span", null, h("span", { className: "mp-workspace-recent-title" }, r.title), h("small", { className: "mp-workspace-recent-meta" }, r.hint)))),
+					notice ? h("p", { role: "status", className: "mp-workspace-empty" }, notice) : null,
+					snap.error ? h("p", { role: "status", className: "mp-workspace-empty" }, "正在重新连接") : null),
+				menu ? h(ProjectContextMenu, { project: menu.project, x: menu.x, y: menu.y, onClose: () => setMenu(null), onOpen: id => id === "open" ? openProject(menu.project.id) : openPanel(menu.project, id), onArchive: () => archiveDone(menu.project), onDelete: () => setDeleting(menu.project) }) : null,
+				deleting ? h(ProjectDeleteDialog, { project: deleting, onClose: () => setDeleting(null), onDeleted: () => { setNotice(`「${deleting.name}」已移进回收站`);setDeleting(null); } }) : null);
 		}
 
 		/**
@@ -5162,6 +5265,12 @@ html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-g
 .mp4-more{position:relative}
 .mp4-menu{position:absolute;right:0;top:32px;z-index:20;min-width:180px;padding:4px;background:var(--mp4-bg);border-radius:8px;box-shadow:0 0 0 .5px var(--mp4-hair2),0 12px 32px -12px rgba(0,0,0,.3);display:flex;flex-direction:column}
 .mp4-menu button{all:unset;cursor:pointer;padding:8px 12px;border-radius:8px;font-size:14px;line-height:24px}.mp4-menu button:hover{background:var(--mp4-hover)}
+.mp4-context-menu{position:fixed;z-index:80;width:232px;max-height:calc(100vh - 16px);overflow:auto;padding:4px;background:var(--mp4-bg,#fff);border-radius:8px;box-shadow:0 0 0 .5px var(--mp4-hair2),0 12px 32px -12px rgba(0,0,0,.3);display:flex;flex-direction:column}
+.mp4-context-menu button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;font-size:14px;line-height:24px;color:var(--mp4-fg);white-space:nowrap}
+.mp4-context-menu button:hover,.mp4-context-menu button:focus-visible{background:var(--mp4-hover);outline:none}
+.mp4-context-menu button svg{flex:none;color:var(--mp4-fg3)}
+.mp4-context-menu .mp4-context-danger{color:var(--danger-strong,rgb(217,45,32))}.mp4-context-menu .mp4-context-danger svg{color:currentColor}
+.mp4-context-sep{height:.5px;margin:4px 8px;background:var(--mp4-hair2)}
 .mp4-scroll{flex:1;min-height:0;overflow:auto;overflow-anchor:none}
 .mp4-column{max-width:760px;margin:0 auto;padding:20px 24px 24px;display:flex;flex-direction:column;gap:16px;font-size:14px;line-height:1.7}
 .mp4-composer{flex:none;width:min(100%,808px);box-sizing:border-box;margin:0 auto;padding:0 24px 16px;display:flex;flex-direction:column;gap:8px}
@@ -5852,7 +5961,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
-		exports.recentTasks = recentTasks; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL;
+		exports.recentTasks = recentTasks; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
 	}
