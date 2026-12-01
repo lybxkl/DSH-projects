@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { COORDINATOR, MIRA, workerKey } from './store.js'
-import { continuityNotice, NUDGE, rolePrompt, UNANSWERED, wakeText } from './protocol.js'
+import { continuityNotice, NUDGE, projectLiveContext, rolePrompt, UNANSWERED, wakeText } from './protocol.js'
 import { ThreadWorkspaces } from './worktrees.js'
 import { RETURN_NOTICE } from './external-runtime.js'
 import { defaultFolder, folderName } from './folders.js'
@@ -25,31 +25,6 @@ import { defaultFolder, folderName } from './folders.js'
 const DEBOUNCE_MS = 250
 const MAX_ROUNDS = 6
 const CHILDREN_TTL_MS = 8_000
-
-/**
- * The project settings a session's frozen role prompt is built from. Renaming the project or picking a member's model
- * never needs a new session; the prompt names the assistants the matching key talks to, not every task executor.
- */
-function sessionShape(project, key, threads = project.threads) {
-  const relevant = key === COORDINATOR ? m => m.kind === 'assistant' && m.role !== 'worker'
-    : key === MIRA ? m => m.id === MIRA
-      : m => m.id === threads?.get(key.slice(2))?.assignee
-  const members = (project.members ?? []).filter(m => m.active !== false && relevant(m))
-    .map(m => [m.id, m.role ?? '', m.name ?? '', m.persona ?? '', m.preset ?? ''])
-  return JSON.stringify({ instructions: project.instructions ?? '', members })
-}
-
-/** The same shape as of a binding made at `revision`, replayed from the project log. */
-function shapeAt(project, revision, key) {
-  let state
-  for (const event of project.events ?? []) {
-    if (event.type === 'project.created') { state = event;continue }
-    if (event.type !== 'project.configured') continue
-    if (event.seq > revision) break
-    state = event
-  }
-  return state === undefined ? undefined : sessionShape(state, key, project.threads)
-}
 
 export { defaultFolder, folderName }
 
@@ -62,7 +37,7 @@ export class Driver {
   constructor(ctx, store, makeMessage, text = {}) {
     this.ctx = ctx
     /** Prompt builders; the hub driver passes its own (see hub.js). */
-    this.text = { rolePrompt, wakeText, continuityNotice, nudge: NUDGE, unanswered: UNANSWERED, ...text }
+    this.text = { rolePrompt, wakeText, continuityNotice, nudge: NUDGE, unanswered: UNANSWERED, liveContext: projectLiveContext, ...text }
     this.store = store
     this.workspaces = new ThreadWorkspaces(store)
     this.makeMessage = makeMessage
@@ -183,7 +158,7 @@ export class Driver {
         name: 'mira-projects:role',
         order: 10100,
         interpolate: false,
-        // Frozen for the session so the prompt prefix stays cacheable; later changes arrive as wake text.
+        // Frozen for the session so the prompt prefix stays cacheable; settings that change arrive as per-turn live context.
         text: this.text.rolePrompt(project, binding.key),
       })
       this.scoped.add(agent)
@@ -307,10 +282,10 @@ export class Driver {
     if (thread !== undefined && !(this.repositories && await this.repositories.ensureThread(project, thread))) this.workspaces.ensure(project, thread)
     const binding = project.sessions.get(key)
     // v4 harness: the task was with Claude Code / Codex and comes back to DSH. Its own DSH session of this task is
-    // picked up again while it still fits the project's settings, so going away and back does not cost it what it knew.
+    // picked up again so going away and back does not cost it what it knew; settings arrive as live context.
     if (binding !== undefined && (binding.runtime ?? 'dsh') !== 'dsh') {
       const earlier = project.events.findLast(e => e.type === 'session.bound' && e.key === key && (e.runtime ?? 'dsh') === 'dsh' && (e.node ?? 'local') === 'local')
-      if (earlier !== undefined && shapeAt(project, earlier.configRevision ?? 0, key) === sessionShape(project, key)) {
+      if (earlier !== undefined) {
         let agent = this.ctx.agents.get(earlier.sessionId)
         if (agent === undefined && controller !== undefined) {
           const resolved = await controller.resolveAgent(earlier.sessionId)
@@ -325,7 +300,7 @@ export class Driver {
           return { agent, continuity: false, returning: true }
         }
       }
-    } else if (binding !== undefined && shapeAt(project, binding.configRevision ?? 0, key) === sessionShape(project, key)) {
+    } else if (binding !== undefined) {
       const live = this.ctx.agents.get(binding.sessionId)
       if (live !== undefined) return { agent: live, continuity: false }
       if (controller !== undefined) {
@@ -365,7 +340,7 @@ export class Driver {
 
   /**
    * v4: a conversation the owner opens from the page is that assistant's own DSH Session: the project assistant's for a
-   * project, Mira's for the hub. Returns that Session, making it when there is none yet or the configuration changed since.
+   * project, Mira's for the hub. Returns that Session, making it only when there is none yet or it cannot be resumed.
    */
   async openChat(project, key = COORDINATOR) {
     const { agent, continuity } = await this.ensureAgent(project, key)

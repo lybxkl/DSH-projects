@@ -202,7 +202,7 @@ test('a task changes executor without touching the project\'s settings, and each
   assert.match(f.starts()[1].prompt, /回到这个任务/)
 })
 
-test('going back to DSH starts a new session when the old one no longer fits or is gone', async t => {
+test('going back to DSH starts a new session only when the old one is gone', async t => {
   const f = setup(t)
   await f.turn()
   const first = f.project.sessions.get(f.key).sessionId
@@ -218,15 +218,16 @@ test('going back to DSH starts a new session when the old one no longer fits or 
   assert.ok(f.warnings.some(w => w.includes('could not be picked up again')))
   assert.doesNotMatch(f.agents.get(second).sent[0], /回到这个任务/)
 
-  // The project's settings changed while Claude Code had the task: the old DSH session carries the old role, so a new one.
+  // The project's settings changed while Claude Code had the task: the DSH session is kept, and the new settings
+  // reach it as live context instead of forcing a replacement.
   f.actions.setTaskRunner({ projectId: f.projectId, threadId: f.threadId, provider: 'claude' })
   await f.turn()
   f.store.append(f.projectId, { type: 'project.configured', name: f.project.name, instructions: '新的说明', members: f.project.members, by: { kind: 'human', id: 'owner' }, to: [] })
   f.actions.setTaskRunner({ projectId: f.projectId, threadId: f.threadId, provider: 'dsh' })
   const out = await f.driver.ensureAgent(f.project, f.key)
-  assert.notEqual(out.agent.id, second)
-  assert.equal(out.returning, undefined)
-  assert.equal(out.continuity, true)
+  assert.equal(out.agent.id, second)
+  assert.equal(out.returning, true)
+  assert.equal(f.created.length, 2, 'no third DSH session')
 })
 
 test('while the owner holds a task nothing is dispatched; handing it back wakes the executor with what was counted', async t => {

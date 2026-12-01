@@ -63,43 +63,25 @@ test('a worker with unfinished or queued work cannot be removed; retirement reta
   assert.deepEqual(e.project.events.find(x => x.messageId === posted.messageId).to, ['coordinator'])
 })
 
-test('configuration applies at the next wake in a new session while retaining the same thread and its files', async t => {
-  const e = setup(t), agents = new Map(), prompts = [], installed = []
+test('configuration reaches the running session as live context instead of replacing it', async t => {
+  const e = setup(t), agents = new Map(), prompts = [], contexts = [], installed = []
   const ctx = { logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: () => undefined }
-  const driver = new Driver(ctx, e.store, c => c, { installModelSelection: (_ctx, value) => installed.push(value.current) })
+  const driver = new Driver(ctx, e.store, c => c, { installModelSelection: (_ctx, value) => installed.push(value) })
   driver.controller = {
-    async create(request) { const agent = { id: request.sessionId, session: { id: request.sessionId }, ctx: { on() { return () => {} }, systemPrompt: { section: p => prompts.push(p.text) } } };agents.set(agent.id, agent);return { sessionId: agent.id } },
+    async create(request) { const agent = { id: request.sessionId, session: { id: request.sessionId }, ctx: { on() { return () => {} }, systemPrompt: { section: p => prompts.push(p.text), context: p => contexts.push(p) } } };agents.set(agent.id, agent);return { sessionId: agent.id } },
     async resolveAgent(id) { return { agent: agents.get(id) } },
   }
   const thread = e.project.threads.get(e.actions.openThread(e.project, { title: '测试配置', brief: '继续', assignee: '工程师' }).threadId)
   const first = await driver.ensureAgent(e.project, workerKey(thread.id));driver.registerScoped(first.agent)
   const members = e.members().map(m => m.id === 'engineer' ? { ...m, persona: '只负责校验', modelSelection: selection } : m)
   await e.configure({ instructions: '新说明', members })
-  assert.equal(prompts.length, 1, 'current turn retains its frozen prompt')
-  const next = await driver.ensureAgent(e.project, workerKey(thread.id));driver.registerScoped(next.agent)
-  assert.notEqual(next.agent.id, first.agent.id);assert.equal(next.continuity, true)
+  assert.equal(prompts.length, 1, 'the frozen role prompt is not rebuilt')
+  const next = await driver.ensureAgent(e.project, workerKey(thread.id))
+  assert.equal(next.agent.id, first.agent.id);assert.equal(next.continuity, false)
+  const live = contexts.at(-1).text()
+  assert.match(live, /新说明/);assert.match(live, /只负责校验/)
+  assert.deepEqual(installed.at(-1).current, selection)
   assert.equal(e.project.threads.size, 1)
-  assert.match(prompts[1], /新说明/);assert.match(prompts[1], /只负责校验/)
-  assert.deepEqual(installed.at(-1), selection)
-  assert.equal(e.store.bySession(first.agent.id), undefined)
-  assert.equal((await driver.ensureAgent(e.project, workerKey(thread.id))).agent.id, next.agent.id)
-})
-
-test('renaming a project keeps its conversation; changing instructions still starts the session that reads them', async t => {
-  const e = setup(t), agents = new Map()
-  const ctx = { logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: () => undefined }
-  const driver = new Driver(ctx, e.store, c => c, {})
-  driver.controller = {
-    async create(request) { const agent = { id: request.sessionId, session: { id: request.sessionId }, ctx: { on() { return () => {} }, systemPrompt: { section() {} } } };agents.set(agent.id, agent);return { sessionId: agent.id } },
-    async resolveAgent(id) { return { agent: agents.get(id) } },
-  }
-  const first = await driver.ensureAgent(e.project, 'coordinator');driver.registerScoped(first.agent)
-  await e.configure({ name: '改过的名字' })
-  const kept = await driver.ensureAgent(e.project, 'coordinator')
-  assert.equal(kept.agent.id, first.agent.id);assert.equal(kept.continuity, false)
-  await e.configure({ instructions: '新的说明' })
-  const replaced = await driver.ensureAgent(e.project, 'coordinator')
-  assert.notEqual(replaced.agent.id, first.agent.id);assert.equal(replaced.continuity, true)
 })
 
 test('retired-member threads cannot be reactivated or relayed into and leave no orphan unread work', async t => {
