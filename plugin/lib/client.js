@@ -2276,8 +2276,10 @@ window.__ModuleLoader__.load({
 
 		function projectContextItems(project) {
 			const done = (project.threads || []).filter(t => !t.resolved && t.state === "done").length;
+			const earlier = (project.chats || []).filter(c => !c.current).length;
 			return [
 				{ id: "open", label: "打开项目", icon: "enter" },
+				...(earlier ? [{ id: "history", label: "会话历史", icon: "reply" }] : []),
 				{ id: "settings", label: "项目设置", icon: "sliders" },
 				{ id: "automations", label: "自动任务", icon: "clock" },
 				...(Array.isArray(project.files) ? [{ id: "files", label: "共享文件", icon: "folder" }] : []),
@@ -2289,7 +2291,7 @@ window.__ModuleLoader__.load({
 			];
 		}
 
-		function ProjectContextMenu({ project, x, y, onClose, onOpen, onArchive, onDelete }) {
+		function ProjectContextMenu({ project, x, y, onClose, onOpen, onHistory, onArchive, onDelete }) {
 			const ref = useRef(null), items = projectContextItems(project);
 			useLayoutEffect(() => {
 				const el = ref.current;
@@ -2326,6 +2328,7 @@ window.__ModuleLoader__.load({
 			const run = id => {
 				onClose();
 				if (id === "open" || id === "settings" || id === "automations" || id === "files" || id === "memory") onOpen(id);
+				else if (id === "history") onHistory();
 				else if (id === "archive") onArchive();
 				else if (id === "delete") onDelete();
 			};
@@ -2355,10 +2358,29 @@ window.__ModuleLoader__.load({
 						h("button", { type: "button", className: "mp-btn mp-btn-strong", disabled: busy, onClick: remove }, busy ? "正在移…" : "移进回收站"))));
 		}
 
+		function ProjectHistoryDialog({ project, onClose }) {
+			const dialog = useRef(null);
+			const chats = [...(project.chats || [])].sort((a, b) => (Number(b.current) - Number(a.current)) || (b.boundAt || 0) - (a.boundAt || 0));
+			useEffect(() => { const previous = document.activeElement;dialog.current?.showModal();return () => { if (previous?.isConnected) previous.focus(); }; }, []);
+			const open = sessionId => {
+				if (typeof shell.workspace?.openSession !== "function") return;
+				onClose();
+				shell.workspace.openSession(sessionId);
+			};
+			return h("dialog", { ref: dialog, className: "mp-handoff-dialog", "aria-label": `会话历史 ${project.name}`, onCancel: e => { e.preventDefault();onClose(); } },
+				h("header", { className: "mp-trace-header" }, h("strong", null, "会话历史"), h(IconButton, { name: "close", label: "关闭会话历史", onClick: onClose })),
+				h("div", { className: "mp-handoff-form" },
+					h("p", { className: "mp-hint" }, "项目设置变更会开启新的项目对话；旧会话仍然保留，可以在这里打开。"),
+					h("div", { className: "mp4-history-list" }, chats.map(chat => h("button", { key: chat.id, type: "button", className: "mp-btn" + (chat.current ? " mp-btn-strong" : ""), onClick: () => open(chat.id) },
+						h("span", null, chat.current ? "当前会话" : `会话 #${chat.generation}`),
+						h("small", null, chat.boundAt ? `${dayLabel(chat.boundAt)} ${clock(chat.boundAt)}` : "")))),
+					h("div", { className: "mp-source-actions" }, h("button", { type: "button", className: "mp-btn", onClick: onClose }, "关闭"))));
+		}
+
 		function WorkspaceProjects({ wide }) {
 			// A sub-agent counts as the Session that sent it out, so the place it belongs to stays marked.
 			const snap = useSnapshot(), hash = useRoute(), onScreen = useOnScreenSession(), here = useRootSession(onScreen);
-			const [menu, setMenu] = useState(null), [deleting, setDeleting] = useState(null), [notice, setNotice] = useState(null);
+			const [menu, setMenu] = useState(null), [deleting, setDeleting] = useState(null), [history, setHistory] = useState(null), [notice, setNotice] = useState(null);
 			if (!wide) return h("div", { className: "mp-workspaces-rail" });
 			const route = readRoute();
 			const openMenu = (event, project) => {
@@ -2408,7 +2430,8 @@ window.__ModuleLoader__.load({
 						h("span", null, h("span", { className: "mp-workspace-recent-title" }, r.title), h("small", { className: "mp-workspace-recent-meta" }, r.hint)))),
 					notice ? h("p", { role: "status", className: "mp-workspace-empty" }, notice) : null,
 					snap.error ? h("p", { role: "status", className: "mp-workspace-empty" }, "正在重新连接") : null),
-				menu ? h(ProjectContextMenu, { project: menu.project, x: menu.x, y: menu.y, onClose: () => setMenu(null), onOpen: id => id === "open" ? openProject(menu.project.id) : openPanel(menu.project, id), onArchive: () => archiveDone(menu.project), onDelete: () => setDeleting(menu.project) }) : null,
+				menu ? h(ProjectContextMenu, { project: menu.project, x: menu.x, y: menu.y, onClose: () => setMenu(null), onOpen: id => id === "open" ? openProject(menu.project.id) : openPanel(menu.project, id), onHistory: () => setHistory(menu.project), onArchive: () => archiveDone(menu.project), onDelete: () => setDeleting(menu.project) }) : null,
+				history ? h(ProjectHistoryDialog, { project: history, onClose: () => setHistory(null) }) : null,
 				deleting ? h(ProjectDeleteDialog, { project: deleting, onClose: () => setDeleting(null), onDeleted: () => { setNotice(`「${deleting.name}」已移进回收站`);setDeleting(null); } }) : null);
 		}
 
@@ -5270,6 +5293,9 @@ html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-g
 .mp4-context-menu button:hover,.mp4-context-menu button:focus-visible{background:var(--mp4-hover);outline:none}
 .mp4-context-menu button svg{flex:none;color:var(--mp4-fg3)}
 .mp4-context-menu .mp4-context-danger{color:var(--danger-strong,rgb(217,45,32))}.mp4-context-menu .mp4-context-danger svg{color:currentColor}
+.mp4-history-list{display:flex;flex-direction:column;gap:6px;margin:10px 0}
+.mp4-history-list .mp-btn{width:100%;justify-content:space-between;gap:12px}
+.mp4-history-list small{color:var(--mp4-fg3);font-size:12px}
 .mp4-context-sep{height:.5px;margin:4px 8px;background:var(--mp4-hair2)}
 .mp4-scroll{flex:1;min-height:0;overflow:auto;overflow-anchor:none}
 .mp4-column{max-width:760px;margin:0 auto;padding:20px 24px 24px;display:flex;flex-direction:column;gap:16px;font-size:14px;line-height:1.7}

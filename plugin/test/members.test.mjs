@@ -85,6 +85,23 @@ test('configuration applies at the next wake in a new session while retaining th
   assert.equal((await driver.ensureAgent(e.project, workerKey(thread.id))).agent.id, next.agent.id)
 })
 
+test('renaming a project keeps its conversation; changing instructions still starts the session that reads them', async t => {
+  const e = setup(t), agents = new Map()
+  const ctx = { logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: () => undefined }
+  const driver = new Driver(ctx, e.store, c => c, {})
+  driver.controller = {
+    async create(request) { const agent = { id: request.sessionId, session: { id: request.sessionId }, ctx: { on() { return () => {} }, systemPrompt: { section() {} } } };agents.set(agent.id, agent);return { sessionId: agent.id } },
+    async resolveAgent(id) { return { agent: agents.get(id) } },
+  }
+  const first = await driver.ensureAgent(e.project, 'coordinator');driver.registerScoped(first.agent)
+  await e.configure({ name: '改过的名字' })
+  const kept = await driver.ensureAgent(e.project, 'coordinator')
+  assert.equal(kept.agent.id, first.agent.id);assert.equal(kept.continuity, false)
+  await e.configure({ instructions: '新的说明' })
+  const replaced = await driver.ensureAgent(e.project, 'coordinator')
+  assert.notEqual(replaced.agent.id, first.agent.id);assert.equal(replaced.continuity, true)
+})
+
 test('retired-member threads cannot be reactivated or relayed into and leave no orphan unread work', async t => {
   const e = setup(t), thread = e.project.threads.get(e.actions.openThread(e.project, { title: '旧任务', brief: '完成', assignee: '工程师' }).threadId)
   e.actions.ownerUpdateThread({ projectId: e.project.id, threadId: thread.id, state: 'done' })

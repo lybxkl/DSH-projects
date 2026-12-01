@@ -26,6 +26,31 @@ const DEBOUNCE_MS = 250
 const MAX_ROUNDS = 6
 const CHILDREN_TTL_MS = 8_000
 
+/**
+ * The project settings a session's frozen role prompt is built from. Renaming the project or picking a member's model
+ * never needs a new session; the prompt names the assistants the matching key talks to, not every task executor.
+ */
+function sessionShape(project, key, threads = project.threads) {
+  const relevant = key === COORDINATOR ? m => m.kind === 'assistant' && m.role !== 'worker'
+    : key === MIRA ? m => m.id === MIRA
+      : m => m.id === threads?.get(key.slice(2))?.assignee
+  const members = (project.members ?? []).filter(m => m.active !== false && relevant(m))
+    .map(m => [m.id, m.role ?? '', m.name ?? '', m.persona ?? '', m.preset ?? ''])
+  return JSON.stringify({ instructions: project.instructions ?? '', members })
+}
+
+/** The same shape as of a binding made at `revision`, replayed from the project log. */
+function shapeAt(project, revision, key) {
+  let state
+  for (const event of project.events ?? []) {
+    if (event.type === 'project.created') { state = event;continue }
+    if (event.type !== 'project.configured') continue
+    if (event.seq > revision) break
+    state = event
+  }
+  return state === undefined ? undefined : sessionShape(state, key, project.threads)
+}
+
 export { defaultFolder, folderName }
 
 export class Driver {
@@ -285,7 +310,7 @@ export class Driver {
     // picked up again while it still fits the project's settings, so going away and back does not cost it what it knew.
     if (binding !== undefined && (binding.runtime ?? 'dsh') !== 'dsh') {
       const earlier = project.events.findLast(e => e.type === 'session.bound' && e.key === key && (e.runtime ?? 'dsh') === 'dsh' && (e.node ?? 'local') === 'local')
-      if (earlier !== undefined && (earlier.configRevision ?? 0) === (project.configRevision ?? 0)) {
+      if (earlier !== undefined && shapeAt(project, earlier.configRevision ?? 0, key) === sessionShape(project, key)) {
         let agent = this.ctx.agents.get(earlier.sessionId)
         if (agent === undefined && controller !== undefined) {
           const resolved = await controller.resolveAgent(earlier.sessionId)
@@ -300,7 +325,7 @@ export class Driver {
           return { agent, continuity: false, returning: true }
         }
       }
-    } else if (binding !== undefined && (binding.configRevision ?? 0) === (project.configRevision ?? 0)) {
+    } else if (binding !== undefined && shapeAt(project, binding.configRevision ?? 0, key) === sessionShape(project, key)) {
       const live = this.ctx.agents.get(binding.sessionId)
       if (live !== undefined) return { agent: live, continuity: false }
       if (controller !== undefined) {

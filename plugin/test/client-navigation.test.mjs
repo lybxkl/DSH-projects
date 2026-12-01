@@ -34,17 +34,23 @@ test('the two standalone views open inside the app instead of through window.ope
 })
 
 test('a project row menu exposes settings, automations, files, memory, archiving and deletion', () => {
-  const full = { name: '运营', files: [], threads: [
+  const full = { name: '运营', files: [], chats: [
+    { id: 'chat-1', generation: 1, current: false },
+    { id: 'chat-2', generation: 2, current: true },
+  ], threads: [
     { state: 'done', resolved: false },
     { state: 'done', resolved: true },
     { state: 'working' },
   ] }
   assert.deepEqual([...client.projectContextItems(full)].filter(item => !item.separator).map(item => item.label),
-    ['打开项目', '项目设置', '自动任务', '共享文件', '项目记忆', '归档已完成的 1 个任务', '删除项目…'])
+    ['打开项目', '会话历史', '项目设置', '自动任务', '共享文件', '项目记忆', '归档已完成的 1 个任务', '删除项目…'])
   const bare = { name: '新项目', threads: [{ state: 'working' }] }
   assert.deepEqual([...client.projectContextItems(bare)].filter(item => !item.separator).map(item => item.label),
     ['打开项目', '项目设置', '自动任务', '项目记忆', '删除项目…'])
+  const currentOnly = { name: '新项目', chats: [{ id: 'chat-1', current: true }], threads: [{ state: 'working' }] }
+  assert.equal(client.projectContextItems(currentOnly).some(item => item.id === 'history'), false)
   const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(source, /onContextMenu: e => openMenu\(e, p\)/)
   assert.match(source, /className: "mp4-context-menu"/)
+  assert.match(source, /shell\.workspace\.openSession\(sessionId\)/)
 })

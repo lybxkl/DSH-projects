@@ -23,6 +23,9 @@ test('workspace navigation lists project threads, including threads with no exec
   assert.deepEqual(row.threads.map(x => x.sessionId), [null])
   store.append(projectId, { type: 'session.bound', key: 'w:' + opened.threadId, sessionId: 's-task', generation: 1 })
   assert.deepEqual(snapshot(store, driver).projects.find(x => x.id === projectId).threads.map(x => [x.id, x.sessionId]), [[opened.threadId, 's-task']])
+  store.append(projectId, { type: 'session.bound', key: 'coordinator', sessionId: 's-chat', generation: 1 })
+  const chats = snapshot(store, driver).projects.find(x => x.id === projectId).chats
+  assert.deepEqual(chats.map(c => [c.id, c.current]), [['s-chat', true]])
 })
 
 test('snapshot agrees across workspace, task and dock when a replaced session still has active children', t => {

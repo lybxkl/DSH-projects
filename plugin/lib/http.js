@@ -283,6 +283,8 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
       return {
         id: p.id, name: p.name, icon: p.icon ?? null, color: p.color ?? null, updatedAt: p.updatedAt, desc: String(p.instructions ?? '').split('\n')[0].slice(0, 120),
         chatSessionId: p.sessions.get(COORDINATOR)?.sessionId ?? null,
+        // A settings change starts a new project conversation; the earlier ones stay openable from the project menu.
+        chats: sessionHistory(p, COORDINATOR).map(s => ({ id: s.id, generation: s.generation, boundAt: s.boundAt ?? null, continuity: s.continuity, current: s.id === p.sessions.get(COORDINATOR)?.sessionId })),
         working: navigation.filter(t => t.experience.group === 'executing').length,
         waiting: threads.filter(t => t.state === 'blocked').length,
         review: threads.filter(t => t.state === 'review_ready').length,
