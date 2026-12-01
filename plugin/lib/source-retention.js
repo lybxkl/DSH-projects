@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, mkdirSync, lstatSync, readFileSync, openSync, closeSync, writeSync, writeFileSync, readSync, fsyncSync, renameSync, unlinkSync, realpathSync, fstatSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { PersonalSearchIndex, discardPersonalSearchCache } from './personal-search-index.js'
+import { ownedByCurrentUser, privateOwner, syncDir } from './private-fs.js'
 
 const DAY = 86400000
 const RAW = new Set(['pc.window', 'pc.signal', 'observation.accepted', 'connector.record'])
@@ -17,10 +18,10 @@ function sanitized(event, target, plan) {
 function regular(path) {
   let stat
   try { stat = lstatSync(path) } catch (e) { if (e.code === 'ENOENT') return null;throw e }
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid()) throw Error('保留清理文件归属无效')
+  if (!stat.isFile() || stat.isSymbolicLink() || !ownedByCurrentUser(stat)) throw Error('保留清理文件归属无效')
   return stat
 }
-function syncDirectory(path) { const fd = openSync(path, constants.O_RDONLY);try { fsyncSync(fd) } finally { closeSync(fd) } }
+const syncDirectory = syncDir
 export function retentionPolicy(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['rawDays', 'summaryDays'].includes(k))) throw Error('文字保留设置字段无效')
   const policy = { rawDays: 0, summaryDays: 0, ...value }
@@ -125,7 +126,7 @@ export class SourceRetention {
     this.validateJournal()
     mkdirSync(this.root, { recursive: true, mode: 0o700 })
     const stat = lstatSync(this.root)
-    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || stat.mode & 0o077) throw Error('保留清理目录须为私有实际目录')
+    if (!stat.isDirectory() || stat.isSymbolicLink() || !privateOwner(stat)) throw Error('保留清理目录须为私有实际目录')
     const marker = join(this.root, 'owner.json'), expected = { component: 'mira-source-retention', hubRoot: realpathSync(this.store.root), version: 1 }
     if (regular(marker)) {
       if (JSON.stringify(JSON.parse(readFileSync(marker, 'utf8'))) !== JSON.stringify(expected)) throw Error('保留清理目录归属无效')

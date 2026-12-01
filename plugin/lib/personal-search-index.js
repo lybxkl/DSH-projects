@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { constants, mkdirSync, lstatSync, realpathSync, readFileSync, readSync, openSync, closeSync, writeFileSync, fsyncSync, chmodSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { syncDir } from './private-fs.js'
 
 const APPLICATION_ID = 0x4d495253, VERSION = 1
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -48,10 +49,7 @@ export class PersonalSearchIndex {
     for (const suffix of ['', '-journal', '-wal', '-shm']) regular(this.file + suffix)
   }
 
-  syncDirectory() {
-    const fd = openSync(this.directory, constants.O_RDONLY)
-    try { fsyncSync(fd) } finally { closeSync(fd) }
-  }
+  syncDirectory() { syncDir(this.directory) }
 
   open() {
     if (this.closed) throw Error('检索索引已关闭')

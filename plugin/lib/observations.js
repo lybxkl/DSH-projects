@@ -4,6 +4,7 @@ import { openSync, fsyncSync, closeSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { FileBlobs, decodeFileChunk } from './files.js'
 import { BlobMaintenance } from './blob-maintenance.js'
+import { syncDir } from './private-fs.js'
 
 export const MAX_OBSERVATION_IMAGE = 2 * 1024 * 1024
 export const OBSERVATION_DEFAULTS = Object.freeze({ enabled: false, uploadImages: false,
@@ -137,8 +138,7 @@ export class Observations {
     // An upload ACK must survive a host crash, not just reach the JS projection.
     const fd = openSync(join(this.store.root, 'hub/events.jsonl'), 'r')
     try { fsyncSync(fd) } finally { closeSync(fd) }
-    const dir = openSync(dirname(join(this.store.root, 'hub/events.jsonl')), 'r')
-    try { fsyncSync(dir) } finally { closeSync(dir) }
+    syncDir(dirname(join(this.store.root, 'hub/events.jsonl')))
   }
   policy(deviceId) {
     const saved = this.policies.get(key(deviceId))
@@ -319,8 +319,7 @@ export class Observations {
       const live = new Set(this.liveKeys())
       for (const object of await this.blobs.listObjects()) if (targets.has(object.key) && !live.has(object.key)) await this.blobs.deleteObject(object)
       if (this.blobs instanceof FileBlobs && targets.size) {
-        const directory = openSync(this.blobs.scope(this.scope(deviceId)), 'r')
-        try { fsyncSync(directory) } finally { closeSync(directory) }
+        syncDir(this.blobs.scope(this.scope(deviceId)))
       }
       return { ok: true, through }
     })

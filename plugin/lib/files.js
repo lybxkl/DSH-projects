@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, resolve, sep, posix } from 'node:path'
 import { TextDecoder } from 'node:util'
+import { privateOwner, syncDir } from './private-fs.js'
 
 export const MAX_FILE_BYTES = 64 * 1024 * 1024
 export const FILE_CHUNK_BYTES = 512 * 1024
@@ -54,7 +55,7 @@ export class FileBlobs {
   async initialize() {
     await mkdir(this.root, { recursive: true, mode: 0o700 })
     const info = await lstat(this.root)
-    if (!info.isDirectory() || await realpath(this.root) !== this.root || info.uid !== process.getuid() || (info.mode & 0o077)) fail('文件存储不是受保护的规范目录')
+    if (!info.isDirectory() || await realpath(this.root) !== this.root || !privateOwner(info)) fail('文件存储不是受保护的规范目录')
   }
   scope(projectId) {
     if (typeof projectId !== 'string' || !projectId || projectId.length > 160 || !projectId.isWellFormed()) fail('项目身份无效')
@@ -73,6 +74,9 @@ export class FileBlobs {
     if (this.sharedLock) return this.sharedLock(run)
     await this.initialize()
     if (process.platform === 'darwin') return this.openLock(run)
+    // Windows ships no flock. One DSH host process owns the store there, so an in-process queue
+    // gives the file store the same exclusion the lock file gives elsewhere.
+    if (process.platform === 'win32') return this.queueLock(run)
     const child = spawn('flock', ['-x', join(this.root, '.quota.lock'), '-c', 'echo locked; read'], { stdio: ['pipe', 'pipe', 'ignore'] })
     let timer, settled = false
     try {
@@ -101,6 +105,12 @@ export class FileBlobs {
     }
     try { return await run() } finally { await handle.close() }
   }
+  async queueLock(run) {
+    const previous = this.quotaQueue ?? Promise.resolve()
+    const current = previous.then(run, run)
+    this.quotaQueue = current.catch(() => {})
+    return current
+  }
   async listObjects(directory = this.root) {
     await this.initialize()
     const output = []
@@ -128,7 +138,7 @@ export class FileBlobs {
     if (create) await mkdir(path, { mode: 0o700 }) .catch(error => { if (error.code !== 'EEXIST') throw error })
     let info
     try { info = await lstat(path) } catch (error) { if (error.code === 'ENOENT') fail('项目文件内容不存在');throw error }
-    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) fail('项目文件目录不受保护')
+    if (!info.isDirectory() || !privateOwner(info)) fail('项目文件目录不受保护')
     return path
   }
   async read(projectId, sha256) {
@@ -162,8 +172,7 @@ export class FileBlobs {
         else if (this.quotaBytes !== undefined && await this.usage() > this.quotaBytes) fail('文件存储配额已满', 'FILE_QUOTA_EXCEEDED')
         try { await link(temp, dest) }
         catch (error) { if (error.code !== 'EEXIST') throw error;await this.read(projectId, sha256) }
-        const dir = await open(parent, constants.O_RDONLY | constants.O_DIRECTORY)
-        try { await dir.sync() } finally { await dir.close() }
+        syncDir(parent)
         return sha256
       })
     } finally { await handle.close().catch(() => {});await unlink(temp).catch(() => {}) }
