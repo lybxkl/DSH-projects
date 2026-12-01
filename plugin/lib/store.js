@@ -346,7 +346,7 @@ export class ProjectStore {
       case 'file.published': {
         const file = project.files.get(event.path) ?? { id: event.fileId, path: event.path, versions: [] }
         file.versions.push({ id: event.fileId, path: event.path, revision: event.revision, sha256: event.sha256, size: event.size,
-          mime: event.mime, by: event.by, at: event.at, seq: event.seq })
+          mime: event.mime, ...(event.sourcePath ? { sourcePath: event.sourcePath } : {}), by: event.by, at: event.at, seq: event.seq })
         project.files.set(event.path, file)
         break
       }

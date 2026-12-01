@@ -100,6 +100,31 @@ test('the same DSH tool call replays its committed file revision after later edi
   assert.equal(await definition.execute(args, exec), first)
   assert.equal(f.store.get(f.id).events.filter(e => e.type === 'file.published').length, 2)
 })
+test('a workspace publication remembers its source path and offers a native preview only while that copy is unchanged', async t => {
+  const f = await setup(t), workspace = join(f.root, 'workspace'), out = join(workspace, 'out')
+  await mkdir(out, { recursive: true });await writeFile(join(out, 'deck.pptx'), 'DECK')
+  const files = new ProjectFiles(f.store, { deliver() {} }, { blobs: f.blobs, workspace: () => workspace })
+  const version = await files.publishWorkspace(f.id, 'owner', { path: '交付/deck.pptx', source_path: 'out/deck.pptx', expected_revision: 0 })
+  assert.equal(version.sourcePath, 'out/deck.pptx')
+  const loaded = new ProjectStore(join(f.root, 'data'), { warn() {} });loaded.load()
+  assert.equal(loaded.get(f.id).files.get('交付/deck.pptx').versions.at(-1).sourcePath, 'out/deck.pptx')
+  assert.equal(await files.nativeSource(f.id, 'owner', version), 'out/deck.pptx')
+  await writeFile(join(out, 'deck.pptx'), 'CHANGED')
+  assert.equal(await files.nativeSource(f.id, 'owner', version), null)
+})
+test('a delivered office file opens in DSH only when the task workspace still holds the same bytes', async t => {
+  const f = await setup(t), workspace = join(f.root, 'workspace');await mkdir(workspace, { recursive: true })
+  await writeFile(join(workspace, 'deck.docx'), 'DOC')
+  const files = new ProjectFiles(f.store, { deliver() {} }, { blobs: f.blobs, workspace: () => workspace })
+  const driver = { deliver() {}, turnOf: () => ({}), status: () => 'idle' }, actions = new Actions(f.store, driver, { files })
+  const project = f.store.get(f.id), { threadId } = actions.openThread(project, { title: 'Preview', brief: 'File', assignee: '工程师' })
+  f.store.append(f.id, { type: 'session.bound', key: 'w:' + threadId, sessionId: 'native-session', assignee: 'engineer' })
+  const version = await files.publishWorkspace(f.id, 'w:' + threadId, { path: '交付/deck.docx', source_path: 'deck.docx', expected_revision: 0 })
+  assert.deepEqual(await actions.nativePreview({ projectId: f.id, threadId, fileId: version.id, revision: version.revision }),
+    { sessionId: 'native-session', path: 'deck.docx' })
+  await writeFile(join(workspace, 'deck.docx'), 'NEW')
+  await assert.rejects(actions.nativePreview({ projectId: f.id, threadId, fileId: version.id, revision: version.revision }), /一致/)
+})
 
 test('the file store lock lets one holder in at a time, also between two stores on the same folder', async t => {
   const root = await mkdtemp(join(tmpdir(), 'mira-lock-'));t.after(() => rm(root, { recursive: true, force: true }))

@@ -232,6 +232,22 @@ export class Actions {
   }
 
   /**
+   * Where the task's own workspace still holds exactly a delivered version, so DSH's document preview can read it
+   * with that Session's file authorization instead of a copy.
+   */
+  async nativePreview({ projectId, threadId, fileId, revision } = {}) {
+    const project = this.store.get(projectId), thread = project.threads.get(threadId)
+    if (!thread) throw new Error('任务不存在')
+    const binding = project.sessions.get(workerKey(thread.id))
+    if (!binding?.sessionId || (binding.runtime ?? 'dsh') !== 'dsh') throw new Error('这个任务没有可用的 DSH 会话')
+    if (!this.files) throw new Error('项目文件服务尚未就绪')
+    const file = this.files.metadata(projectId, { file_id: fileId, ...(revision ? { revision: Number(revision) } : {}) })
+    const path = await this.files.nativeSource(projectId, workerKey(thread.id), file)
+    if (!path) throw new Error('工作区里没有与这版交付一致的文件，先下载再打开')
+    return { sessionId: binding.sessionId, path }
+  }
+
+  /**
    * Change who executes one task: DSH, Claude Code or Codex. Unlike a member's default this is no project
    * configuration: no revision changes, no other task is woken, and a turn that is running finishes with the
    * executor it started with; the next round goes to the new one.

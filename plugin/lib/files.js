@@ -195,7 +195,13 @@ export class FileBlobs {
 
 const mimeFor = path => ({ md: 'text/markdown', txt: 'text/plain', js: 'text/javascript', mjs: 'text/javascript', ts: 'text/plain',
   json: 'application/json', html: 'text/html', css: 'text/css', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
-  webp: 'image/webp', pdf: 'application/pdf' })[path.split('.').at(-1).toLowerCase()] ?? 'application/octet-stream'
+  webp: 'image/webp', gif: 'image/gif', pdf: 'application/pdf',
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', ogv: 'video/ogg',
+  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', oga: 'audio/ogg', flac: 'audio/flac' })[path.split('.').at(-1).toLowerCase()] ?? 'application/octet-stream'
+// Only media the browser renders in place; nothing active (HTML, SVG) is ever served inline.
+const inlineMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime',
+  'audio/mpeg', 'audio/wav', 'audio/mp4', 'audio/aac', 'audio/ogg', 'audio/flac', 'application/pdf'])
+export const inlineMimeFor = path => { const mime = mimeFor(path); return inlineMimes.has(mime) ? mime : null }
 const view = version => ({ ...version })
 export class ProjectFiles {
   constructor(store, driver, { blobs, workspace, uploadedArtifact } = {}) { this.store = store;this.driver = driver;this.blobs = blobs;this.workspace = workspace;this.uploadedArtifact = uploadedArtifact }
@@ -234,7 +240,7 @@ export class ProjectFiles {
     await this.blobs.assemble(projectId, input.chunks, input.sha256, input.size)
     return this.publishBlob(projectId, key, input)
   }
-  async publishBlob(projectId, key, { path, sha256, expected_revision = 0, requestId = randomUUID() }, internal = {}) {
+  async publishBlob(projectId, key, { path, sha256, expected_revision = 0, requestId = randomUUID(), sourcePath }, internal = {}) {
     path = filePath(path);revision(expected_revision);digest(sha256)
     if (path.startsWith('.repository/') && (key !== 'owner' || !internal.repositoryDraft)) fail('仓库快照只能由用户通过仓库导入操作发布', 'FORBIDDEN')
     if (typeof requestId !== 'string' || !requestId || requestId.length > 160) fail('文件请求身份无效')
@@ -250,6 +256,7 @@ export class ProjectFiles {
       if ((current?.revision ?? 0) !== expected_revision) fail('共享文件版本已变化，请先读取并合并最新版', 'FILE_CONFLICT')
       const event = this.store.append(projectId, { type: 'file.published', fileId: existing?.id ?? 'f_' + randomUUID().replaceAll('-', ''), path,
         revision: expected_revision + 1, sha256, size: bytes.length, mime: mimeFor(path), by, requestId, fingerprint, to: [],
+        ...(sourcePath ? { sourcePath } : {}),
         ...(key === 'owner' && internal.repositoryDraft ? { repositoryDraft: internal.repositoryDraft } : {}) })
       this.driver?.deliver?.(event, 'file')
       return this.metadata(projectId, { file_id: event.fileId, revision: event.revision })
@@ -264,9 +271,22 @@ export class ProjectFiles {
   async publishWorkspace(projectId, key, input) {
     this.writer(projectId, key);filePath(input.path)
     if (!this.workspace) fail('此入口需要节点明确上传工作文件')
-    const bytes = await readWorkspaceFile(await this.workspace(this.store.get(projectId), key), input.source_path ?? input.path)
+    const source = input.source_path ?? input.path
+    const bytes = await readWorkspaceFile(await this.workspace(this.store.get(projectId), key), source)
     const sha256 = await this.blobs.put(projectId, bytes)
-    return this.publishBlob(projectId, key, { ...input, sha256 })
+    return this.publishBlob(projectId, key, { ...input, sha256, sourcePath: source })
+  }
+  /** The workspace copy DSH's own document preview can open, or null once that copy moved or changed. */
+  async nativeSource(projectId, key, version) {
+    if (!this.workspace) return null
+    const root = await this.workspace(this.store.get(projectId), key)
+    for (const source of [...new Set([version.sourcePath, version.path].filter(value => typeof value === 'string' && value))]) {
+      try {
+        if (hash(await readWorkspaceFile(root, source)) !== version.sha256) continue
+        return source.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
+      } catch { /* a source path that moved or differs is not a preview candidate */ }
+    }
+    return null
   }
   async publishArtifact(projectId, key, input) {
     if (Object.hasOwn(input, 'sha256')) fail('文件摘要由节点传输层提供，不接受模型参数', 'FORBIDDEN')

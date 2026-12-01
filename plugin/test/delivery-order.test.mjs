@@ -9,6 +9,21 @@ runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8
 })
 
 // E2E #23: the 交付 tab opened on the earliest draft, with the final file folded below it.
+test('Office documents route to DSH\'s own document preview through their Session workspace address', () => {
+  for (const name of ['方案.docx', 'a.doc', '表.xlsx', 'x.xls', 'p.pptx', 'old.ppt']) assert.equal(client.isNativeDocPath(name), true)
+  assert.equal(client.isNativeDocPath('report.pdf'), false)
+  assert.equal(client.sessionResourceAddress('session-1', '交付/方案 一.docx'),
+    'dsh-resource://file/session/session-1/%E4%BA%A4%E4%BB%98/%E6%96%B9%E6%A1%88%20%E4%B8%80.docx')
+})
+
+test('videos, audio and PDFs are recognised for preview even when their stored mime is generic', () => {
+  assert.equal(client.mediaKind('成片.mp4', 'application/octet-stream'), 'video')
+  assert.equal(client.mediaKind('voice.m4a', ''), 'audio')
+  assert.equal(client.mediaKind('notes.md', 'text/markdown'), null)
+  assert.equal(client.isPdfPath('report.PDF'), true)
+  assert.equal(client.isPdfPath('notes.md', 'text/markdown'), false)
+})
+
 test('a task\'s delivered files are listed newest first, so the 交付 tab opens on the last delivery', () => {
   const project = { files: [
     { path: 'draft.md', at: 1, by: { threadId: 't_a' } },

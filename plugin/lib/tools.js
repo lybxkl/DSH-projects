@@ -451,7 +451,7 @@ export function createTools({ defineTool, store, driver, actions, files, devices
       },
     })
     add('worker', {
-      name: 'artifact_publish', description: '明确发布当前线程工作目录中的一份普通文件，单份最多64MiB。path是共享库路径，source_path可选且必须相对当前工作目录。新文件版本0；更新必须带当前版本。之后用post_message(file_paths)附加，不自动扫描或上传目录。',
+      name: 'artifact_publish', description: '明确发布当前线程工作目录中的一份普通文件，单份最多64MiB。path是共享库路径，source_path可选且必须相对当前工作目录；Office 文件请带上 source_path，交付里可直接用 DSH 原生预览打开。新文件版本0；更新必须带当前版本。之后用post_message(file_paths)附加，不自动扫描或上传目录。',
       parameters: { path: { type: 'string', required: true }, source_path: { type: 'string' }, expected_revision: { type: 'integer', required: true } }, output: STRING_OUT,
       async execute(args, exec) {
         const { project, key } = caller(exec)

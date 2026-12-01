@@ -14,7 +14,7 @@ import { diaryHtml } from './dream.js'
 import { todayHtml } from './today-page.js'
 import { conversationDetail, historyWindowDetail, workersView } from './workers-view.js'
 import { workersHtml } from './workers-page.js'
-import { decodeFileChunk } from './files.js'
+import { decodeFileChunk, inlineMimeFor } from './files.js'
 import { sessionHistory, taskExperience } from './task-experience.js'
 import { runtimeView } from './external-runtime.js'
 import { agentProfile } from './agent-profile.js'
@@ -321,6 +321,23 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
   }
 }
 
+/** One byte range from a Range header, so media can seek; multi-range requests fall back to the full body. */
+function byteRange(header, total) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(header ?? '').trim())
+  if (!match || (match[1] === '' && match[2] === '')) return null
+  let start, end
+  if (match[1] === '') {
+    const suffix = Number(match[2])
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { invalid: true }
+    start = Math.max(0, total - suffix);end = total - 1
+  } else {
+    start = Number(match[1]);end = match[2] === '' ? total - 1 : Number(match[2])
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end) return { invalid: true }
+  }
+  if (start >= total) return { invalid: true }
+  return { start, end: Math.min(end, total - 1) }
+}
+
 /**
  * Register the routes.
  * @returns one disposer that removes them and releases waiting long-polls.
@@ -331,9 +348,21 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
       if (!files) throw new Error('项目文件服务尚未就绪')
       const query = new URL(request.url).searchParams, projectId = query.get('projectId')
       const { file, bytes } = await files.read(projectId, { file_id: query.get('fileId'), ...(query.has('revision') ? { revision: Number(query.get('revision')) } : {}) })
-      return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length),
-        'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(file.path.split('/').at(-1)),
+      const name = file.path.split('/').at(-1)
+      const inline = query.get('inline') === '1' ? inlineMimeFor(file.path) : null
+      if (!inline) return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length),
+        'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(name),
         'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'" } })
+      // Inline responses carry their real type so video, audio and PDF render in place, and byte ranges so playback can seek.
+      const total = bytes.length, headers = { 'content-type': inline, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+        'content-disposition': 'inline', 'accept-ranges': 'bytes' }, range = byteRange(request.headers.get('range'), total)
+      if (range?.invalid) return new Response(null, { status: 416, headers: { ...headers, 'content-range': `bytes */${total}` } })
+      if (range) {
+        const body = bytes.subarray(range.start, range.end + 1)
+        return new Response(body, { status: 206, headers: { ...headers, 'content-length': String(body.length),
+          'content-range': `bytes ${range.start}-${range.end}/${total}` } })
+      }
+      return new Response(bytes, { headers: { ...headers, 'content-length': String(total) } })
     } catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })
   // One assistant's profile for the 助理 page: wake rules, the instructions it reads, model and harness, the strategy.
@@ -564,6 +593,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             if (!driver.external) throw new Error('当前环境未开启外部执行')
             return json(await driver.external.takeover(project, workerKey(body.threadId)))
           }
+          case 'nativePreview': return json(await actions.nativePreview(body))
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
           case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model }))
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))

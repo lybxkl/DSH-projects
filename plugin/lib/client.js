@@ -63,6 +63,7 @@ window.__ModuleLoader__.load({
 		};
 		const pageViewURL = page => new URL(PAGE_VIEWS[page].url, document.baseURI).href;
 		const fileURL = (projectId, fileId, revision) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, ...(revision ? { revision: String(revision) } : {}) });
+		const inlineFileURL = (projectId, fileId, revision) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, inline: "1", ...(revision ? { revision: String(revision) } : {}) });
 
 		async function act(op, body) {
 			const res = await fetch(ACTION_URL, {
@@ -2629,7 +2630,15 @@ window.__ModuleLoader__.load({
 		}
 
 		/** The files a task published to the project's shared files. */
-		const canPreview = f => /\.(html?|md|markdown)$/i.test(f.path || "") || /^image\//.test(f.mime || "");
+		const canPreview = f => /\.(html?|md|markdown)$/i.test(f.path || "") || /^image\//.test(f.mime || "") || /\.(png|jpe?g|gif|webp|svg)$/i.test(f.path || "");
+		const isVideoPath = path => /\.(mp4|m4v|webm|mov|ogv)$/i.test(path || "");
+		const isAudioPath = path => /\.(mp3|wav|m4a|aac|ogg|oga|flac)$/i.test(path || "");
+		/** Video or audio, from the stored mime or the path; files published before the mime map grew were stored as octet-stream. */
+		const mediaKind = (path, mime) => /^video\//i.test(mime || "") || isVideoPath(path) ? "video" : /^audio\//i.test(mime || "") || isAudioPath(path) ? "audio" : null;
+		const isPdfPath = (path, mime) => mime === "application/pdf" || /\.pdf$/i.test(path || "");
+		const isSvgPath = (path, mime) => mime === "image/svg+xml" || /\.svg$/i.test(path || "");
+		/** Electron only embeds a PDF when Chromium's viewer is on; otherwise the download is the honest offer, not a blank frame. */
+		const pdfViewable = () => { try { return navigator.pdfViewerEnabled === true || [...(navigator.plugins || [])].some(p => /pdf/i.test(p.name || "")); } catch (_e) { return false; } };
 		/**
 		 * The 交付 tab's order: the file to look at first on top, the rest newest first. Among what came in with the last
 		 * delivery (within a minute of the newest file), a page comes before a document, and both before their screenshots.
@@ -2697,11 +2706,27 @@ window.__ModuleLoader__.load({
 		function openDocTab(projectId, file) {
 			try { shell.sidebar?.openResource(docAddress(projectId, file), { kind: DOC_TAB_KIND }); return true; } catch (_e) { return false; }
 		}
+		/** Office types DSH's own document preview renders: doc/docx/ppt/pptx native, xls/xlsx as sheets or fallback. */
+		const NATIVE_DOC_RE = /\.(docx?|pptx?|xlsx?)$/i;
+		const isNativeDocPath = path => NATIVE_DOC_RE.test(path || "");
+		/** The address DSH's document preview claims: a file inside one Session's workspace. */
+		const sessionResourceAddress = (sessionId, path) => "dsh-resource://file/session/" + encodeURIComponent(sessionId) + "/" + String(path).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").split("/").map(encodeURIComponent).join("/");
 		const isMarkdownPath = (path, mime) => /\.(md|markdown)$/i.test(path) || mime === "text/markdown";
 		const isHtmlPath = (path, mime) => /\.html?$/i.test(path) || mime === "text/html";
 		const isImagePath = (path, mime) => /^image\/(png|jpe?g|gif|webp|svg\+xml)$/.test(mime || "") || /\.(png|jpe?g|gif|webp|svg)$/i.test(path);
-		/** A file's content as the owner reads it: Markdown rendered, a web page in a sandboxed frame, an image as itself, else plain text. */
+		/** A file's content as the owner reads it: Markdown rendered, a web page in a sandboxed frame, an image as itself, media and PDF in place, else plain text. */
 		function DocContent({ path, mime, text, src, name }) {
+			const kind = mediaKind(path, mime), [failed, setFailed] = useState(false);
+			if (kind === "video") return failed
+				? h("p", { className: "mp4-muted mp4-dfile-note" }, "这个视频在这台机器上播放不了，下载后用本地播放器看。")
+				: h("video", { className: "mp4-dfile-video", src, controls: true, playsInline: true, preload: "metadata", onError: () => setFailed(true) });
+			if (kind === "audio") return failed
+				? h("p", { className: "mp4-muted mp4-dfile-note" }, "这段音频在这台机器上播放不了，下载后用本地播放器听。")
+				: h("audio", { className: "mp4-dfile-audio", src, controls: true, preload: "metadata", onError: () => setFailed(true) });
+			if (isPdfPath(path, mime)) return pdfViewable()
+				? h("iframe", { className: "mp4-dfile-frame mp4-dfile-pdf", title: name, src })
+				: h("p", { className: "mp4-muted mp4-dfile-note" }, "这台机器不能内嵌显示 PDF，下载后再打开。");
+			if (isSvgPath(path, mime)) return text === null ? h(Loading, null) : h("img", { className: "mp4-dfile-img", src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(text), alt: name });
 			if (isImagePath(path, mime)) return h("img", { className: "mp4-dfile-img", src, alt: name });
 			if (text === null) return h(Loading, null);
 			if (isMarkdownPath(path, mime)) return h("div", { className: "mp-markdown mp4-dfile-md" }, h(P.MarkdownText, { text, labels: MARKDOWN_LABELS }));
@@ -2717,15 +2742,16 @@ window.__ModuleLoader__.load({
 		function DocTab({ useTabInfo }) {
 			const info = useTabInfo ? useTabInfo() : null, doc = docOf(info?.tab?.contentId);
 			const [text, setText] = useState(null), [error, setError] = useState(null);
-			const src = doc ? fileURL(doc.projectId, doc.fileId, doc.revision) : null;
+			const src = doc ? inlineFileURL(doc.projectId, doc.fileId, doc.revision) : null;
+			const readText = doc ? (!isImagePath(doc.path) || isSvgPath(doc.path)) && !mediaKind(doc.path) && !isPdfPath(doc.path) : false;
 			useEffect(() => {
-				if (!doc || isImagePath(doc.path)) return;
+				if (!readText) return;
 				let alive = true;
 				setText(null); setError(null);
-				fetch(src, { credentials: "same-origin" }).then(r => { if (!r.ok) throw Error("文件暂不可读"); return r.text(); })
+				fetch(fileURL(doc.projectId, doc.fileId, doc.revision), { credentials: "same-origin" }).then(r => { if (!r.ok) throw Error("文件暂不可读"); return r.text(); })
 					.then(t => { if (alive) setText(t); }, e => { if (alive) setError(e.message); });
 				return () => { alive = false; };
-			}, [src]);
+			}, [src, readText]);
 			if (!doc) return h("div", { className: "mp4-tabpane" }, h("p", { className: "mp4-muted" }, "这个标签页的文件信息丢了，回到任务的交付里再点一次。"));
 			const dir = doc.path.slice(0, doc.path.length - doc.name.length).replace(/\/$/, "");
 			return h("div", { className: "mp4-doc" },
@@ -2733,8 +2759,8 @@ window.__ModuleLoader__.load({
 					h("span", { className: "mp4-doc-meta mp4-ell" }, parts(dir, `第 ${doc.revision} 版`)),
 					h("button", { type: "button", className: "mp4-pill-btn", onClick: () => { if (!draftIntoVisible(`请修改 ${doc.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改"),
 					h("a", { className: "mp4-dfile-dl", href: fileURL(doc.projectId, doc.fileId), download: true, title: "下载", "aria-label": `下载 ${doc.name}` }, h(Icon, { name: "download", size: 16 }))),
-				h("div", { className: "mp4-doc-body" + (isHtmlPath(doc.path) ? " mp4-doc-body-wide" : "") },
-					error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { path: doc.path, text, src, name: doc.name })));
+				h("div", { className: "mp4-doc-body" + (isHtmlPath(doc.path) || isPdfPath(doc.path) ? " mp4-doc-body-wide" : "") },
+					error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { key: src, path: doc.path, text: readText ? text : null, src, name: doc.name })));
 		}
 
 		/**
@@ -2743,14 +2769,18 @@ window.__ModuleLoader__.load({
 		 */
 		function DeliveredFile({ project, file, startOpen = false }) {
 			const [open, setOpen] = useState(false), [text, setText] = useState(null), [error, setError] = useState(null);
-			// A web page renders in a sandboxed frame (scripts may run, but it gets no access to this page or its cookies); an image shows as itself.
-			const isImage = isImagePath(file.path, file.mime), isHtml = isHtmlPath(file.path, file.mime);
-			const readable = isImage || ((file.mime.startsWith("text/") || file.mime === "application/json") && file.size <= 512 * 1024);
+			// A web page renders in a sandboxed frame (scripts may run, but it gets no access to this page or its cookies); an image shows as itself; video, audio and PDF play in place; Office goes to DSH's own document preview.
+			const mime = file.mime || "", isImage = isImagePath(file.path, mime), isSvg = isSvgPath(file.path, mime), isHtml = isHtmlPath(file.path, mime);
+			const kind = mediaKind(file.path, mime), pdf = isPdfPath(file.path, mime), office = isNativeDocPath(file.path), nativeDoc = office && Boolean(file.by?.threadId);
+			const needsText = !kind && !pdf && !office && (!isImage || isSvg);
+			const readable = isImage || Boolean(kind) || pdf || nativeDoc || ((mime.startsWith("text/") || mime === "application/json") && file.size <= 512 * 1024);
+			const canInline = isImage || Boolean(kind) || pdf || needsText;
 			const name = file.path.split("/").at(-1), dir = file.path.slice(0, file.path.length - name.length).replace(/\/$/, "");
-			useEffect(() => { if (startOpen && readable) toggle(); }, []);
+			useEffect(() => { if (startOpen && readable && (isImage || needsText)) toggle(); }, []);
 			const toggle = async () => {
+				setError(null);
 				setOpen(v => !v);
-				if (text !== null || isImage) return;
+				if (text !== null || !needsText) return;
 				try {
 					const response = await fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" });
 					if (!response.ok) throw Error("文件暂不可读");
@@ -2758,15 +2788,26 @@ window.__ModuleLoader__.load({
 				} catch (e) { setError(e.message); }
 			};
 			const openTab = () => { if (!openDocTab(project.id, file)) toggle(); };
+			// DSH's preview reads the task's workspace copy, so the Host first proves it holds these exact bytes.
+			const openNative = async () => {
+				setError(null);
+				try {
+					const spot = await act("nativePreview", { projectId: project.id, threadId: file.by.threadId, fileId: file.id, revision: file.revision });
+					if (typeof shell.sidebar?.openResource !== "function") throw Error("先在这个任务自己的会话里打开");
+					shell.sidebar.openResource(sessionResourceAddress(spot.sessionId, spot.path));
+				} catch (e) { setError(String(e?.message || e)); }
+			};
+			const wide = isHtml || isImage || pdf;
 			return h("div", { className: "mp4-dfile" },
 				h("div", { className: "mp4-dfile-row" },
-					h("button", { type: "button", className: "mp4-dfile-main", disabled: !readable, title: readable ? "在新标签页打开" : undefined, onClick: readable ? openTab : undefined },
+					h("button", { type: "button", className: "mp4-dfile-main", disabled: !readable, title: readable ? (nativeDoc ? "在 DSH 文档预览中打开" : "在新标签页打开") : undefined, onClick: readable ? (nativeDoc ? openNative : openTab) : undefined },
 						h(Icon, { name: "note", size: 16 }),
 						h("span", { className: "mp4-dfile-text" }, h("b", { className: "mp4-ell" }, name), h("span", { className: "mp4-ell" }, parts(dir, sizeLabel(file.size), `第 ${file.revision} 版`)))),
-					readable ? h("button", { type: "button", className: "mp4-dfile-dl", "aria-expanded": open, title: open ? "收起预览" : "在这里预览", "aria-label": `${open ? "收起" : "预览"} ${name}`, onClick: toggle },
+					readable && canInline ? h("button", { type: "button", className: "mp4-dfile-dl", "aria-expanded": open, title: open ? "收起预览" : "在这里预览", "aria-label": `${open ? "收起" : "预览"} ${name}`, onClick: toggle },
 						h("span", { className: "mp-sec-chev" + (open ? " mp-sec-chev-on" : "") }, h(Icon, { name: "chevron", size: 12 }))) : null,
 					h("a", { className: "mp4-dfile-dl", href: fileURL(project.id, file.id), download: true, title: "下载", "aria-label": `下载 ${name}` }, h(Icon, { name: "download", size: 16 }))),
-				open ? h("div", { className: "mp4-dfile-preview" + (isHtml || isImage ? " mp4-dfile-preview-wide" : "") }, h("div", { className: "mp4-dfile-bar" }, h("button", { type: "button", className: "mp4-pill-btn", onClick: e => { if (!draftInto(e.currentTarget, `请修改 ${file.path}：`) && !draftIntoVisible(`请修改 ${file.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改")), error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { path: file.path, mime: file.mime, text, src: fileURL(project.id, file.id, file.revision), name })) : null);
+				!open && error ? h("p", { className: "mp4-err mp4-dfile-hint" }, error) : null,
+				open ? h("div", { className: "mp4-dfile-preview" + (wide ? " mp4-dfile-preview-wide" : "") }, h("div", { className: "mp4-dfile-bar" }, h("button", { type: "button", className: "mp4-pill-btn", onClick: e => { if (!draftInto(e.currentTarget, `请修改 ${file.path}：`) && !draftIntoVisible(`请修改 ${file.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改")), error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { key: file.revision, path: file.path, mime, text, src: inlineFileURL(project.id, file.id, file.revision), name })) : null);
 		}
 
 		/** What was counted when a task last changed hands, in a few words. */
@@ -5724,7 +5765,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-tl-chips{gap:12px;margin-top:8px}.mp4-tl-chip{background:none;padding:0;border-radius:0;color:var(--mp4-fg3)}.mp4-tl-chip:hover{color:var(--mp4-fg);text-decoration:underline;text-underline-offset:3px}
 .mp4-krow .mp4-wrow-top{display:flex;align-items:baseline;gap:16px;min-width:0}.mp4-krow .mp4-wrow-top>b{flex:1;min-width:0}.mp4-krow .mp4-wrow-top>.mp4-krow-acts{padding-left:0;font-weight:400}
 .mp-observation-item-main>:nth-child(n+3){display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
-.mp4-dfile-preview-wide{max-height:none;padding:0}.mp4-dfile-frame{display:block;width:100%;height:520px;border:0;background:#fff}.mp4-dfile-img{display:block;max-width:100%;height:auto;margin:0 auto}
+.mp4-dfile-preview-wide{max-height:none;padding:0}.mp4-dfile-frame{display:block;width:100%;height:520px;border:0;background:#fff}.mp4-dfile-img{display:block;max-width:100%;height:auto;margin:0 auto}.mp4-dfile-video{display:block;width:100%;max-height:360px;margin:0 auto;border-radius:8px;background:#000}.mp4-dfile-audio{display:block;width:100%;margin:8px 0}.mp4-dfile-note{margin:0;padding:16px 12px;text-align:center}.mp4-dfile-hint{margin:0;padding:4px 0 0 40px}.mp4-doc-body .mp4-dfile-video{max-height:calc(100vh - 220px)}.mp4-doc-body .mp4-dfile-audio{margin:24px auto}
 .mp4-setlist>.mp4-file-item{padding:0 0 12px}.mp4-setlist .mp4-file-item .mp4-dfile{border:0;margin:0;border-radius:0}.mp4-setlist .mp4-file-item .mp4-file-acts{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:0;padding-left:40px;font-size:14px;line-height:24px}
 .mp-retention-dialog .mp-handoff-form>label{flex-direction:row;align-items:center;justify-content:space-between;gap:12px;font-size:14px;line-height:24px;color:var(--rx-gray-12)}.mp-retention-dialog .mp-handoff-form>label>select{width:160px;flex:none}
 
@@ -5985,7 +6026,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.executionRows = executionRows;
 		exports.livePosts = livePosts;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
-		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
+		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.recentTasks = recentTasks; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
