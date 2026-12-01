@@ -293,8 +293,10 @@ export class ProjectFiles {
     return this.uploadedArtifact ? this.publishBlob(projectId, key, { ...input, sha256: this.uploadedArtifact.sha256 }) : this.publishWorkspace(projectId, key, input)
   }
   attachments(projectId, paths = []) {
-    if (!Array.isArray(paths) || paths.length > 8) fail('每条消息最多附加8份文件')
-    return [...new Set(paths)].map(path => { const file = this.metadata(projectId, { path });return { fileId: file.id, path: file.path, revision: file.revision } })
+    if (!Array.isArray(paths)) fail('每条消息最多附加16份文件')
+    const unique = [...new Set(paths)]
+    if (unique.length > 16) fail('每条消息最多附加16份文件')
+    return unique.map(path => { const file = this.metadata(projectId, { path });return { fileId: file.id, path: file.path, revision: file.revision } })
   }
   static text(bytes) {
     try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes) }

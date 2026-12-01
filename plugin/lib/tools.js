@@ -117,7 +117,7 @@ export function createTools({ defineTool, store, driver, actions, files, devices
     description: '发一条消息给用户。协调员和记忆助理发在项目群聊，执行者发在自己的线程里。这是用户能看到你说话的唯一方式。',
     parameters: {
       text: { type: 'string', required: true, description: '消息正文，先说结论，简短。' },
-      file_paths: { type: 'array', items: { type: 'string' }, description: '明确附加的项目共享文件路径，最多8份；先artifact_publish或project_files_write，不能直接附工作目录文件。' },
+      file_paths: { type: 'array', items: { type: 'string' }, description: '明确附加的项目共享文件路径，最多16份（重复路径只算一份）；先artifact_publish或project_files_write，不能直接附工作目录文件。' },
     },
     output: STRING_OUT,
     async execute(args, exec) {

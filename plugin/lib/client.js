@@ -2773,7 +2773,7 @@ window.__ModuleLoader__.load({
 			const mime = file.mime || "", isImage = isImagePath(file.path, mime), isSvg = isSvgPath(file.path, mime), isHtml = isHtmlPath(file.path, mime);
 			const kind = mediaKind(file.path, mime), pdf = isPdfPath(file.path, mime), office = isNativeDocPath(file.path), nativeDoc = office && Boolean(file.by?.threadId);
 			const needsText = !kind && !pdf && !office && (!isImage || isSvg);
-			const readable = isImage || Boolean(kind) || pdf || nativeDoc || ((mime.startsWith("text/") || mime === "application/json") && file.size <= 512 * 1024);
+			const readable = isImage || Boolean(kind) || pdf || nativeDoc || ((mime.startsWith("text/") || mime === "application/json") && file.size <= 2 * 1024 * 1024);
 			const canInline = isImage || Boolean(kind) || pdf || needsText;
 			const name = file.path.split("/").at(-1), dir = file.path.slice(0, file.path.length - name.length).replace(/\/$/, "");
 			useEffect(() => { if (startOpen && readable && (isImage || needsText)) toggle(); }, []);

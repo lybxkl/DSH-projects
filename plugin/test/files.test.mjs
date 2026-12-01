@@ -89,6 +89,15 @@ test('message attachments require existing files and retain stable identities ac
   await f.files.writeText(f.id, 'owner', { path: 'deliver.md', text: 'two', expected_revision: 1 })
   assert.equal(f.files.attachments(f.id, ['deliver.md'])[0].fileId, one.id)
 })
+test('message attachments allow 16 unique files and count duplicates once', async t => {
+  const f = await setup(t), paths = Array.from({ length: 16 }, (_, i) => `bulk-${i}.txt`)
+  for (const path of paths) await f.files.writeText(f.id, 'owner', { path, text: path, expected_revision: 0 })
+  assert.equal(f.files.attachments(f.id, paths).length, 16)
+  assert.equal(f.files.attachments(f.id, [...paths, paths[0]]).length, 16)
+  assert.throws(() => f.files.attachments(f.id, [...paths, 'extra.txt']), /16份/)
+  await f.files.writeText(f.id, 'owner', { path: 'extra.txt', text: 'x', expected_revision: 0 })
+  assert.throws(() => f.files.attachments(f.id, [...paths, 'extra.txt']), /16份/)
+})
 test('the same DSH tool call replays its committed file revision after later edits', async t => {
   const f = await setup(t), driver = { deliver() {}, turnOf: () => ({}), status: () => 'idle' }, actions = new Actions(f.store, driver, { files: f.files })
   const project = f.store.get(f.id), { threadId } = actions.openThread(project, { title: 'Replay', brief: 'File', assignee: '工程师' })
