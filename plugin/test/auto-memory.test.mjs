@@ -441,6 +441,21 @@ test('what the assistant reads: empty until there is a line, forgotten lines gon
   assert.match(hubRolePrompt(s.hub()), /自动从他自己打的字里挑出/)
 })
 
+test('a button registered later does not turn the owner’s earlier identical words into a canned message', async t => {
+  const s = await setup(t)
+  const before = s.say('看看今天的安排')
+  await sleep(3)
+  s.hubActions.cannedText({ text: '看看今天的安排' })
+  const after = s.say('看看今天的安排')
+  assert.deepEqual(ownerWords(s.hub(), cannedTexts(s.hub())).map(w => w.id), [before.messageId],
+    'only the message sent after the button was registered is masked')
+  assert.notEqual(before.messageId, after.messageId)
+  s.answers.push({ notes: [{ text: '看今天的安排', quote: '看看今天的安排', message: 'm1', kind: 'preference' }] })
+  s.clock.now = morning()
+  await s.memory.tick()
+  assert.deepEqual(s.texts(), ['看今天的安排'])
+})
+
 test('a button’s text is registered once, whatever its spacing; the page’s message keeps only the part the owner typed', async t => {
   const s = await setup(t)
   s.hubActions.cannedText({ text: ' 看看今天\n有什么 ' })
@@ -513,7 +528,7 @@ test('the assistant’s session gets 关于你 as it stands at each turn; projec
   await settle([env.driver, env.hubDriver])
   const others = [...env.agents.values()].filter(agent => agent !== env.assistant)
   assert.ok(others.length > 0, 'the project has sessions')
-  for (const agent of others) assert.equal(agent.contexts.length, 0)
+  for (const agent of others) for (const spec of agent.contexts) assert.doesNotMatch(spec.text(), /关于用户/, 'project sessions never get 关于你')
 })
 
 test('the wake text the platform sends the assistant and her own replies are not the owner’s words, end to end', async t => {
@@ -564,4 +579,204 @@ test('the page’s operations reach the same actions: undo, seen, and registerin
     const typed = await post({ op: 'aboutAdd', text: '我在北京', source: { kind: 'auto', category: 'fact', quote: '伪造' } })
     assert.deepEqual(env.hub().about.get(typed.body.itemId).source, { kind: 'typed' }, 'the page cannot pose as the background reader')
   } finally { dispose() }
+})
+
+test('a queued message is read as it stands now: edits count, and one deleted before delivery never does', async t => {
+  const s = await setup(t)
+  const { projectId } = s.projects.createProject({ name: '队列项目' })
+  const posted = s.sayIn(projectId, '我喜欢旧的说法')
+  const project = s.projects.get(projectId)
+  assert.deepEqual(ownerWords(project).map(w => w.text), ['我喜欢旧的说法'])
+  s.projects.append(projectId, { type: 'message.edited', messageId: posted.messageId, text: '我喜欢新的说法' })
+  assert.deepEqual(ownerWords(project).map(w => w.text), ['我喜欢新的说法'], 'the queued edit is what the owner sent')
+  s.projects.append(projectId, { type: 'message.removed', messageId: posted.messageId })
+  assert.deepEqual(ownerWords(project), [], 'a message deleted before anyone read it is not the owner’s words')
+})
+
+test('an automatic line leaves 关于你 when its source is deleted or no longer contains the quote, unless the owner touched it', async t => {
+  const s = await setup(t)
+  const gone = s.auto('回答先给结论', '回答先给结论')
+  s.hubStore.append(HUB_ID, { type: 'message.removed', messageId: gone.source.messageId })
+  await s.memory.tick()
+  assert.equal(gone.forgottenAt !== null, true)
+  assert.equal(gone.forgottenWhy, 'source_gone')
+  assert.deepEqual(s.texts(), [])
+
+  const touched = s.auto('回答先给依据', '回答先给依据')
+  s.hubActions.aboutEdit({ itemId: touched.id, text: '回答先给依据，再给例子' })
+  s.hubStore.append(HUB_ID, { type: 'message.removed', messageId: touched.source.messageId })
+  await s.memory.tick()
+  assert.equal(touched.forgottenAt, null, 'an edited line is the owner’s, not the reader’s, to keep or drop')
+  assert.deepEqual(s.texts(), ['回答先给依据，再给例子'])
+})
+
+test('a long backlog is read oldest first in pages, without skipping the first words', async t => {
+  const s = await setup(t)
+  for (let i = 1; i <= 35; i++) s.say(`第 ${i} 条`)
+  const words = ownerWords(s.hub())
+  s.clock.now = morning()
+  assert.deepEqual(await s.memory.tick(), { scanned: 1, added: 0 })
+  let scans = s.scans()
+  assert.equal(scans.length, 1)
+  assert.match(scans[0].input, /\[m30\]/)
+  assert.doesNotMatch(scans[0].input, /第 31 条/)
+  assert.equal(s.events('about.scanned')[0].through, words[29].seq)
+  await s.memory.tick()
+  scans = s.scans()
+  assert.equal(scans.length, 2)
+  assert.match(scans[1].input, /第 35 条/)
+  assert.equal(s.events('about.scanned')[1].through, words[34].seq)
+  assert.deepEqual(s.memory.pending(), [])
+})
+
+test('a page of edited words does not strand the rest behind the old cursor', async t => {
+  const s = await setup(t)
+  const messages = []
+  for (let i = 1; i <= 31; i++) messages.push(s.say(`第 ${i} 条`))
+  s.clock.now = morning()
+  await s.memory.tick()
+  await s.memory.tick()
+  assert.equal(s.events('about.scanned').length, 2)
+  await sleep(3)
+  messages.forEach((message, i) => s.hubStore.append(HUB_ID, { type: 'message.edited', messageId: message.messageId, text: `改 ${i + 1} 条` }))
+  await s.memory.tick()
+  assert.equal(s.events('about.scanned').length, 3)
+  assert.equal(s.events('about.scanned').at(-1).through, messages[29].seq)
+  await s.memory.tick()
+  assert.equal(s.events('about.scanned').length, 4)
+  assert.deepEqual(s.memory.pending(), [])
+})
+
+test('a replacement still fits when 关于你 is at its limit', async t => {
+  const s = await setup(t)
+  for (let i = 0; i < ABOUT_MAX; i++) s.hubActions.aboutAdd({ text: `自己写的第 ${i} 条` })
+  const old = s.live()[0]
+  const said = s.say('以后周报都用表格')
+  const word = ownerWords(s.hub()).find(w => w.seq === said.seq)
+  const result = s.hubActions.aboutAuto({ text: '周报用表格', quote: '以后周报都用表格', kind: 'preference', replaces: old.id }, word, HUB_ID)
+  assert.equal(result.unchanged, undefined)
+  assert.equal(s.live().length, ABOUT_MAX)
+  assert.equal(old.forgottenWhy, 'replaced')
+  assert.equal(s.live().some(item => item.text === '周报用表格'), true)
+})
+
+test('restoring a replaced line retires the replacement; an edited automatic line cannot be undone', async t => {
+  const s = await setup(t)
+  const old = s.auto('周报写长文', '周报写长文')
+  const said = s.say('周报以后别写长文了，用表格')
+  const word = ownerWords(s.hub()).find(w => w.seq === said.seq)
+  s.hubActions.aboutAuto({ text: '周报用表格', quote: '用表格', kind: 'correction', replaces: old.id }, word, HUB_ID)
+  const fresh = s.live().find(item => item.text === '周报用表格')
+  assert.ok(fresh)
+  s.hubActions.aboutRestore({ itemId: old.id })
+  assert.equal(old.forgottenAt, null)
+  assert.ok(aboutProtected(old))
+  assert.equal(fresh.forgottenWhy, 'restored')
+  assert.ok(ownerForgot(fresh))
+  assert.deepEqual(s.texts(), ['周报写长文'])
+
+  const line = s.auto('回答先给结论', '回答先给结论')
+  s.hubActions.aboutEdit({ itemId: line.id, text: '回答先给结论再给依据' })
+  assert.throws(() => s.hubActions.aboutUndo({ itemId: line.id }), /改过/)
+})
+
+test('restoring an old line follows the whole replacement chain, not just the first replacement', async t => {
+  const s = await setup(t)
+  const a = s.hub().about.get(s.hubActions.aboutAdd({ text: '周报写长文' }).itemId)
+  const bSaid = s.say('周报以后别写长文了，用表格')
+  s.hubActions.aboutAuto({ text: '周报用表格', quote: '用表格', kind: 'correction', replaces: a.id }, ownerWords(s.hub()).find(w => w.seq === bSaid.seq), HUB_ID)
+  const b = s.live().find(item => item.text === '周报用表格')
+  assert.ok(b)
+  const cSaid = s.say('周报以后都看板，写正文太慢')
+  s.hubActions.aboutAuto({ text: '周报用看板', quote: '周报以后都看板', kind: 'correction', replaces: b.id }, ownerWords(s.hub()).find(w => w.seq === cSaid.seq), HUB_ID)
+  const c = s.live().find(item => item.text === '周报用看板')
+  assert.ok(c)
+  assert.deepEqual([a.forgottenWhy, b.forgottenWhy, c.forgottenAt], ['replaced', 'replaced', null])
+
+  s.hubActions.aboutRestore({ itemId: a.id })
+  assert.deepEqual(s.texts(), ['周报写长文'])
+  assert.equal(c.forgottenWhy, 'restored')
+  assert.ok(ownerForgot(c))
+
+  const dSaid = s.say('回答先给依据')
+  const d = s.hub().about.get(s.hubActions.aboutAdd({ text: '回答先给结论' }).itemId)
+  s.hubActions.aboutAuto({ text: '回答先给依据', quote: '回答先给依据', kind: 'correction', replaces: d.id }, ownerWords(s.hub()).find(w => w.seq === dSaid.seq), HUB_ID)
+  const e = s.live().find(item => item.text === '回答先给依据')
+  const fSaid = s.say('回答先给依据，再给例子')
+  s.hubActions.aboutAuto({ text: '回答先给依据再给例子', quote: '回答先给依据，再给例子', kind: 'correction', replaces: e.id }, ownerWords(s.hub()).find(w => w.seq === fSaid.seq), HUB_ID)
+  const f = s.live().find(item => item.text === '回答先给依据再给例子')
+  s.hubActions.aboutEdit({ itemId: f.id, text: '回答先给依据再给例子（我改过）' })
+  assert.throws(() => s.hubActions.aboutRestore({ itemId: d.id }), /先改或忘掉那条/)
+  assert.equal(f.forgottenAt, null, 'a protected successor keeps its place until the owner changes it')
+})
+
+test('an automatic line is retracted when its source message is edited away', async t => {
+  const s = await setup(t)
+  const edited = s.auto('回答先给结论', '回答先给结论')
+  s.hubStore.append(HUB_ID, { type: 'message.edited', messageId: edited.source.messageId, text: '回答先给依据' })
+  await s.memory.tick()
+  assert.equal(edited.forgottenWhy, 'source_gone')
+})
+
+test('a slow model cannot write a line from a source message that changed while it was thinking', async t => {
+  const s = await setup(t)
+  const said = s.say('以后周报都用表格')
+  s.clock.now = morning()
+  s.memory.complete = async () => {
+    s.hubStore.append(HUB_ID, { type: 'message.edited', messageId: said.messageId, text: '以后周报都用看板' })
+    return JSON.stringify({ notes: [{ text: '周报用表格', quote: '周报都用表格', message: 'm1', kind: 'preference' }] })
+  }
+  const result = await s.memory.tick()
+  assert.equal(result.added, 0)
+  assert.deepEqual(s.texts(), [])
+  assert.deepEqual(s.events('about.scanned').at(-1).rejected, ['引的不是他那条消息里的原话'])
+  assert.equal(s.events('about.scanned').at(-1).through, said.seq - 1, 'the cursor stays before the edited message')
+})
+
+test('words edited while the model was thinking are read again on the next tick', async t => {
+  const s = await setup(t)
+  const said = s.say('以后周报都用表格')
+  s.clock.now = morning()
+  let first = true
+  s.memory.complete = async () => {
+    if (first) {
+      first = false
+      s.hubStore.append(HUB_ID, { type: 'message.edited', messageId: said.messageId, text: '以后周报都用看板' })
+      return JSON.stringify({ notes: [{ text: '周报用表格', quote: '周报都用表格', message: 'm1', kind: 'preference' }] })
+    }
+    return JSON.stringify({ notes: [{ text: '周报用看板', quote: '周报都用看板', message: 'm1', kind: 'preference' }] })
+  }
+  assert.deepEqual(await s.memory.tick(), { scanned: 1, added: 0 })
+  const through = s.events('about.scanned').at(-1).through
+  assert.equal(through, said.seq - 1)
+  assert.deepEqual(await s.memory.tick(), { scanned: 1, added: 1 })
+  assert.deepEqual(s.texts(), ['周报用看板'])
+})
+
+test('a project deleted while the model is thinking does not get a line after it is gone', async t => {
+  const s = await setup(t)
+  const { projectId } = s.projects.createProject({ name: '会被删掉的项目' })
+  s.sayIn(projectId, '以后都用英文')
+  s.clock.now = morning()
+  s.memory.complete = async () => {
+    s.projects.append(projectId, { type: 'project.deleted', by: OWNER })
+    return JSON.stringify({ notes: [{ text: '用英文', quote: '以后都用英文', message: 'm1', kind: 'preference' }] })
+  }
+  assert.deepEqual(await s.memory.tick(), { scanned: 1, added: 0 })
+  assert.deepEqual(s.texts(), [])
+})
+
+test('a queued message edited after its first scan is read again', async t => {
+  const s = await setup(t)
+  const said = s.say('以后周报用表格')
+  s.clock.now = morning()
+  s.answers.push({ notes: [{ text: '周报用表格', quote: '周报用表格', message: 'm1', kind: 'preference' }] })
+  assert.deepEqual(await s.memory.tick(), { scanned: 1, added: 1 })
+  assert.deepEqual(s.texts(), ['周报用表格'])
+  await sleep(3)
+  s.hubStore.append(HUB_ID, { type: 'message.edited', messageId: said.messageId, text: '以后周报用看板' })
+  s.answers.push({ notes: [{ text: '周报用看板', quote: '周报用看板', message: 'm1', kind: 'preference' }] })
+  assert.deepEqual(await s.memory.tick(), { scanned: 1, added: 1 })
+  assert.deepEqual(s.texts(), ['周报用看板'])
+  assert.equal(s.events('about.scanned').length, 2)
 })

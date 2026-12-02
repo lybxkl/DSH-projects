@@ -21,6 +21,7 @@ import { Driver, defaultFolder } from './driver.js'
 import { Actions, finalText, toolPaths } from './actions.js'
 import { MiraService } from './mira.js'
 import { createTools, visibleTo, maskPluginTools } from './tools.js'
+import { warmNativeTools } from './native-tools.js'
 import { registerRoutes } from './http.js'
 import { HubActions, HubService, ensureHub, hubContinuity, hubLiveContext, hubRolePrompt, hubWakeText } from './hub.js'
 import { AutoMemory } from './auto-memory.js'
@@ -58,6 +59,8 @@ export const inject = ['tools', 'agents', 'sessions', 'connection', 'systemPromp
  * @param {{ dataDir?: string }} [config]
  */
 export function apply(ctx, config = {}) {
+  // Sessions must run on a native tool table (see native-tools.js); load the executor before the first one starts.
+  void warmNativeTools(ctx.logger)
   if (config.runtime === 'container-node') return import('./runtime/node-plugin.js').then(module => module.applyContainerNode(ctx))
   if (config.runtime === 'postgres-lab') return import('./runtime/plugin.js').then(module => module.applyPostgresLab(ctx, config))
   const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -202,6 +205,8 @@ export function apply(ctx, config = {}) {
 
   // v4 harness (E2E #12): Sessions whose typed words were just passed on to the task's current executor (see below).
   const passedOn = new WeakMap()
+  // DSH removes then re-inserts a message when it is steered or edited; only a removal that nothing follows is a delete.
+  const removedLater = new Map()
   ctx.on('agent/pre-step', (payload, next) => {
     const at = passedOn.get(payload.agent)
     if (at === undefined) return next()
@@ -214,31 +219,82 @@ export function apply(ctx, config = {}) {
   // Only messages the web composer stamped as the user's count; the driver's wakes carry `mira-projects`.
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     if (message?.source?.kind !== 'user') return
+    // A removal followed by this insertion was steering or an edit, not a delete.
+    const pendingRemoval = removedLater.get(`${agent.id}|${message.id}`)
+    if (pendingRemoval !== undefined) { clearTimeout(pendingRemoval);removedLater.delete(`${agent.id}|${message.id}`) }
     const body = (Array.isArray(message.content) ? message.content : []).filter(part => part?.type === 'text').map(part => part.text).join('\n').trim()
     if (!body) return
+    // v4 harness (E2E #12): after a task changes executor its old DSH Session can still be on the owner's screen. What is
+    // typed or steered there goes to whoever runs the task now, and the old Session does not run it: two executors never work one task.
+    const forwardTyped = () => {
+      try {
+        if (!actions.redirectTyped({ sessionId: agent.id, text: body })) return false
+        // The wake that comes with the words would open a turn with nothing in it, and the model would answer the silence.
+        // That one turn is refused. A turn already running is left to finish: executors change only between turns.
+        if (agent.status !== 'running') passedOn.set(agent, Date.now())
+        if (agent.inbox.remove(message.id) !== false) driver.retireQueuedUploads?.(agent, message)
+        return true
+      } catch (error) { ctx.logger.warn('mira-projects: passing typed words to the task\'s executor failed', error);return false }
+    }
+    // A queued message moved to steering or edited is inserted again; the project already recorded the owner's words once.
+    if (driver.seenInsertion?.(agent.id, message.id)) {
+      if (hub?.store.bySession(agent.id)?.key === MIRA) return
+      if (forwardTyped()) return
+      const binding = store.bySession(agent.id)
+      if (binding !== undefined && (binding.key.startsWith('w:') || binding.key === COORDINATOR)) {
+        const threadId = binding.key === COORDINATOR ? null : binding.key.slice(2)
+        try { actions.recordNativeEdit({ projectId: binding.projectId, threadId, nativeId: message.id, text: body }) } catch (error) { ctx.logger.warn('mira-projects: recording a queue edit failed', error) }
+        store.touch()
+      }
+      return
+    }
     // Mira's own Session is her conversation with the owner.
     if (hub?.store.bySession(agent.id)?.key === MIRA) {
       try { hub.personal.mirrorNative({ text: body }) } catch (error) { ctx.logger.warn('mira-projects: recording a message to Mira failed', error) }
       return
     }
-    // v4 harness (E2E #12): after a task changes executor its old DSH Session can still be on the owner's screen. What is
-    // typed there goes to whoever runs the task now, and the old Session does not run it: two executors never work one task.
-    try {
-      if (actions.redirectTyped({ sessionId: agent.id, text: body })) {
-        // The wake that comes with the words would open a turn with nothing in it, and the model would answer the silence.
-        // That one turn is refused. A turn already running is left to finish: executors change only between turns.
-        if (agent.status !== 'running') passedOn.set(agent, Date.now())
-        agent.inbox.remove(message.id)
-        return
-      }
-    } catch (error) { ctx.logger.warn('mira-projects: passing typed words to the task\'s executor failed', error) }
+    if (forwardTyped()) return
     const binding = store.bySession(agent.id)
     if (binding === undefined || !(binding.key.startsWith('w:') || binding.key === COORDINATOR)) return
+    // A message queued before a host restart was recorded in an earlier process; its steered re-insertion is the same words,
+    // and DSH's own edit of it still needs to reach the project record.
+    const threadId = binding.key === COORDINATOR ? null : binding.key.slice(2)
+    try {
+      if (actions.nativeMirrored({ projectId: binding.projectId, threadId, nativeId: message.id })) {
+        actions.recordNativeEdit({ projectId: binding.projectId, threadId, nativeId: message.id, text: body })
+        store.touch()
+        return
+      }
+    } catch (error) { ctx.logger.warn('mira-projects: checking a typed message failed', error) }
     // The project conversation is the project assistant's own Session; a task is its executor's.
     try {
-      if (binding.key === COORDINATOR) actions.mirrorNativeChat({ projectId: binding.projectId, text: body })
-      else actions.mirrorNativeMessage({ projectId: binding.projectId, threadId: binding.key.slice(2), text: body })
+      if (binding.key === COORDINATOR) actions.mirrorNativeChat({ projectId: binding.projectId, text: body, nativeId: message.id })
+      else actions.mirrorNativeMessage({ projectId: binding.projectId, threadId, text: body, nativeId: message.id })
     } catch (error) { ctx.logger.warn('mira-projects: recording a typed message failed', error) }
+  })
+
+  // A queued message DSH has started reading is no longer waiting; refresh the pages that offer its controls.
+  ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    if (message?.source?.kind !== 'user') return
+    const binding = store.bySession(agent.id)
+    if (binding === undefined || !(binding.key.startsWith('w:') || binding.key === COORDINATOR)) return
+    store.touch()
+  })
+
+  // A queued message deleted in DSH (here or in its own queue) never reached the task: drop it from the project too.
+  ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    if (message?.source?.kind !== 'user') return
+    const binding = store.bySession(agent.id)
+    if (binding === undefined || !(binding.key.startsWith('w:') || binding.key === COORDINATOR)) return
+    const id = `${agent.id}|${message.id}`
+    const previous = removedLater.get(id)
+    if (previous !== undefined) clearTimeout(previous)
+    removedLater.set(id, setTimeout(() => {
+      removedLater.delete(id)
+      const threadId = binding.key === COORDINATOR ? null : binding.key.slice(2)
+      try { actions.recordNativeRemoval({ projectId: binding.projectId, threadId, nativeId: message.id }) } catch (error) { ctx.logger.warn('mira-projects: recording a queue removal failed', error) }
+      store.touch()
+    }, 60))
   })
 
   // v4: the project conversation is the project assistant's own Session, so the text that ends its turn is what the owner

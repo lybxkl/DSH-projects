@@ -141,6 +141,15 @@ test('personal agent may search the web and schedule her own turns, but still no
   assert.match(guard({ name: 'bash' }), /hub_task_open/)
 })
 
+test('the assistant gets her policy from the current DSH tool registry', () => {
+  let guard, policy
+  const tools = { registrations: { getAll: () => [{ name: 'hub_search' }, { name: 'bash' }] }, restrict: value => { policy = value }, guard: fn => { guard = fn } }
+  restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search']))
+  assert.deepEqual(policy.deny, ['bash'])
+  assert.equal(guard({ name: 'run_code' }), undefined)
+  assert.equal(guard({ name: 'hub_search' }), undefined)
+})
+
 test('personal agent may read files the owner attached and no other file', t => {
   const root = mkdtempSync(join(tmpdir(), 'mira-attachments-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

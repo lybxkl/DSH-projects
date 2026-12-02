@@ -47,6 +47,8 @@ export class Driver {
     this.slots = new Map()
     /** agent id → active woken turn */
     this.turns = new Map()
+    /** "agent|message" identities already seen in the inbox; moving one to steering inserts it again. */
+    this.inserted = new Set()
     this.scoped = new WeakSet()
     this.watched = new WeakSet()
     this.stopped = false
@@ -78,6 +80,147 @@ export class Driver {
     return slot && slot.timer !== null ? 'queued' : 'idle'
   }
 
+  /**
+   * Stop the turn a project session is running now. Input already queued stays in the inbox, so the owner's
+   * words and any project message the driver still owes are not lost. The driver's own loop delivers the
+   * project unread right after the aborted turn settles.
+   */
+  interrupt(projectId, key) {
+    try {
+      const binding = this.store.projects?.get(projectId)?.sessions.get(key)
+      if (binding === undefined || (binding.runtime ?? 'dsh') !== 'dsh') return false
+      const agent = this.ctx.agents.get(binding.sessionId)
+      if (agent === undefined || agent.status !== 'running') return false
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      // The driver's own loop is waiting on whenIdle; it must not add a nudge after this aborted turn.
+      if (this.turns.has(binding.sessionId)) {
+        const slot = this.slots.get(`${projectId}|${key}`)
+        if (slot?.running) slot.interrupted = true
+      }
+      return true
+    } catch { return false }
+  }
+
+  /** The newest project event a session has actually read, so a queued relay knows it is still changeable. */
+  readThrough(projectId, key) {
+    try {
+      const project = this.store.projects?.get(projectId)
+      const cursor = project?.cursors?.get(key) ?? 0
+      const binding = project?.sessions.get(key)
+      const agent = binding === undefined ? undefined : this.ctx.agents.get(binding.sessionId)
+      const turn = agent === undefined ? undefined : this.turns.get(agent.id)
+      return Math.max(cursor, turn?.readThrough ?? 0)
+    } catch { return 0 }
+  }
+
+  /** The owner's own messages waiting for their next turn in a task's DSH session. */
+  queued(projectId, key) {
+    return this.queuedItems(projectId, key).length
+  }
+
+  /** Those messages with the words a screen can show; one carrying non-text content is listed but cannot be edited. */
+  queuedItems(projectId, key) {
+    try {
+      const project = this.store.projects?.get(projectId), binding = project?.sessions.get(key)
+      if (binding === undefined || (binding.runtime ?? 'dsh') !== 'dsh') return []
+      // A task another runner took over no longer reads this DSH inbox; its queue is not ours to offer.
+      if (key.startsWith('w:') && (this.external?.provider?.(project, key) ?? 'dsh') !== 'dsh') return []
+      const pending = this.ctx.agents.get(binding.sessionId)?.inbox?.nextTurn ?? []
+      return pending.filter(message => message?.source?.kind === 'user').map(message => {
+        const blocks = Array.isArray(message.content) ? message.content : []
+        const texts = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text)
+        return { id: message.id, text: texts.join('\n'), editable: blocks.length > 0 && texts.length === blocks.length }
+      })
+    } catch { return [] }
+  }
+
+  /** The queued occurrence to change; only the owner's words, and only while DSH has not started on them. */
+  pendingQueue(projectId, key, messageId) {
+    const binding = this.store.projects?.get(projectId)?.sessions.get(key)
+    if (binding === undefined || (binding.runtime ?? 'dsh') !== 'dsh') throw new Error('这段对话现在不是由 DSH 在跑，不能在这里插话')
+    const agent = this.ctx.agents.get(binding.sessionId)
+    if (agent === undefined) throw new Error('这段 DSH 对话暂时不在，先打开它再试')
+    if (typeof messageId !== 'string' || !messageId) throw new Error('没有这条排队消息')
+    const message = (agent.inbox?.nextTurn ?? []).find(item => item?.id === messageId && item.source?.kind === 'user')
+    if (message === undefined) throw new Error('这条排队消息已经开始执行，或者已经不在队列里')
+    return { agent, message }
+  }
+
+  /** Replace the words of one queued message; DSH reads the new text when the running turn ends. */
+  editQueued(projectId, key, messageId, text) {
+    const { agent, message } = this.pendingQueue(projectId, key, messageId)
+    const blocks = Array.isArray(message.content) ? message.content : []
+    if (blocks.length === 0 || blocks.some(block => block?.type !== 'text' || typeof block.text !== 'string')) throw new Error('这条排队消息含非文本内容，暂不支持编辑')
+    if (agent.inbox.replace(messageId, { ...message, content: [{ type: 'text', text }] }) === false) throw new Error('这条排队消息已经开始执行，或者已经不在队列里')
+    this.store.touch()
+    return { id: messageId, text }
+  }
+
+  /** DSH binds a queued prompt's uploads to its `rpcId`; a prompt removed outside DSH's own queue must retire them too. */
+  retireQueuedUploads(agent, message) {
+    const source = message?.source
+    if (source?.kind !== 'user' || !('rpcId' in source)) return
+    try { this.ctx.fileUploads?.retirePrompt?.(agent, source.rpcId) } catch (error) {
+      this.ctx.logger.warn('mira-projects: retiring the uploads of a removed queued message failed', error)
+    }
+  }
+
+  /** Withdraw one queued message before DSH reads it. */
+  removeQueued(projectId, key, messageId) {
+    const { agent, message } = this.pendingQueue(projectId, key, messageId)
+    if (agent.inbox.remove(messageId) === false) throw new Error('这条排队消息已经开始执行，或者已经不在队列里')
+    this.retireQueuedUploads(agent, message)
+    this.store.touch()
+    return { id: messageId }
+  }
+
+  /**
+   * A queued message moved to the next step, or steered from DSH's own queue, is inserted twice. The platform
+   * records the owner's words once; a second sighting of the same identity is not a second message.
+   */
+  seenInsertion(agentId, messageId) {
+    const key = `${agentId}|${messageId}`
+    if (this.inserted.has(key)) return true
+    this.inserted.add(key)
+    if (this.inserted.size > 10_000) this.inserted.delete(this.inserted.values().next().value)
+    return false
+  }
+
+  /**
+   * Interrupt a running task and send the owner's queued messages now: stop the active turn while keeping
+   * the inbox, then move their next-turn messages to the next step so DSH reads them at the next boundary.
+   */
+  async flushQueued(projectId, key) {
+    const binding = this.store.projects?.get(projectId)?.sessions.get(key)
+    if (binding === undefined || (binding.runtime ?? 'dsh') !== 'dsh') throw new Error('这段对话现在不是由 DSH 在跑，不能在这里插话')
+    const agent = this.ctx.agents.get(binding.sessionId)
+    const ownerTurn = message => message?.source?.kind === 'user'
+    const pending = () => (agent?.inbox?.nextTurn ?? []).filter(ownerTurn)
+    if (agent === undefined) throw new Error('这段 DSH 对话暂时不在，先打开它再试')
+    if (pending().length === 0) throw new Error('没有排队的消息')
+    if (agent.status === 'running') {
+      const slot = this.turns.has(binding.sessionId) ? this.slots.get(`${projectId}|${key}`) : undefined
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      // The driver's own loop is waiting on whenIdle; it must not add a nudge after this aborted turn.
+      if (slot?.running) slot.interrupted = true
+      await agent.whenIdle()
+    }
+    let count = 0
+    for (const message of pending()) {
+      if (!agent.inbox.remove(message.id)) continue
+      try { agent.steer(message) } catch (error) {
+        // Never lose the owner's words if steering fails after the message left the queue.
+        if (![...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(pending => pending.id === message.id)) {
+          try { agent.inbox.append('next-turn', message) } catch { /* the agent is gone */ }
+        }
+        throw error
+      }
+      count++
+    }
+    this.store.touch()
+    return { ok: true, count }
+  }
+
   /** Re-announce unread inbox items after a Host restart (at-least-once). */
   recover() {
     for (const project of this.store.projects.values()) {
@@ -94,7 +237,7 @@ export class Driver {
     const id = `${projectId}|${key}`
     let slot = this.slots.get(id)
     if (slot === undefined) {
-      slot = { timer: null, running: false, again: false, reason, wokenThrough: 0 }
+      slot = { timer: null, running: false, again: false, reason, wokenThrough: 0, interrupted: false }
       this.slots.set(id, slot)
     }
     slot.reason = reason
@@ -455,15 +598,22 @@ export class Driver {
         const notice = this.pendingContinuity.delete(agent.id) || continuity
         const text = this.text.wakeText(project, key, unread, slot.reason, returning ? RETURN_NOTICE : notice ? this.text.continuityNotice(project, key) : '')
         try {
+          const interruptedNow = () => { if (!slot.interrupted) return false;slot.interrupted = false;return true }
+          const recordInterrupted = () => {
+            if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
+            this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged: false, interrupted: true })
+          }
           agent.followup(this.makeMessage([{ type: 'text', text }]))
           await this.ctx.sessions.flush(agent.session)
           await agent.whenIdle()
+          if (interruptedNow()) { recordInterrupted(); continue }
           let nudged = false
           let unanswered = false
           if (!turn.platform && !this.stopped) {
             nudged = true
             agent.followup(this.makeMessage([{ type: 'text', text: this.text.nudge }]))
             await agent.whenIdle()
+            if (interruptedNow()) { recordInterrupted(); continue }
           } else if (addressed && !turn.replied && !this.stopped) {
             // bug 19 (cloud-run-10 R6): 「@Mira 帮我记一句」 got a memory_write and no reply, so the owner saw nothing.
             // One follow-up asks for a line (or an explicit no_reply); the turn is recorded as unanswered either way.
@@ -471,12 +621,15 @@ export class Driver {
             nudged = true
             agent.followup(this.makeMessage([{ type: 'text', text: this.text.unanswered }]))
             await agent.whenIdle()
+            if (interruptedNow()) { recordInterrupted(); continue }
           }
           await this.devices?.assertStopped(projectId, key)
           if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
           this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged, ...(unanswered ? { unanswered: true } : {}) })
         } finally {
           this.turns.delete(agent.id)
+          // An interrupt that arrived after the turn's last check has nothing left to abort; never carry it to the next one.
+          if (slot.interrupted) slot.interrupted = false
         }
       }
     } catch (error) {

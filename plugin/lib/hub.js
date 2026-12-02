@@ -36,12 +36,14 @@ export const HUB_DAILY_CARDS = 5
 export const ABOUT_MAX = 100
 export const ABOUT_TEXT_MAX = 200
 export const ABOUT_KINDS = ['preference', 'correction', 'fact']
-/** The owner dropped this line themself (忘掉, or 撤销 on an automatic note): it must never be written back. Lines retired by the tidy or by a replacement do not count. */
-export const ownerForgot = item => item.forgottenAt !== null && (item.forgottenWhy == null || item.forgottenWhy === 'undone')
+/** The owner dropped this line themself (忘掉, 撤销 on an automatic note, or restoring the line it replaced): it must never be written back. Lines retired by the tidy or by a replacement do not count. */
+export const ownerForgot = item => item.forgottenAt !== null && (item.forgottenWhy == null || item.forgottenWhy === 'undone' || item.forgottenWhy === 'restored')
 /** The evening tidy may retire only lines the background reader wrote and the owner never touched. */
 export const aboutProtected = item => item.source?.kind !== 'auto' || item.history.length > 0 || item.kept === true
 const SECRET_LIKE = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bghp_[A-Za-z0-9]{20,}|\bxox[abp]-[A-Za-z0-9-]{10,}|\bAKIA[A-Z0-9]{12,}|[A-Za-z0-9_-]{32,}|\d{15,}/
 const MAX_OPEN = 6
+/** One hub-memory section never holds more than this many lines. */
+const HUB_SECTION_MAX = 10
 /** A task the board already lists may be pushed to the desktop only after it has waited this long. */
 const INTERRUPT_AFTER_MS = 12 * 60 * 60_000
 
@@ -85,6 +87,21 @@ function text(value, field, max) {
   return value.trim().slice(0, max)
 }
 
+/** The part the owner actually typed, or null when a page or a button supplied the words. */
+function ownerTyped(message, hub) {
+  if (message?.author?.kind !== 'human' || message.trust !== 'principal' || typeof message.text !== 'string') return null
+  const flat = value => String(value).replace(/\s+/g, ' ').trim()
+  if (message.native === true) {
+    const words = flat(message.text)
+    if (words === '') return null
+    const canned = hub?.events.some(event => event.type === 'owner.canned' && flat(event.text) === words
+      && (event.at === undefined || message.at === undefined || event.at <= message.at))
+    return canned ? null : message.text
+  }
+  const typed = typeof message.typed === 'string' ? message.typed.trim() : ''
+  return typed !== '' && message.text.includes(typed) ? typed : null
+}
+
 /**
  * Commands on the hub log, from the steward's tools and from the owner.
  */
@@ -112,7 +129,7 @@ export class HubActions {
       const m = /^([\w-]+)#(\d+)$/.exec(String(raw).trim())
       if (m === null) throw new Error(`${field} 的格式是 项目id#seq，比如 p_ab12#7：${String(raw).slice(0, 40)}`)
       const [, projectId, seq] = m
-      const log = projectId === HUB_ID ? this.hub : this.projects.projects.get(projectId)
+      const log = projectId === HUB_ID ? this.hub : this.projects.projects.get(projectId) ?? this.projects.trash.get(projectId)
       if (log === undefined || log.hub && projectId !== HUB_ID) throw new Error(`${field} 引用了不存在的项目：${projectId}`)
       if (Number(seq) < 1 || Number(seq) > log.seq) throw new Error(`${field} 引用了不存在的动态：${raw}`)
       if (!clean.includes(`${projectId}#${seq}`)) clean.push(`${projectId}#${seq}`)
@@ -155,7 +172,7 @@ export class HubActions {
     let dropped = 0
     for (const s of HUB_SECTIONS) {
       if (sections[s] === undefined) { memory[s] = previous[s] ?? []; continue }
-      const items = this.items(sections[s], s, { max: 10, textMax: 120 })
+      const items = this.items(sections[s], s, { max: HUB_SECTION_MAX, textMax: 120 })
       memory[s] = items.filter(item => !forgotten.has(item.text))
       dropped += items.length - memory[s].length
     }
@@ -184,12 +201,12 @@ export class HubActions {
   }
 
   /** The owner writes a line about themself in the 记忆 tab. */
-  aboutAdd({ text: value }, source = { kind: 'typed' }) {
+  aboutAdd({ text: value }, source = { kind: 'typed' }, { atCapacity = false } = {}) {
     const clean = this.aboutText(value)
     const live = this.aboutLive()
     const same = live.find(item => item.text === clean)
     if (same) return { ok: true, itemId: same.id, unchanged: true }
-    if (live.length >= ABOUT_MAX) throw new Error(`「关于你」最多 ${ABOUT_MAX} 条，先忘掉几条再加`)
+    if (live.length >= ABOUT_MAX && !atCapacity) throw new Error(`「关于你」最多 ${ABOUT_MAX} 条，先忘掉几条再加`)
     const itemId = `ab_${randomBytes(5).toString('hex')}`
     this.hubStore.append(HUB_ID, { type: 'about.added', itemId, text: clean, source, by: source.kind === 'typed' ? { kind: 'human', id: 'owner' } : source.kind === 'auto' ? { kind: 'system', id: 'auto-memory' } : { kind: 'assistant', id: MIRA } })
     return { ok: true, itemId }
@@ -204,8 +221,11 @@ export class HubActions {
     const said = typeof quote === 'string' ? quote.trim() : ''
     if (said === '') throw new Error('quote 不能为空：引他那条消息里的原话')
     if (said.length > ABOUT_TEXT_MAX) throw new Error(`quote 最多 ${ABOUT_TEXT_MAX} 字，只引最关键的那一句`)
-    if (typeof message?.text !== 'string' || !message.text.includes(said)) throw new Error('quote 必须是他那条消息里的原话，一字不差')
+    const own = ownerTyped(message, this.hub)
+    if (own === null) throw new Error('quote 必须是他自己打的字，页面或按钮替他说的不算')
+    if (!own.includes(said)) throw new Error('quote 必须是他那条消息里的原话，一字不差')
     const clean = this.aboutText(value)
+    if (SECRET_LIKE.test(clean) || SECRET_LIKE.test(said)) throw new Error('像是密钥或证件号，不记')
     const hub = this.hub
     const dropped = hub.aboutOrder.map(id => hub.about.get(id)).some(item => ownerForgot(item) && item.source?.messageId === message.id && (item.source.quote === said || item.text === clean))
     if (dropped) throw new Error('这一条他已经让你忘掉了；除非他重新说一遍，不要再记')
@@ -233,8 +253,28 @@ export class HubActions {
   aboutRestore({ itemId }) {
     const item = this.aboutItem(itemId)
     if (item.forgottenAt === null) return { ok: true, itemId, unchanged: true }
-    if (this.aboutLive().some(other => other.text === item.text)) throw new Error('已经有一条一样的了')
-    if (this.aboutLive().length >= ABOUT_MAX) throw new Error(`「关于你」最多 ${ABOUT_MAX} 条，先忘掉几条再恢复`)
+    // Follow a replacement chain to the line that still stands: A replaced by B and B later replaced by C means
+    // restoring A must answer to C, not to the already-forgotten B.
+    let newer = item.replacedBy ? this.hub.about.get(item.replacedBy) : undefined
+    const seen = new Set([item.id])
+    while (newer && newer.forgottenAt !== null) {
+      if (seen.has(newer.id) || !newer.replacedBy) { newer = undefined; break }
+      seen.add(newer.id)
+      newer = this.hub.about.get(newer.replacedBy)
+    }
+    const replacing = newer && newer.forgottenAt === null && item.forgottenWhy !== 'merged' ? newer : undefined
+    if (replacing) {
+      // Bringing back a line that a newer line still replaces would leave two contradictory memories live.
+      if (replacing.source?.kind !== 'auto' || aboutProtected(replacing)) {
+        throw new Error(`这条被「${replacing.text.slice(0, 40)}」取代了；先改或忘掉那条，再恢复这条`)
+      }
+    }
+    // Check the state the restore will leave behind before changing anything: a refused restore must not retire the
+    // line that still stands.
+    const liveAfter = this.aboutLive().filter(other => other.id !== replacing?.id)
+    if (liveAfter.some(other => other.text === item.text)) throw new Error('已经有一条一样的了')
+    if (liveAfter.length >= ABOUT_MAX) throw new Error(`「关于你」最多 ${ABOUT_MAX} 条，先忘掉几条再恢复`)
+    if (replacing) this.hubStore.append(HUB_ID, { type: 'about.forgotten', itemId: replacing.id, by: { kind: 'human', id: 'owner' }, reason: 'restored', replacedBy: item.id })
     this.hubStore.append(HUB_ID, { type: 'about.restored', itemId, by: { kind: 'human', id: 'owner' } })
     return { ok: true, itemId }
   }
@@ -260,7 +300,7 @@ export class HubActions {
     const old = typeof replaces === 'string' ? hub.about.get(replaces) : undefined
     const overturned = old && old.forgottenAt === null && old.text !== clean ? old : undefined
     const result = this.aboutAdd({ text: clean }, { kind: 'auto', ref: `${where}#${word.seq}`, messageId: word.id, quote: said, category: kind, where, threadId: word.threadId ?? null,
-      ...(overturned ? { replaces: overturned.id, replacedText: overturned.text } : {}) })
+      ...(overturned ? { replaces: overturned.id, replacedText: overturned.text } : {}) }, { atCapacity: overturned !== undefined })
     if (overturned && !result.unchanged) this.hubStore.append(HUB_ID, { type: 'about.forgotten', itemId: overturned.id, by: { kind: 'system', id: 'auto-memory' }, reason: 'replaced', replacedBy: result.itemId })
     return result
   }
@@ -277,11 +317,20 @@ export class HubActions {
     return { ok: true, itemId: item.id }
   }
 
+  /** The message an automatic line quoted was deleted or changed; the line is no longer the owner's words. */
+  aboutSourceGone({ itemId }) {
+    const item = this.aboutItem(itemId)
+    if (item.forgottenAt !== null || item.source?.kind !== 'auto' || aboutProtected(item)) return { ok: true, itemId, unchanged: true }
+    this.hubStore.append(HUB_ID, { type: 'about.forgotten', itemId, by: { kind: 'system', id: 'auto-memory' }, reason: 'source_gone' })
+    return { ok: true, itemId }
+  }
+
   /** 撤销 on an automatic note: the line goes, it is never written back, and the line it replaced (if any) returns. */
   aboutUndo({ itemId }) {
     const item = this.aboutItem(itemId)
     if (item.source?.kind !== 'auto') throw new Error('这一条不是自动记下的')
     if (item.forgottenAt !== null) return { ok: true, itemId, unchanged: true }
+    if (aboutProtected(item)) throw new Error('这条你改过或恢复过，不能再按自动记忆撤销；要恢复被替换的那条，先把它忘掉')
     const owner = { kind: 'human', id: 'owner' }
     this.hubStore.append(HUB_ID, { type: 'about.forgotten', itemId, by: owner, reason: 'undone' })
     const old = item.source.replaces ? this.hub.about.get(item.source.replaces) : undefined
@@ -326,7 +375,9 @@ export class HubActions {
   }
 
   memoryRestore({ section, text: value }) {
+    if (!HUB_SECTIONS.includes(section)) throw new Error('没有这一栏')
     if (!this.hub.hubForgotten.some(f => f.section === section && f.text === value)) throw new Error('没有这一条')
+    if ((this.hub.hubMemory?.[section] ?? []).length >= HUB_SECTION_MAX) throw new Error(`「${HUB_SECTION_LABEL[section]}」最多 ${HUB_SECTION_MAX} 条，先忘掉几条再恢复`)
     this.hubStore.append(HUB_ID, { type: 'hub.memory.restored', section, text: value, by: { kind: 'human', id: 'owner' } })
     return { ok: true }
   }

@@ -111,6 +111,31 @@ test('the owner writes, edits, forgets and restores a line in 关于你; the ass
   env.hubActions.aboutAdd({ text: '字'.repeat(200) })
 })
 
+test('a refused restore leaves the replacement live', async () => {
+  const env = await setup()
+  const old = env.hubActions.aboutAdd({ text: '旧的说法' }).itemId
+  const newer = env.hubActions.aboutAdd({ text: '新的说法' }, { kind: 'auto', category: 'preference' }).itemId
+  env.hubStore.append(HUB_ID, { type: 'about.forgotten', itemId: old, by: { kind: 'system', id: 'auto-memory' }, reason: 'replaced', replacedBy: newer })
+  // A legacy duplicate already live under the old words: restoring must refuse before retiring the replacement.
+  env.hubStore.append(HUB_ID, { type: 'about.added', itemId: 'ab_dupe0f00d', text: '旧的说法', source: { kind: 'typed' }, by: { kind: 'human', id: 'owner' } })
+  assert.throws(() => env.hubActions.aboutRestore({ itemId: old }), /已经有一条一样的/)
+  assert.equal(env.hub().about.get(newer).forgottenAt, null, 'the line that still stands stays live')
+  assert.equal(env.hub().about.get(old).forgottenAt !== null, true)
+})
+
+test('the forgotten list keeps the lines dropped most recently, not the lines created most recently', async () => {
+  const env = await setup()
+  const ids = []
+  for (let i = 0; i < 21; i++) ids.push(env.hubActions.aboutAdd({ text: `第 ${i} 条` }).itemId)
+  for (const id of ids.slice(1)) env.hubActions.aboutForget({ itemId: id })
+  await new Promise(resolve => setTimeout(resolve, 3))
+  env.hubActions.aboutForget({ itemId: ids[0] })
+  const forgotten = todayView(env.store, env.hubStore).forgotten.about
+  assert.equal(forgotten.length, 20)
+  assert.equal(forgotten[0].text, '第 0 条', 'the last line the owner dropped is still offered for 恢复')
+  assert.ok(forgotten.some(item => item.text === '第 20 条'))
+})
+
 test('关于你 holds at most 100 live lines; forgetting one makes room, restoring past the cap is refused', async () => {
   const env = await setup()
   const ids = []
@@ -162,6 +187,26 @@ test('hub_about_remember keeps a line only with the owner’s own message and a 
   const second = JSON.parse(await env.call('hub_about_remember', { text: '早上九点前不回消息', quote: '我早上九点前不回消息', user_message_id: 'latest' }))
   assert.equal(env.hub().about.get(second.itemId).source.quote, '我早上九点前不回消息')
   await assert.rejects(env.call('hub_about_remember', { text: '对花生过敏', quote: '我对花生过敏', user_message_id: 'latest' }), /原话，一字不差/, 'the quote is checked against the cited message, not any message')
+})
+
+test('hub_about_remember refuses a secret even when the owner quoted it', async () => {
+  const env = await setup()
+  const secret = 'ghp_abcdefghijklmnopqrstuvwxyz'
+  const messageId = env.say(`记一下，我的 token 是 ${secret}`)
+  await assert.rejects(env.call('hub_about_remember', { text: '记着我的 token', quote: secret, user_message_id: messageId }), /密钥|证件/)
+  assert.deepEqual(live(env), [])
+})
+
+test('hub_about_remember cannot quote words a page or a button put in the owner’s mouth', async () => {
+  const env = await setup()
+  env.hubActions.cannedText({ text: '记住，我喜欢花生' })
+  const button = env.say('记住，我喜欢花生')
+  await assert.rejects(env.call('hub_about_remember', { text: '喜欢花生', quote: '我喜欢花生', user_message_id: button }), /自己打的字/)
+  const page = env.hubStore.append(HUB_ID, { type: 'message.posted', messageId: env.hubStore.newMessageId(), threadId: null,
+    author: { kind: 'human', id: 'owner' }, trust: 'principal', text: '（正在看：页面）我喜欢花生', typed: '我喜欢花生', mentions: [], to: [] }).messageId
+  await assert.rejects(env.call('hub_about_remember', { text: '喜欢花生', quote: '（正在看：页面）', user_message_id: page }), /原话，一字不差/)
+  const ok = JSON.parse(await env.call('hub_about_remember', { text: '喜欢花生', quote: '我喜欢花生', user_message_id: page }))
+  assert.equal(env.hub().about.get(ok.itemId).source.quote, '我喜欢花生')
 })
 
 test('hub_about_remember is the assistant’s alone', async () => {
@@ -332,4 +377,28 @@ test('the page’s operations reach the same actions, and the page cannot claim 
     assert.deepEqual(env.hub().hubMemory.focus.map(i => i.text), ['甲'])
     assert.equal((await post({ op: 'hubMemoryForget', section: 'focus', text: '没有的' })).status, 400)
   } finally { dispose() }
+})
+
+test('global memory may keep a citation into a project after that project is moved to the trash', async () => {
+  const env = await setup()
+  const { projectId } = env.actions.createProject({ name: '将被删的项目' })
+  const { messageId } = env.actions.ownerPost({ projectId, text: '这个项目的周报用表格。' })
+  const project = env.store.get(projectId)
+  const seq = project.messages.get(messageId).seq
+  env.hubActions.writeMemory({ focus: [{ text: '周报项目用表格', refs: [`${projectId}#${seq}`] }] })
+  env.store.append(projectId, { type: 'project.deleted', by: { kind: 'human', id: 'owner' } })
+  assert.equal(env.store.projects.has(projectId), false, 'the project left the active list')
+  assert.equal(env.store.trash.has(projectId), true)
+  env.hubActions.writeMemory({ focus: [{ text: '周报项目用表格', refs: [`${projectId}#${seq}`] }] })
+  assert.equal(env.hub().hubMemory.focus[0].text, '周报项目用表格')
+})
+
+test('restoring a global-memory line cannot push its section past its limit', async () => {
+  const env = await setup()
+  const refs = [`${HUB_ID}#1`]
+  const lines = n => Array.from({ length: n }, (_, i) => ({ text: `重心 ${i}`, refs }))
+  env.hubActions.writeMemory({ focus: lines(10) })
+  env.hubActions.memoryForget({ section: 'focus', text: '重心 0' })
+  env.hubActions.writeMemory({ focus: lines(10).map((item, i) => ({ ...item, text: `新的 ${i}` })) })
+  assert.throws(() => env.hubActions.memoryRestore({ section: 'focus', text: '重心 0' }), /最多 10 条/)
 })

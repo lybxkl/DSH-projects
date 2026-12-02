@@ -103,12 +103,47 @@ export function createTools({ defineTool, store, driver, actions, files, devices
       const batch = all.slice(0, Math.min(Math.max(args.limit ?? 30, 1), 50))
       if (batch.length > 0 && args.peek !== true) {
         const through = batch.at(-1).seq
-        if (turn !== undefined) turn.readThrough = through
-        else store.append(project.id, { type: 'inbox.acked', key, cursor: through })
+        if (turn !== undefined) {
+          if (turn.readThrough < through) { turn.readThrough = through;store.touch() }
+        } else store.append(project.id, { type: 'inbox.acked', key, cursor: through })
       }
       if (batch.length === 0) return '收件箱没有未读条目。'
       const rest = all.length - batch.length
       return `${batch.map(event => renderItem(project, event)).join('\n')}\n${rest > 0 ? `还有 ${rest} 条未读，再调用一次 inbox_read。` : '未读已全部读完。'}`
+    },
+  })
+
+  if (typeof driver.queuedItems === 'function' && typeof driver.editQueued === 'function' && typeof driver.removeQueued === 'function'
+    && typeof actions.editQueued === 'function' && typeof actions.removeQueued === 'function') add('any', {
+    name: 'queued_messages',
+    description: '查看或调整排队中的补充消息：list 列出（你发往任务、对方还没读到的转达也在其中），edit 改写一条，remove 撤回一条。只能改你自己发出去、还没被读到的内容；只在用户明确要求改或撤，或这些排队内容已被后来的指示取代时使用，不要擅自改动或删除用户的话。',
+    parameters: {
+      action: { type: 'string', required: true, description: 'list、edit 或 remove。' },
+      message_id: { type: 'string', description: 'edit 或 remove 的排队消息编号，先用 list 取。' },
+      text: { type: 'string', description: 'edit 时的新正文，纯文本；原消息含非文本内容时不能编辑。' },
+    },
+    output: STRING_OUT,
+    async execute(args, exec) {
+      const { project, key } = caller(exec)
+      if (key !== COORDINATOR && !key.startsWith('w:')) throw new Error('这个会话没有可调整的项目排队消息')
+      const threadId = key === COORDINATOR ? null : key.slice(2)
+      const outbound = () => actions.outboundRelays?.({ projectId: project.id, key }) ?? []
+      if (args.action === 'list') {
+        const items = [...driver.queuedItems(project.id, key).map(item => ({ kind: 'native', ...item })), ...outbound()]
+        return items.length ? JSON.stringify(items) : '没有排队中的消息。'
+      }
+      const relay = outbound().find(item => item.id === args.message_id)
+      if (args.action === 'edit') {
+        if (relay) await actions.editRelay({ projectId: project.id, relayId: relay.id, text: args.text, senderKey: key })
+        else await actions.editQueued({ projectId: project.id, threadId, messageId: args.message_id, text: args.text })
+        return '已改写这条排队消息；对方读到的就是新正文。'
+      }
+      if (args.action === 'remove') {
+        if (relay) await actions.removeRelay({ projectId: project.id, relayId: relay.id, senderKey: key })
+        else await actions.removeQueued({ projectId: project.id, threadId, messageId: args.message_id })
+        return '已撤回这条排队消息，它不会再被读到或执行。'
+      }
+      throw new Error('action 只能是 list、edit 或 remove')
     },
   })
 

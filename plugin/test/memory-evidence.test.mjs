@@ -55,3 +55,59 @@ test('unchanged legacy memory does not block unrelated cleanup but cannot supply
   assert.equal(project.memory.facts[0].text, '旧版本留下的条目')
   assert.throws(() => actions.writeMemory(project, MIRA, { facts: [{ text: '旧版本留下的条目', evidence_seq: [998] }] }), /不存在/)
 })
+
+test('a project-memory line the owner forgot stays forgotten when the assistant rewrites the section', t => {
+  const { actions, project, store } = setup(t)
+  const { messageId } = actions.ownerPost({ projectId: project.id, text: '以后回复只给结论。' })
+  const seq = project.messages.get(messageId).seq
+  actions.writeMemory(project, MIRA, { facts: [{ text: '用户喜欢直接给结论', evidence_seq: [seq] }] })
+  actions.memoryForget({ projectId: project.id, section: 'facts', text: '用户喜欢直接给结论' })
+  assert.equal(project.memory.facts.length, 0)
+  const written = actions.writeMemory(project, MIRA, { facts: [{ text: '用户喜欢直接给结论', evidence_seq: [seq] }] })
+  assert.match(written, /没有写回/)
+  assert.equal(project.memory.facts.length, 0)
+  assert.deepEqual(project.memoryForgotten.map(item => [item.section, item.text]), [['facts', '用户喜欢直接给结论']])
+  const reloaded = new ProjectStore(store.root, { warn() {} });reloaded.load()
+  assert.deepEqual(reloaded.get(project.id).memoryForgotten.map(item => item.text), ['用户喜欢直接给结论'])
+  assert.equal(reloaded.get(project.id).memory.facts.length, 0)
+})
+
+test('a message deleted before anyone read it cannot become memory evidence', t => {
+  const { actions, project, store } = setup(t)
+  const { messageId } = actions.ownerPost({ projectId: project.id, text: '以后回复只给结论。' })
+  const seq = project.messages.get(messageId).seq
+  const card = actions.proposeCard(project, MIRA, { kind: 'capture', title: '记一下？', evidence_seq: [seq], actions: [{ id: 'save_memory', text: '用户喜欢短回复' }] })
+  store.append(project.id, { type: 'message.removed', messageId })
+  assert.throws(() => actions.writeMemory(project, MIRA, { facts: [{ text: '用户喜欢短回复', evidence_seq: [seq] }] }), /已经被删掉/)
+  assert.throws(() => actions.proposeCard(project, MIRA, { kind: 'capture', title: '再记一下？', evidence_seq: [seq], actions: [{ id: 'save_memory', text: '用户喜欢短回复' }] }), /已经被删掉/)
+  assert.throws(() => actions.cardAction({ projectId: project.id, cardId: card.cardId, actionId: 'save_memory' }), /依据已经不在了/)
+})
+
+test('forgetting a duplicated project-memory line removes the row the page clicked', t => {
+  const { actions, project } = setup(t)
+  const first = actions.ownerPost({ projectId: project.id, text: '第一句' })
+  const second = actions.ownerPost({ projectId: project.id, text: '第二句' })
+  const seq = id => project.messages.get(id).seq
+  actions.writeMemory(project, MIRA, { now: [{ text: '同一条', evidence_seq: [seq(first.messageId)] }, { text: '同一条', evidence_seq: [seq(second.messageId)] }] })
+  actions.memoryForget({ projectId: project.id, section: 'now', index: 1, text: '同一条' })
+  assert.deepEqual(project.memory.now.map(item => item.evidence), [[seq(first.messageId)]], 'the second row, not the first, is gone')
+})
+
+test('a capture card without evidence cannot write a fact', t => {
+  const { actions, project } = setup(t)
+  const card = actions.proposeCard(project, MIRA, { kind: 'morning', title: '早安', evidence_seq: [], actions: [{ id: 'save_memory', text: '用户喜欢短回复' }] })
+  assert.throws(() => actions.cardAction({ projectId: project.id, cardId: card.cardId, actionId: 'save_memory' }), /没有依据/)
+  assert.equal(project.memory.facts.length, 0)
+})
+
+test('a capture card cannot write a fact the owner already dropped, and the index-based removal still works', t => {
+  const { actions, project } = setup(t)
+  const { messageId } = actions.ownerPost({ projectId: project.id, text: '以后回复只给结论。' })
+  const seq = project.messages.get(messageId).seq
+  const card = actions.proposeCard(project, MIRA, { kind: 'capture', title: '记一下？', evidence_seq: [seq], actions: [{ id: 'save_memory', text: '用户喜欢短回复' }] })
+  actions.cardAction({ projectId: project.id, cardId: card.cardId, actionId: 'save_memory' })
+  actions.memoryForget({ projectId: project.id, section: 'facts', index: 0 })
+  assert.equal(project.memory.facts.length, 0)
+  const again = actions.proposeCard(project, MIRA, { kind: 'capture', title: '再记一下？', evidence_seq: [seq], actions: [{ id: 'save_memory', text: '用户喜欢短回复' }] })
+  assert.throws(() => actions.cardAction({ projectId: project.id, cardId: again.cardId, actionId: 'save_memory' }), /已经忘掉/)
+})

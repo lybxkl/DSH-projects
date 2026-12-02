@@ -4,7 +4,7 @@
  * handlers trust the caller as the project owner.
  */
 
-import { COORDINATOR, MIRA, PERSONAL_NAME, STARTER_MEMBERS, workerKey } from './store.js'
+import { COORDINATOR, MIRA, OBSERVABLE, PERSONAL_NAME, STARTER_MEMBERS, workerKey } from './store.js'
 import { STATE_LABEL } from './protocol.js'
 import { homedir } from 'node:os'
 import { dockHtml } from './dock.js'
@@ -30,6 +30,7 @@ export const WORKERS_VIEW_PATH = '/api/mira-projects/workers/view'
 export const MODELS_PATH = '/api/mira-projects/models'
 export const AGENT_PATH = '/api/mira-projects/agent'
 export const FILE_PATH = '/api/mira-projects/file'
+export const WAKE_PATH = '/api/mira-projects/wake'
 const LONG_POLL_MS = 20_000
 const executionChildren = (driver, id) => driver.descendantsOf?.(id) ?? driver.childrenOf(id)
 
@@ -50,6 +51,7 @@ function message(project, id) {
   const m = project.messages.get(id)
   return {
     id: m.id, seq: m.seq, at: m.at, threadId: m.threadId, trust: m.trust, text: m.text, native: m.native === true,
+    ...(m.editedAt !== undefined ? { editedAt: m.editedAt } : {}),
     author: { ...m.author, name: m.via === 'personal' ? PERSONAL_NAME : memberName(project, m.author) },
     mentions: m.mentions, card: m.card ?? null, reactions: m.reactions,
     ...(m.handoff ? { handoff: { id: m.handoff.id, sourceRef: m.handoff.sourceRef, sourceMessageId: m.handoff.sourceMessageId, ...(m.handoff.note ? { note: m.handoff.note } : {}) } } : {}),
@@ -58,6 +60,12 @@ function message(project, id) {
       return { ...item, latestRevision: file?.revision ?? item.revision }
     }),
   }
+}
+
+/** The project message a queued native message became, so a row can offer its queue controls. */
+function mirroredNative(project, ids, nativeId) {
+  for (const id of ids ?? []) if (project.messages.get(id)?.nativeId === nativeId) return id
+  return null
 }
 
 /** While a task is with Claude Code / Codex: the DSH session it had before, which it goes back to. Null otherwise. */
@@ -85,6 +93,7 @@ function card(project, thread, driver, deviceExecutions) {
   const children = sessions.flatMap(s => executionChildren(driver, s.id).map(c => ({ ...c, parentId: c.parentId ?? s.id, rootSessionId: s.id })))
   const experience = taskExperience(thread, { status: driver.status(project.id, key), children, lastTurn: project.turns.get(key), devices: deviceExecutions.get(project.id + '|' + key) }, project.decisions)
   const attached = new Map(thread.messageIds.flatMap(id => (project.messages.get(id)?.attachments ?? []).map(item => [item.fileId, item])))
+  const queuedItems = driver.queuedItems?.(project.id, key) ?? []
   return {
     id: thread.id, title: thread.title, brief: thread.brief, note: thread.note,
     relatedThreadId: thread.relatedThreadId ?? null,
@@ -97,7 +106,7 @@ function card(project, thread, driver, deviceExecutions) {
     attachments: [...attached.values()].map(item => ({ ...item,
       latestRevision: [...project.files.values()].find(file => file.id === item.fileId)?.versions.at(-1)?.revision ?? item.revision })),
     cited: thread.cited.filter(id => project.messages.has(id)).map(id => message(project, id)),
-    timeline: timeline(project, thread),
+    timeline: timeline(project, thread, driver),
     sessionId: session?.sessionId ?? null, generation: session?.generation ?? 0, continuity: session?.continuity === true,
     runtime: runtimeView(session),
     // v4 harness: who the next round goes to, whether the owner is driving, and the last change of hands.
@@ -109,6 +118,8 @@ function card(project, thread, driver, deviceExecutions) {
     model: taskModel(driver, project, thread),
     handoff: thread.handoff ?? null,
     status: driver.status(project.id, key),
+    queued: queuedItems.length,
+    queuedItems: queuedItems.map(item => ({ ...item, messageId: mirroredNative(project, thread.messageIds, item.id) })),
     lastTurn: project.turns.get(key) ?? null,
     activity: project.activity.get(key) ?? null,
     toolCalls: Object.fromEntries(project.toolCalls.get(key) ?? []),
@@ -132,12 +143,15 @@ export function shownInputs(paths, roots, home = homedir()) {
 }
 
 /** Messages, relays and the thread's own lifecycle events, in log order. */
-function timeline(project, thread) {
+function timeline(project, thread, driver) {
   const rows = thread.messageIds.map(id => ({ kind: 'message', ...message(project, id) }))
+  const through = driver?.readThrough?.(project.id, workerKey(thread.id)) ?? project.cursors.get(workerKey(thread.id)) ?? 0
   for (const relay of thread.relays) {
     rows.push({
       kind: 'relay', id: relay.id, seq: relay.seq, at: relay.at, text: relay.text,
       from: memberName(project, relay.from), toThread: relay.toThreadId ?? null, fromThread: relay.fromThreadId ?? null,
+      ...(relay.editedAt !== undefined ? { editedAt: relay.editedAt } : {}),
+      ...(relay.toThreadId === thread.id && relay.seq > through ? { queued: true } : {}),
     })
   }
   for (const event of project.events) {
@@ -207,6 +221,114 @@ function eventLine(project, thread, event) {
   }
 }
 
+const WAKE_TEXT_MAX = 20_000
+
+const WAKE_LABELS = {
+  'thread.opened': '新任务', 'thread.updated': '任务状态', 'thread.runner': '换了执行者', 'thread.released': '任务交还',
+  'decision.requested': '等你拍板', 'decision.answered': '你拍了板', 'decision.withdrawn': '拍板作废',
+  'card.acted': '你点了卡片', 'card.dismissed': '你忽略了卡片', 'project.configured': '项目设置改了',
+  'file.published': '文件更新', 'external.received': '外部事件', 'automation.triggered': '定时任务',
+  'repository.imported': '导入了仓库', 'merge_request': '合并请求', 'mira.requested': '整理请求',
+  'turn.failed': '唤醒失败', 'session.bound': '对话接手', 'runtime.event': '执行动态',
+  'project.attention': '项目里需要你看的事', 'feishu.attention': '飞书里等回复的消息',
+}
+
+function wakeWhere(project, threadId) {
+  if (!threadId) return '项目对话'
+  const thread = project.threads.get(threadId)
+  return thread === undefined ? '一个任务' : `任务「${thread.title}」`
+}
+
+function wakeWho(project, author) {
+  if (author?.kind === 'human') return '你'
+  return memberName(project, author)
+}
+
+/** One inbox event as the owner reads it when a wake is opened: who, where, the words themselves. */
+function wakeItem(project, event) {
+  const at = event.at, seq = event.seq, where = wakeWhere(project, event.threadId)
+  switch (event.type) {
+    case 'message.posted': {
+      const message = project.messages.get(event.messageId), attachments = message?.attachments ?? event.attachments ?? []
+      return { seq, at, kind: 'message', who: wakeWho(project, event.author), where, text: message?.text ?? event.text,
+        ...(message?.editedAt !== undefined ? { editedAt: message.editedAt } : {}),
+        ...(attachments.length ? { files: attachments.map(item => item.path).filter(Boolean) } : {}) }
+    }
+    case 'relay.sent': {
+      const to = event.toThreadId ? `转给${wakeWhere(project, event.toThreadId)}` : event.fromThreadId ? `来自${wakeWhere(project, event.fromThreadId)}` : '项目对话'
+      return { seq, at, kind: 'relay', who: wakeWho(project, event.from), where: to, text: event.text,
+        ...(event.removed === true ? { removed: true } : {}), ...(event.editedAt !== undefined ? { editedAt: event.editedAt } : {}) }
+    }
+    case 'thread.opened':
+      return { seq, at, kind: 'task', who: wakeWho(project, event.openedBy), where: '新任务', text: `「${event.title}」${event.brief ? `：${event.brief}` : ''}` }
+    case 'decision.requested': {
+      const options = (event.options ?? []).map((option, index) => `${index === event.recommended ? '推荐 ' : ''}${option.label}`)
+      return { seq, at, kind: 'decision', who: '执行者', where, text: `${event.question}${options.length ? `\n选项：${options.join(' / ')}` : ''}` }
+    }
+    case 'decision.answered': {
+      const decision = project.decisions.get(event.decisionId), option = decision?.options?.[event.chosen]
+      return { seq, at, kind: 'decision', who: '你', where, text: `${decision?.question ? `${decision.question}\n` : ''}选了「${option?.label ?? event.chosen}」` }
+    }
+    case 'decision.withdrawn': {
+      const decision = project.decisions.get(event.decisionId)
+      return { seq, at, kind: 'decision', who: wakeWho(project, event.by), where, text: `作废了拍板「${decision?.question ?? ''}」${event.reason ? `：${event.reason}` : ''}` }
+    }
+    case 'thread.updated': {
+      const state = event.patch?.state
+      return { seq, at, kind: 'event', who: '任务', where, text: state !== undefined ? `状态改为${STATE_LABEL[state] ?? state}` : event.patch?.resolved === true ? '归档' : event.patch?.resolved === false ? '重新打开' : '任务卡更新' }
+    }
+    case 'turn.failed':
+      return { seq, at, kind: 'event', who: '系统', where, text: `这一轮没跑起来${event.error ? `：${event.error}` : ''}` }
+    case 'project.attention':
+      return { seq, at, kind: 'event', who: '项目动态', where: event.projectName ? `项目「${event.projectName}」` : where, text: event.text ?? WAKE_LABELS[event.type] }
+    case 'feishu.attention':
+      return { seq, at, kind: 'message', who: event.who ?? '飞书', where: event.title ?? '飞书', text: event.text ?? event.ask ?? WAKE_LABELS[event.type] }
+    case 'mira.requested':
+      return { seq, at, kind: 'event', who: '你', where: '项目助理', text: `${event.reason === 'morning' ? '早上整理' : event.reason === 'evening' ? '晚上回顾' : '现在整理'}${event.note ? `：${event.note}` : ''}` }
+    default:
+      return { seq, at, kind: 'event', who: '项目动态', where, text: WAKE_LABELS[event.type] ?? event.type }
+  }
+}
+
+/**
+ * What a wake announced, read back from the event log. A wake carries counts, not bodies; the owner can open it
+ * and see the same items inbox_read would have shown, up to the moment that wake was made.
+ */
+export function wakeItems(project, { key, at, limit = 40 } = {}) {
+  if (!Number.isFinite(at) || at <= 0) throw new Error('缺少唤醒时间')
+  if (typeof key !== 'string' || !key) throw new Error('不知道这次唤醒属于谁')
+  if (key !== COORDINATOR && key !== MIRA && !(key.startsWith('w:') && project.threads.has(key.slice(2)))) throw new Error('这次唤醒不属于这个项目')
+  const removalAt = new Map()
+  for (const event of project.events) {
+    if (event.type === 'relay.removed' && typeof event.relayId === 'string') removalAt.set(event.relayId, event.at)
+    if (event.type === 'message.removed' && typeof event.messageId === 'string') removalAt.set(event.messageId, event.at)
+  }
+  let cursor = 0
+  for (const event of project.events) {
+    if (event.type === 'inbox.acked' && event.key === key && typeof event.cursor === 'number' && event.at <= at && event.cursor > cursor) cursor = event.cursor
+  }
+  const removedFor = event => event.type === 'relay.sent' ? removalAt.get(event.relayId) : event.type === 'message.posted' ? removalAt.get(event.messageId) : undefined
+  const selected = project.events.filter(event => {
+    if (event.seq <= cursor || event.at > at + 1500) return false
+    const removed = removedFor(event)
+    if (removed !== undefined && removed <= at) return false
+    if (event.removed === true && removed === undefined) return false
+    if (key === MIRA) return OBSERVABLE.has(event.type) && !(event.type === 'message.posted' && event.author?.id === MIRA)
+    return Array.isArray(event.to) && event.to.includes(key)
+  })
+  const cap = Math.max(1, Math.min(Number(limit) || 40, 80))
+  const items = selected.slice(-cap).map(event => {
+    const item = wakeItem(project, event)
+    const removed = removedFor(event)
+    const withdrawn = removed !== undefined && removed > at
+    const text = withdrawn ? '' : item.text
+    const out = { ...item, ...(withdrawn ? { removed: true, removedAt: removed } : {}) }
+    if (typeof text === 'string' && text.length > WAKE_TEXT_MAX) return { ...out, text: text.slice(0, WAKE_TEXT_MAX), truncated: true }
+    return { ...out, text }
+  })
+  return { items, more: Math.max(0, selected.length - cap) }
+}
+
 function miraCard(project, c) {
   const thread = c.threadId ? project.threads.get(c.threadId) : undefined
   return {
@@ -218,10 +340,13 @@ function miraCard(project, c) {
 }
 
 function assistant(project, key, driver) {
-  const session = project.sessions.get(key)
+  const session = project.sessions.get(key), queuedItems = driver.queuedItems?.(project.id, key) ?? []
   return {
     sessionId: session?.sessionId ?? null,
+    runtime: runtimeView(session),
     status: driver.status(project.id, key),
+    queued: queuedItems.length,
+    queuedItems: queuedItems.map(item => ({ ...item, messageId: key === COORDINATOR ? mirroredNative(project, project.chat, item.id) : null })),
     lastTurn: project.turns.get(key) ?? null,
     activity: project.activity.get(key) ?? null,
   }
@@ -372,6 +497,19 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
       return json(agentProfile({ store, driver, hub }, { projectId: query.get('projectId') || null, member: query.get('member') || '' }))
     } catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })
+  const disposeWake = ctx.connection.fetch.register({ path: WAKE_PATH, methods: ['GET'], requestBody: 'buffered', fetch: async request => {
+    try {
+      const query = new URL(request.url).searchParams, projectId = query.get('projectId'), name = query.get('project')
+      const all = [...(hub?.store?.projects.values() ?? []), ...store.projects.values()]
+      const project = projectId ? (store.projects.get(projectId) ?? hub?.store?.projects.get(projectId)) : (name ? all.find(item => item.name === name) : undefined)
+      if (project === undefined) throw new Error('没有这个项目')
+      const key = query.get('key') || (query.get('threadId') ? workerKey(query.get('threadId')) : '')
+      return json(wakeItems(project, { key, at: Number(query.get('at')), limit: Number(query.get('limit')) }))
+    } catch (error) {
+      return json({ error: String(error?.message ?? error) }, 400)
+    }
+  } })
+
   const disposeModels = ctx.connection.fetch.register({ path: MODELS_PATH, methods: ['GET'], requestBody: 'buffered', fetch: async () => {
     try {
       const catalog = await driver.modelCatalog()
@@ -644,6 +782,11 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             return json(await automations.pause({ ...body, deleted: body.op === 'deleteAutomation' }))
           }
           case 'post': return json(actions.ownerPost(body))
+          case 'flushQueued': return json(await actions.flushQueued(body))
+          case 'editQueued': return json(await actions.editQueued(body))
+          case 'removeQueued': return json(await actions.removeQueued(body))
+          case 'editRelay': return json(await actions.editRelay(body))
+          case 'removeRelay': return json(await actions.removeRelay(body))
           // v4: the project conversation is the project assistant's own DSH Session; opening it makes one when needed.
           case 'openChat': {
             const project = store.projects.get(body.projectId)
@@ -716,6 +859,6 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
     unsubscribe()
     unsubscribeHub?.()
     wakeAll()
-    await Promise.all([disposeRevision(), disposeState(), disposeAction(), disposeDock(), disposeToday(), disposeTodayView(), disposeModels(), disposeAgent(), disposeFile(), disposePersonal(), disposeSource(), disposeObservations(), disposeObservationImage(), disposeShotImage(), disposeWorkers(), disposeWorkersView(), disposeDiary()])
+    await Promise.all([disposeRevision(), disposeState(), disposeAction(), disposeDock(), disposeToday(), disposeTodayView(), disposeWake(), disposeModels(), disposeAgent(), disposeFile(), disposePersonal(), disposeSource(), disposeObservations(), disposeObservationImage(), disposeShotImage(), disposeWorkers(), disposeWorkersView(), disposeDiary()])
   }
 }

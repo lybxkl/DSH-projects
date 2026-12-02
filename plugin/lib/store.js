@@ -251,9 +251,9 @@ export class ProjectStore {
   unread(project, key) {
     const cursor = project.cursors.get(key) ?? 0
     if (key === MIRA) {
-      return project.events.filter(e => e.seq > cursor && OBSERVABLE.has(e.type) && !(e.type === 'message.posted' && e.author?.id === MIRA))
+      return project.events.filter(e => e.seq > cursor && e.removed !== true && OBSERVABLE.has(e.type) && !(e.type === 'message.posted' && e.author?.id === MIRA))
     }
-    return project.events.filter(e => e.seq > cursor && Array.isArray(e.to) && e.to.includes(key))
+    return project.events.filter(e => e.seq > cursor && e.removed !== true && Array.isArray(e.to) && e.to.includes(key))
   }
 
   threadOf(project, key) {
@@ -299,6 +299,9 @@ export class ProjectStore {
         repository: null,
         chat: [],
         threads: new Map(),
+        // Queued relays are read and rewritten before their target reads them; both projections share one object.
+        relayIndex: new Map(),
+        relayEvents: new Map(),
         threadOrder: [],
         decisions: new Map(),
         sessions: new Map(),
@@ -307,6 +310,8 @@ export class ProjectStore {
         activity: new Map(),
         toolCalls: new Map(),
         memory: emptyMemory(),
+        // Project-memory lines the owner dropped; the memory assistant may not write them back.
+        memoryForgotten: [],
         cards: new Map(),
         cardOrder: [],
         morningDay: null,
@@ -371,12 +376,30 @@ export class ProjectStore {
           ...(event.typed ? { typed: event.typed } : {}),
           // Typed straight into the DSH session (already on screen there as the owner's own message).
           ...(event.native ? { native: true } : {}),
+          // DSH's identity for that native message, so a queued one moved to steering is not recorded twice.
+          ...(typeof event.nativeId === 'string' ? { nativeId: event.nativeId } : {}),
         }
         project.messages.set(message.id, message)
         if (message.threadId === null) project.chat.push(message.id)
         else project.threads.get(message.threadId)?.messageIds.push(message.id)
         if (message.author?.kind === 'human' && message.mentions.includes(MIRA)) project.miraAskSeq = message.seq
         if (message.author?.id === MIRA) project.miraReplySeq = message.seq
+        break
+      }
+      case 'message.edited': {
+        // The owner changed words that were still queued, so the record and the executor will see the same text.
+        const message = project.messages.get(event.messageId)
+        if (message !== undefined && typeof event.text === 'string') { message.text = event.text; message.editedAt = event.at }
+        break
+      }
+      case 'message.removed': {
+        // A queued message deleted before anyone read it never entered the task: drop it from every projection.
+        const message = project.messages.get(event.messageId)
+        if (message === undefined) break
+        project.messages.delete(message.id)
+        const ids = message.threadId === null ? project.chat : project.threads.get(message.threadId)?.messageIds
+        const at = ids?.indexOf(message.id) ?? -1
+        if (at >= 0) ids.splice(at, 1)
         break
       }
       case 'thread.opened': {
@@ -638,8 +661,33 @@ export class ProjectStore {
         const target = event.toThreadId ? project.threads.get(event.toThreadId) : undefined
         const source = event.fromThreadId ? project.threads.get(event.fromThreadId) : undefined
         const relay = { id: event.relayId, seq: event.seq, at: event.at, from: event.from, fromThreadId: event.fromThreadId, toThreadId: event.toThreadId, text: event.text, cited: event.cited ?? [] }
+        project.relayIndex.set(relay.id, relay)
+        project.relayEvents.set(relay.id, event)
         target?.relays.push(relay)
         if (source !== undefined && source !== target) source.relays.push(relay)
+        break
+      }
+      case 'relay.edited': {
+        // The sender changed a relay that its target has not read yet; the wake and the page must both say the new words.
+        const relay = project.relayIndex.get(event.relayId)
+        if (relay === undefined || typeof event.text !== 'string') break
+        relay.text = event.text
+        relay.editedAt = event.at
+        const raw = project.relayEvents.get(event.relayId)
+        if (raw !== undefined) { raw.text = event.text;raw.editedAt = event.at }
+        break
+      }
+      case 'relay.removed': {
+        // Withdrawn before the target read it: it never entered the task, so no later wake may carry it.
+        const relay = project.relayIndex.get(event.relayId)
+        if (relay === undefined) break
+        project.relayIndex.delete(event.relayId)
+        const raw = project.relayEvents.get(event.relayId)
+        if (raw !== undefined) { raw.removed = true;project.relayEvents.delete(event.relayId) }
+        for (const thread of project.threads.values()) {
+          const at = thread.relays.findIndex(item => item.id === event.relayId)
+          if (at >= 0) thread.relays.splice(at, 1)
+        }
         break
       }
       case 'reaction.added': {
@@ -709,10 +757,17 @@ export class ProjectStore {
       }
       case 'memory.item.removed': {
         const list = project.memory[event.section]
-        if (Array.isArray(list) && Number.isInteger(event.index) && event.index >= 0 && event.index < list.length) {
-          list.splice(event.index, 1)
-          project.memory.updatedAt = event.at
+        if (!Array.isArray(list)) break
+        const indexed = Number.isInteger(event.index) && event.index >= 0 && event.index < list.length ? event.index : undefined
+        const index = typeof event.text === 'string'
+          ? indexed !== undefined && list[indexed].text === event.text ? indexed : list.findIndex(item => item.text === event.text)
+          : indexed
+        const removed = Number.isInteger(index) && index >= 0 && index < list.length ? list.splice(index, 1)[0] : undefined
+        const text = typeof event.text === 'string' ? event.text : removed?.text
+        if (typeof text === 'string' && !project.memoryForgotten.some(item => item.section === event.section && item.text === text)) {
+          project.memoryForgotten.push({ section: event.section, text, at: event.at })
         }
+        if (removed !== undefined) project.memory.updatedAt = event.at
         break
       }
       case 'card.proposed': {

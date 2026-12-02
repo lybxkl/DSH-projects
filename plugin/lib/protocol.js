@@ -392,6 +392,7 @@ export function handoffLine(facts) {
 
 /** One inbox event as a tagged, escaped item for inbox_read. */
 export function renderItem(project, event) {
+  if (event.removed === true) return ''
   const nonce = project.nonce
   switch (event.type) {
     case 'thread.runner': {

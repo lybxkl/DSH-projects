@@ -73,7 +73,16 @@ const object = raw => {
 
 /** Texts a button sent into the assistant's Session under the owner's name (the page registers each before sending). */
 export function cannedTexts(hub) {
-  return new Set(hub.events.filter(e => e.type === 'owner.canned').map(e => flat(e.text)))
+  const set = new Set(), since = new Map()
+  for (const event of hub.events) {
+    if (event.type !== 'owner.canned') continue
+    const text = flat(event.text)
+    set.add(text)
+    if (!since.has(text)) since.set(text, event.at)
+  }
+  // A registration only covers messages sent after it: the same words typed before a button existed are the owner's.
+  set.since = since
+  return set
 }
 
 /**
@@ -81,12 +90,27 @@ export function cannedTexts(hub) {
  * Session's own composer) and `typed` (the part they typed in the floating ball, without the page's prefix). Handoffs,
  * relays, the assistant's text and anything a button sent for them are not their words.
  */
+function ownerSaid(message, canned) {
+  if (message === undefined || message.author?.kind !== 'human' || message.trust !== 'principal' || typeof message.text !== 'string') return null
+  if (message.native === true) {
+    const text = flat(message.text), registeredAt = canned.since?.get(text)
+    const cannedHere = canned.has(text) && (registeredAt === undefined || message.at === undefined || message.at >= registeredAt)
+    return message.text.trim() === '' || cannedHere ? null : message.text
+  }
+  const typed = typeof message.typed === 'string' ? message.typed.trim() : ''
+  return typed !== '' && message.text.includes(typed) ? typed : null
+}
+
 export function ownerWords(log, canned = new Set()) {
   const words = []
   for (const e of log.events) {
-    if (e.type !== 'message.posted' || e.author?.kind !== 'human' || e.trust !== 'principal' || typeof e.text !== 'string') continue
-    const said = e.native === true ? (canned.has(flat(e.text)) ? null : e.text) : typeof e.typed === 'string' && e.typed !== '' && e.text.includes(e.typed) ? e.typed : null
-    if (said !== null) words.push({ seq: e.seq, at: e.at, id: e.messageId, threadId: e.threadId ?? null, text: said })
+    if (e.type !== 'message.posted') continue
+    // Read the current projection, not the original event: a queued message can be edited or deleted before anyone
+    // reads it, and its posted event keeps the old words either way. Lightweight callers without a message map still
+    // get the event itself.
+    const message = log.messages ? log.messages.get(e.messageId) : e
+    const said = ownerSaid(message, canned)
+    if (said !== null) words.push({ seq: message.seq, at: message.at, editedAt: message.editedAt ?? 0, id: message.id ?? message.messageId, threadId: message.threadId ?? null, text: said })
   }
   return words
 }
@@ -135,11 +159,11 @@ export class AutoMemory {
     return out
   }
 
-  /** Per conversation: how far it has been read (`about.scanned` in the hub log). */
+  /** Per conversation: how far it has been read and when that read happened (`about.scanned` in the hub log). */
   cursors() {
-    const through = new Map()
-    for (const e of this.hub.events) if (e.type === 'about.scanned' && e.through > (through.get(e.conversation) ?? 0)) through.set(e.conversation, e.through)
-    return through
+    const cursors = new Map()
+    for (const e of this.hub.events) if (e.type === 'about.scanned') cursors.set(e.conversation, { through: e.through, at: e.at })
+    return cursors
   }
 
   /** Conversations with owner's words not read yet, each with whether it is quiet enough to read now. */
@@ -147,11 +171,13 @@ export class AutoMemory {
     const now = this.now(), start = this.hub.events.find(e => e.type === 'about.autostart')?.at, cursors = this.cursors(), canned = cannedTexts(this.hub), out = []
     if (start === undefined) return out
     for (const conv of this.conversations()) {
-      const words = ownerWords(conv.log, conv.id === HUB_ID ? canned : undefined).filter(w => w.at > start && w.seq > (cursors.get(conv.id) ?? 0))
+      const cursor = cursors.get(conv.id)
+      const words = ownerWords(conv.log, conv.id === HUB_ID ? canned : undefined).filter(w => w.at > start
+        && (w.seq > (cursor?.through ?? 0) || (w.editedAt ?? 0) > (cursor?.at ?? Infinity)))
       if (words.length === 0) continue
       const last = words.at(-1), failure = this.failures.get(conv.id), failed = failure?.through === last.seq ? failure : null
       const state = now - last.at < this.idleMs ? 'waiting' : failed && failed.attempts >= this.maxAttempts ? 'gave-up' : failed && now < failed.retryAt ? 'retrying' : 'due'
-      out.push({ ...conv, words, through: last.seq, lastAt: last.at, state })
+      out.push({ ...conv, words, cursorThrough: cursor?.through ?? 0, through: last.seq, lastAt: last.at, state })
     }
     return out.sort((a, b) => a.lastAt - b.lastAt)
   }
@@ -178,20 +204,63 @@ export class AutoMemory {
 
   /** Read one quiet conversation once. Every proposed line is checked by HubActions.aboutAuto; a refused one is counted, not kept. */
   async scan(conv) {
-    const shown = conv.words.slice(-MESSAGES_PER_SCAN)
+    // Oldest first: a long backlog is read in pages, and the cursor below stops after the page actually shown.
+    const shown = conv.words.slice(0, MESSAGES_PER_SCAN)
     const notes = parseNotes(await this.complete({ system: AUTO_SYSTEM, input: this.input(conv, shown) }))
+    // A project can be deleted while the model is thinking. Do not write a memory into 关于你 from a conversation that
+    // no longer exists; a restored project will be read on the next tick.
+    if (conv.id !== HUB_ID && !this.projects.projects.has(conv.id)) return 0
+    // The model may take long enough for the owner to edit or delete one of these messages. Re-read the projection once
+    // before writing, so a line is never based on words that no longer stand.
+    const current = new Map(ownerWords(conv.log, conv.id === HUB_ID ? cannedTexts(this.hub) : undefined).map(word => [word.id, word]))
+    // A message edited while the model was reading has new words that the model never saw. Do not move the cursor
+    // past it: the next tick reads the edited text (unchanged later messages may be read again, but are deduplicated).
+    const changed = shown.filter(word => { const latest = current.get(word.id); return latest !== undefined && latest.text !== word.text })
     const itemIds = [], rejected = []
     for (const note of notes) {
       if (itemIds.length >= AUTO_NOTES_PER_SCAN) { rejected.push('超过一次最多记的条数'); continue }
       const word = shown[Number(/^m(\d+)$/.exec(typeof note.message === 'string' ? note.message : '')?.[1]) - 1]
       if (word === undefined) { rejected.push('没有指明出自哪条消息'); continue }
+      const latest = current.get(word.id)
+      if (latest === undefined) { rejected.push('原话已删除或改动'); continue }
       try {
-        const result = this.hubActions.aboutAuto(note, word, conv.id)
+        const result = this.hubActions.aboutAuto(note, latest, conv.id)
         if (!result.unchanged) itemIds.push(result.itemId)
       } catch (error) { rejected.push(String(error?.message ?? error)) }
     }
-    this.hubStore.append(HUB_ID, { type: 'about.scanned', conversation: conv.id, through: conv.through, rules: AUTO_MEMORY_RULES, messages: shown.length, itemIds, rejected })
+    const lastSeq = shown.at(-1)?.seq ?? conv.through
+    const throughBase = changed.length ? Math.min(lastSeq, Math.min(...changed.map(word => word.seq)) - 1) : Math.max(lastSeq, conv.cursorThrough ?? 0)
+    // If more edited-before-the-cursor words remain than this page could show, stop before the first of them: setting
+    // the cursor to its old high-water mark would strand them.
+    const behind = conv.words.slice(shown.length).find(word => word.seq <= (conv.cursorThrough ?? 0))
+    const through = behind ? Math.min(throughBase, behind.seq - 1) : throughBase
+    this.hubStore.append(HUB_ID, { type: 'about.scanned', conversation: conv.id, through, rules: AUTO_MEMORY_RULES, messages: shown.length, itemIds, rejected })
     return itemIds.length
+  }
+
+  /**
+   * A line whose source message was deleted before it reached anyone, or edited so its quote no longer stands, is no
+   * longer something the owner said. Lines the owner has touched are left alone.
+   */
+  retractStale() {
+    const convs = new Map(this.conversations().map(conv => [conv.id, conv]))
+    const words = new Map()
+    const wordsIn = conv => {
+      if (!words.has(conv.id)) words.set(conv.id, new Map(ownerWords(conv.log, conv.id === HUB_ID ? cannedTexts(this.hub) : undefined).map(word => [word.id, word])))
+      return words.get(conv.id)
+    }
+    let retracted = 0
+    for (const item of this.hubActions.aboutLive()) {
+      if (item.source?.kind !== 'auto' || aboutProtected(item)) continue
+      if (typeof item.source.messageId !== 'string' || typeof item.source.quote !== 'string') continue
+      const conv = convs.get(item.source.where)
+      if (conv === undefined) continue
+      const word = wordsIn(conv).get(item.source.messageId)
+      if (word !== undefined && word.text.includes(item.source.quote)) continue
+      try { if (!this.hubActions.aboutSourceGone({ itemId: item.id }).unchanged) retracted++ }
+      catch (error) { this.logger?.warn?.('mira-projects: memory source check not written', error) }
+    }
+    return retracted
   }
 
   tidyInput(live) {
@@ -228,6 +297,7 @@ export class AutoMemory {
     let scanned = 0, added = 0
     try {
       this.startedAt()
+      try { this.retractStale() } catch (error) { this.logger?.warn?.('mira-projects: memory source check failed', error) }
       for (const conv of this.due().slice(0, this.perTick)) {
         try { added += await this.scan(conv); scanned++; this.failures.delete(conv.id) }
         catch (error) {

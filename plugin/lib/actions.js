@@ -321,7 +321,7 @@ export class Actions {
     return { ok: true }
   }
 
-  ownerPost({ projectId, threadId, text: body, file_paths = [], typed }, context = {}) {
+  ownerPost({ projectId, threadId, text: body, file_paths = [], typed, interrupt = false }, context = {}) {
     const project = this.store.get(projectId)
     const content = text(body, '消息')
     // `typed`: the part of the text the owner typed themself. Only that part counts as their own words for memory
@@ -352,7 +352,113 @@ export class Actions {
       ...(context.handoff ? { handoff: context.handoff } : {}),
       ...(own ? { typed: own } : {}),
     }, mentions.length > 0 ? 'mention' : 'message')
+    // Only the target whose run made the composer offer the choice: a mention elsewhere is not being replaced.
+    // In the chat, an @'d Mira is a separate session, so the run to stop is still the chat's own coordinator.
+    if (interrupt === true && !thread?.heldAt) {
+      const target = thread === undefined ? COORDINATOR : to[0]
+      if (target) this.driver.interrupt?.(projectId, target)
+    }
     return { messageId: event.messageId }
+  }
+
+  /** The owner interrupts a running conversation and sends what they already queued for it. */
+  async flushQueued({ projectId, threadId } = {}) {
+    if (threadId === undefined || threadId === null) {
+      const project = this.store.get(projectId)
+      if (project === undefined || project.hub) throw new Error('没有这个项目对话')
+      return this.driver.flushQueued(project.id, COORDINATOR)
+    }
+    const { project, thread, key, open } = this.ownedTask(projectId, threadId)
+    if (!open) throw new Error('这个任务已经结束，没有在跑的轮次')
+    if (thread.heldAt) throw new Error('你正在接手这个任务，先交还后再让 DSH 处理')
+    if (this.runnerOf(project, key) !== 'dsh') throw new Error('这个任务现在不是由 DSH 在跑，不能在这里插话')
+    return this.driver.flushQueued(project.id, key)
+  }
+
+  /** The chat or task whose DSH session holds the queued words. */
+  queueTarget(projectId, threadId) {
+    if (threadId === undefined || threadId === null) {
+      const project = this.store.get(projectId)
+      if (project === undefined || project.hub) throw new Error('没有这个项目对话')
+      return { project, key: COORDINATOR, threadId: null }
+    }
+    const { project, thread, key } = this.ownedTask(projectId, threadId)
+    if (this.runnerOf(project, key) !== 'dsh') throw new Error('这个任务现在不是由 DSH 在跑，不能在这里插话')
+    return { project, key, threadId: thread.id }
+  }
+
+  /** Rewrite one message the owner queued while the conversation was busy; it runs with the new words. */
+  async editQueued({ projectId, threadId, messageId, text: body } = {}) {
+    const content = text(body, '消息'), target = this.queueTarget(projectId, threadId)
+    await this.driver.editQueued(target.project.id, target.key, messageId, content)
+    this.recordNativeEdit({ projectId: target.project.id, threadId: target.threadId, nativeId: messageId, text: content })
+    return { ok: true }
+  }
+
+  /** Withdraw one queued message before DSH starts on it. */
+  async removeQueued({ projectId, threadId, messageId } = {}) {
+    const target = this.queueTarget(projectId, threadId)
+    await this.driver.removeQueued(target.project.id, target.key, messageId)
+    this.recordNativeRemoval({ projectId: target.project.id, threadId: target.threadId, nativeId: messageId })
+    return { ok: true }
+  }
+
+  /**
+   * A relay still waiting for its target session to read it. `senderKey` limits an agent to relays it sent itself;
+   * the owner passes no sender and may correct any relay the target has not read.
+   */
+  pendingRelay({ projectId, relayId, threadId, senderKey } = {}) {
+    if (typeof relayId !== 'string' || !relayId) throw new Error('没有这条排队消息')
+    const project = this.store.projects?.get(projectId)
+    if (project === undefined) throw new Error('没有这个项目')
+    const relay = project.relayIndex?.get(relayId), event = project.relayEvents?.get(relayId)
+    if (relay === undefined || event === undefined || event.removed === true) throw new Error('这条补充已经不在了')
+    if (threadId !== undefined && threadId !== null && relay.toThreadId !== threadId) throw new Error('这条补充不属于这个任务')
+    if (relay.toThreadId === undefined) throw new Error('这条补充不是发给任务的')
+    if (senderKey !== undefined) {
+      const own = senderKey === COORDINATOR
+        ? relay.fromThreadId === undefined && relay.from?.id === COORDINATOR
+        : senderKey.startsWith('w:') && relay.fromThreadId === senderKey.slice(2)
+      if (!own) throw new Error('只能改你自己发出去的补充')
+    }
+    const key = workerKey(relay.toThreadId)
+    const through = this.driver.readThrough?.(project.id, key) ?? project.cursors.get(key) ?? 0
+    if (event.seq <= through) throw new Error('这条补充已经开始被读到，改不了了')
+    return { project, relay, event, threadId: relay.toThreadId, key }
+  }
+
+  /** Rewrite one relay the target has not read yet; the executor will read the new words. */
+  async editRelay({ projectId, relayId, threadId, text: body, senderKey } = {}) {
+    const content = text(body, '消息'), found = this.pendingRelay({ projectId, relayId, threadId, senderKey })
+    this.store.append(found.project.id, { type: 'relay.edited', relayId: found.relay.id, threadId: found.threadId, text: content })
+    return { ok: true }
+  }
+
+  /** Withdraw one relay before its target reads it; no wake carries it afterwards. */
+  async removeRelay({ projectId, relayId, threadId, senderKey } = {}) {
+    const found = this.pendingRelay({ projectId, relayId, threadId, senderKey })
+    this.store.append(found.project.id, { type: 'relay.removed', relayId: found.relay.id, threadId: found.threadId })
+    return { ok: true }
+  }
+
+  /** Relays this session sent to a task that the task has not read yet. */
+  outboundRelays({ projectId, key }) {
+    const project = this.store.projects?.get(projectId)
+    if (project === undefined || !(key.startsWith('w:') || key === COORDINATOR)) return []
+    const own = relay => key === COORDINATOR
+      ? relay.fromThreadId === undefined && relay.from?.id === COORDINATOR
+      : relay.fromThreadId === key.slice(2)
+    const out = []
+    for (const relay of project.relayIndex?.values() ?? []) {
+      if (!own(relay) || relay.toThreadId === undefined) continue
+      const event = project.relayEvents?.get(relay.id)
+      if (event === undefined || event.removed === true) continue
+      const targetKey = workerKey(relay.toThreadId)
+      const through = this.driver.readThrough?.(project.id, targetKey) ?? project.cursors.get(targetKey) ?? 0
+      if (event.seq <= through) continue
+      out.push({ kind: 'relay', id: relay.id, threadId: relay.toThreadId, threadTitle: project.threads.get(relay.toThreadId)?.title ?? relay.toThreadId, text: relay.text, at: relay.at })
+    }
+    return out.sort((a, b) => a.at - b.at)
   }
 
   /**
@@ -371,17 +477,48 @@ export class Actions {
     return { projectId: project.id, threadId: thread.id, runner: this.runnerOf(project, at.key), ...this.ownerPost({ projectId: project.id, threadId: thread.id, text: body, typed: body }) }
   }
 
+  /** The project message recorded for one native DSH message, if this project mirrored it. */
+  nativeMessage(project, threadId, nativeId) {
+    if (project === undefined || typeof nativeId !== 'string') return null
+    const ids = threadId === null ? project.chat : project.threads.get(threadId)?.messageIds
+    for (const id of ids ?? []) { const message = project.messages.get(id); if (message?.nativeId === nativeId) return message }
+    return null
+  }
+
+  /** Whether one of the owner's native DSH messages was already recorded in this project conversation. */
+  nativeMirrored({ projectId, threadId, nativeId }) {
+    if (typeof nativeId !== 'string') return false
+    return this.nativeMessage(this.store.projects?.get(projectId), threadId, nativeId) !== null
+  }
+
+  /** A queued native message now says something else, wherever the edit came from (this UI or DSH's own queue). */
+  recordNativeEdit({ projectId, threadId, nativeId, text: body }) {
+    const project = this.store.projects?.get(projectId), message = this.nativeMessage(project, threadId, nativeId)
+    if (message === null || message.text === body) return false
+    this.store.append(project.id, { type: 'message.edited', messageId: message.id, threadId, text: body, nativeId })
+    return true
+  }
+
+  /** A queued native message was deleted before DSH read it; it never became part of the task. */
+  recordNativeRemoval({ projectId, threadId, nativeId }) {
+    const project = this.store.projects?.get(projectId), message = this.nativeMessage(project, threadId, nativeId)
+    if (message === null) return false
+    this.store.append(project.id, { type: 'message.removed', messageId: message.id, threadId, nativeId })
+    return true
+  }
+
   /**
    * v4: the owner typed straight into a task's DSH Session. The worker already has those words as an ordinary turn,
    * so nobody is woken (`to: []`); the thread records them so acceptance and the timeline see the owner's own words.
    */
-  mirrorNativeMessage({ projectId, threadId, text: body }) {
+  mirrorNativeMessage({ projectId, threadId, text: body, nativeId }) {
     const project = this.store.get(projectId)
     if (!project?.threads.has(threadId)) return null
     const content = text(body, '消息')
     const event = this.commit(projectId, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true,
+      ...(typeof nativeId === 'string' ? { nativeId } : {}),
     }, 'message')
     return { messageId: event.messageId }
   }
@@ -391,11 +528,12 @@ export class Actions {
    * assistant already has those words as an ordinary turn, so nobody is woken; the project chat records them so memory,
    * search and citations see the owner's own words.
    */
-  mirrorNativeChat({ projectId, text: body }) {
+  mirrorNativeChat({ projectId, text: body, nativeId }) {
     const content = text(body, '消息')
     const event = this.commit(projectId, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId: null,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true,
+      ...(typeof nativeId === 'string' ? { nativeId } : {}),
     }, 'message')
     return { messageId: event.messageId }
   }
@@ -531,17 +669,30 @@ export class Actions {
     const action = card.actions.find(a => a.id === actionId)
     if (action === undefined) throw new Error('这张卡没有这个动作')
     if (actionId === 'save_memory') {
-      this.store.append(projectId, { type: 'memory.fact.added', text: text(action.text ?? card.body ?? card.title, 'text', 200), evidence: card.evidence, by: { kind: 'human', id: 'owner' } })
+      const fact = text(action.text ?? card.body ?? card.title, 'text', 200)
+      if ((project.memoryForgotten ?? []).some(item => item.section === 'facts' && item.text === fact)) throw new Error('这条用户已经忘掉了，不要再记')
+      if (!(card.evidence ?? []).length) throw new Error('这张卡没有依据，不能记成长期事实')
+      const events = new Map(project.events.map(event => [event.seq, event]))
+      const gone = (card.evidence ?? []).map(seq => events.get(seq)).some(event => event === undefined || (event.type === 'message.posted' && !project.messages.has(event.messageId)))
+      if (gone) throw new Error('这张卡的依据已经不在了，不能再记')
+      this.store.append(projectId, { type: 'memory.fact.added', text: fact, evidence: card.evidence, by: { kind: 'human', id: 'owner' } })
     }
     this.store.append(projectId, { type: 'card.acted', cardId, actionId, by: { kind: 'human', id: 'owner' } })
     return { ok: true, action }
   }
 
-  memoryForget({ projectId, section, index }) {
-    this.store.get(projectId)
+  memoryForget({ projectId, section, index, text: value }) {
+    const project = this.store.get(projectId)
     if (!MEMORY_SECTIONS.includes(section)) throw new Error('没有这一栏')
-    if (!Number.isInteger(index) || index < 0) throw new Error('index 无效')
-    this.store.append(projectId, { type: 'memory.item.removed', section, index, by: { kind: 'human', id: 'owner' } })
+    const list = project.memory[section]
+    const indexed = Number.isInteger(index) && index >= 0 && index < list.length ? list[index] : undefined
+    // The row the page showed wins when it still carries this text; otherwise fall back to the text, so a stale index
+    // cannot delete a different line.
+    const item = typeof value === 'string'
+      ? indexed?.text === value ? indexed : list.find(entry => entry.text === value)
+      : indexed
+    if (item === undefined) throw new Error('没有这一条，可能已经被改写或忘掉了')
+    this.store.append(projectId, { type: 'memory.item.removed', section, text: item.text, index: list.indexOf(item), by: { kind: 'human', id: 'owner' } })
     return { ok: true }
   }
 
@@ -879,6 +1030,13 @@ export class Actions {
         evidence: seqList(typeof item === 'string' ? [] : item?.evidence_seq ?? item?.evidence, `${section}.evidence_seq`),
       }))
     }
+    const forgotten = new Set((project.memoryForgotten ?? []).map(item => `${item.section}\u0000${item.text}`))
+    let dropped = 0
+    for (const section of MEMORY_SECTIONS) {
+      const kept = memory[section].filter(item => !forgotten.has(`${section}\u0000${item.text}`))
+      dropped += memory[section].length - kept.length
+      memory[section] = kept
+    }
     const missing = MEMORY_SECTIONS.flatMap(s => memory[s].filter(i => i.evidence.length === 0).map(i => i.text))
     if (missing.length > 0) throw new Error(`这些条目没有 evidence_seq，没有证据的不写：${missing.slice(0, 3).join('；')}`)
     const events = new Map(project.events.map(event => [event.seq, event]))
@@ -887,6 +1045,9 @@ export class Actions {
       if (project.memory[section].some(old => old.text === item.text && JSON.stringify(old.evidence) === JSON.stringify(item.evidence))) continue
       const sources = item.evidence.map(seq => events.get(seq))
       if (sources.some(source => source === undefined)) throw new Error(`记忆「${item.text.slice(0, 30)}」引用了本项目不存在的 evidence_seq，请核对实际动态再写`)
+      if (sources.some(source => source.type === 'message.posted' && !project.messages.has(source.messageId))) {
+        throw new Error(`记忆「${item.text.slice(0, 30)}」引用的消息已经被删掉了，请引用现在还站得住的原话`)
+      }
       if (section === 'facts' && !sources.some(source => FACT_EVIDENCE.has(source.type)
         || (source.type === 'thread.updated' && typeof source.patch?.summary === 'string' && source.patch.summary.trim())
         || (source.type === 'card.acted' && source.actionId === 'save_memory'))) {
@@ -897,7 +1058,8 @@ export class Actions {
     const loose = this.looseEnds(project, memory.openLoops)
     this.store.append(project.id, { type: 'memory.updated', memory, by: this.author(project, key), ...(loose.length ? { hinted: loose.length } : {}) })
     const summary = MEMORY_SECTIONS.map(s => `${s} ${memory[s].length}`).join('，')
-    return loose.length === 0 ? summary : `${summary}。提醒：${loose.join('；')}`
+    const note = dropped ? `；有 ${dropped} 条是用户让忘掉的，没有写回` : ''
+    return loose.length === 0 ? summary + note : `${summary}${note}。提醒：${loose.join('；')}`
   }
 
   /**
@@ -980,6 +1142,10 @@ export class Actions {
     if (threadId !== undefined && !project.threads.has(threadId)) throw new Error('没有这个线程')
     const evidence = seqList(evidence_seq, 'evidence_seq')
     if (evidence.length === 0 && kind !== 'morning') throw new Error('evidence_seq 不能为空：卡片里的事实要能指出来自哪条动态')
+    const events = new Map(project.events.map(event => [event.seq, event]))
+    const sources = evidence.map(seq => events.get(seq))
+    if (sources.some(source => source === undefined)) throw new Error('evidence_seq 引用了不存在的动态')
+    if (sources.some(source => source.type === 'message.posted' && !project.messages.has(source.messageId))) throw new Error('evidence_seq 引用的消息已经被删掉了')
     // cloud-run-24 #146 / #297 (r27): 「序号（seq）60 卡片流样式…」 went to the owner. seq is the platform's bookkeeping, not
     // something the owner can see or look up; the citation belongs in evidence_seq, the body names the thread and the speaker.
     if (/\bseq\b/i.test(`${title ?? ''}${body ?? ''}`)) throw new Error('标题和正文里别写 seq：用户看不到事件序号，也查不到。出处放 evidence_seq，正文说清是哪条线程、谁说的。')

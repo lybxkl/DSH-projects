@@ -247,7 +247,11 @@ export function buildDay(store, hub, { day, now = Date.now(), status, execution 
     // 关于你, for the 记忆 tab: what the owner told the assistant about themself, newest first. Forgotten lines are left out.
     about: hub ? hub.aboutOrder.map(id => hub.about.get(id)).filter(item => item.forgottenAt === null).reverse() : [],
     // What the owner told her to forget: hidden from her, kept here so it can be brought back.
-    forgotten: hub ? { about: hub.aboutOrder.map(id => hub.about.get(id)).filter(item => item.forgottenAt !== null).slice(-20).reverse(), memory: hub.hubForgotten.slice(-20).reverse() } : { about: [], memory: [] },
+    forgotten: hub ? {
+      about: hub.aboutOrder.map(id => hub.about.get(id)).filter(item => item.forgottenAt !== null)
+        .sort((a, b) => b.forgottenAt - a.forgottenAt).slice(0, 20),
+      memory: hub.hubForgotten.slice(-20).reverse(),
+    } : { about: [], memory: [] },
     // 待你决定: the moving projects with their spoken paragraph, then the quiet ones (board-digest.js).
     board: isToday ? boardView(store, hub, now) : null,
     pcMinutes: [...hours.values()].reduce((n, e) => n + e.minutes, 0),
