@@ -149,10 +149,10 @@ export function createTools({ defineTool, store, driver, actions, files, devices
 
   add('any', {
     name: 'post_message',
-    description: '发一条消息到项目记录：协调员和记忆助理发在项目群聊，执行者发在自己的线程里。执行者在任务会话里发完，还要把同一段话作为文字回复写出来，用户在会话正文里才能直接看到。',
+    description: '发一条消息到项目记录：协调员和记忆助理发在项目群聊，执行者发在自己的线程里。执行者在任务会话里发完，还要把同一段话作为文字回复写出来，用户在会话正文里才能直接看到。交付文件时先发布；发布后文件会进「交付文件」，再用 file_paths 在消息里附上可点的文件。',
     parameters: {
       text: { type: 'string', required: true, description: '消息正文，先说结论，简短。' },
-      file_paths: { type: 'array', items: { type: 'string' }, description: '明确附加的项目共享文件路径，最多16份（重复路径只算一份）；先artifact_publish或project_files_write，不能直接附工作目录文件。' },
+      file_paths: { type: 'array', items: { type: 'string' }, description: '明确附加的项目共享文件路径，最多16份（重复路径只算一份）；必须是已发布过的路径，不能是本地绝对路径或带反斜杠的工作目录路径。超过16份时先把全部成品发布，消息只附最关键的16份，其余会出现在「交付文件」列表；不要因为超过16份就不发布。如果因为路径未发布而失败，先补 artifact_publish 或 project_files_write 再带同一批重发；如果因为超过16份失败，就只附最关键的16份。不要因为附件失败就把 file_paths 全部去掉。' },
     },
     output: STRING_OUT,
     async execute(args, exec) {
@@ -281,7 +281,7 @@ export function createTools({ defineTool, store, driver, actions, files, devices
     name: 'update_card',
     description: '更新你这个线程的卡片：一句话摘要、状态、清单、优先级、标题。用户在「项目任务」、左边栏和任务页上看的就是这张卡。',
     parameters: {
-      summary: { type: 'string', description: '一句话，30 字以内：现在做到哪、结果是什么。交付时只写交付了什么（例如「已生成 invitation.html，暖色单页」）；路径、大小、统计和过程写在对话里，不写进这里。' },
+      summary: { type: 'string', description: '一句话，30 字以内：现在做到哪、结果是什么。交付时只写交付了什么（例如「已生成 invitation.html，暖色单页」）；路径、大小、统计和过程写在对话里，不写进这里。成品要先 artifact_publish 或 project_files_write 发布到「交付文件」，摘要不能代替发布。' },
       state: { type: 'string', enum: THREAD_STATES, description: `working=${STATE_LABEL.working}，blocked=${STATE_LABEL.blocked}，review_ready=${STATE_LABEL.review_ready}，done=${STATE_LABEL.done}，failed=${STATE_LABEL.failed}` },
       acceptance_message_id: { type: 'string', description: 'GitLab 项目口头验收时，引用本次交付后用户明确验收这条线程的原话消息 id。不能引用助理的话或条件句。' },
       checklist: {
@@ -486,7 +486,7 @@ export function createTools({ defineTool, store, driver, actions, files, devices
       },
     })
     add('worker', {
-      name: 'artifact_publish', description: '明确发布当前线程工作目录中的一份普通文件，单份最多64MiB。path是共享库路径，source_path可选且必须相对当前工作目录；Office 文件请带上 source_path，交付里可直接用 DSH 原生预览打开。新文件版本0；更新必须带当前版本。之后用post_message(file_paths)附加，不自动扫描或上传目录。',
+      name: 'artifact_publish', description: '明确发布当前线程工作目录中的一份普通文件，单份最多64MiB。只发布要交给用户的成品，临时脚本、日志、底稿不要发布。path是共享库路径，source_path可选且必须相对当前工作目录；Office 文件请带上 source_path，交付里可直接用 DSH 原生预览打开。每轮新做或更新的成品都要逐份发布，发布后文件就会进右侧「交付文件」；要让它也出现在交付消息里，再用post_message(file_paths)附上。新文件版本0；更新必须带当前版本。不自动扫描或上传目录。',
       parameters: { path: { type: 'string', required: true }, source_path: { type: 'string' }, expected_revision: { type: 'integer', required: true } }, output: STRING_OUT,
       async execute(args, exec) {
         const { project, key } = caller(exec)

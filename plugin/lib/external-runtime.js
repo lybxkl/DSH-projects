@@ -434,7 +434,7 @@ export class ExternalRuntime {
       const attempt = (extra, resume) => {
         const prompt = [
           this.driver.text.rolePrompt(project, key),
-          `你这次由 ${RUNTIME_LABELS[binding.runtime]} 执行。平台工具在名为 mira-project 的 MCP 服务里。先 inbox_read 读取收件箱。最终文字不会自动进入项目记录；要对用户说就用 post_message，要更新任务就用 update_card，不需要回复就用 no_reply。你只能操作当前任务。`,
+          `你这次由 ${RUNTIME_LABELS[binding.runtime]} 执行。平台工具在名为 mira-project 的 MCP 服务里。先 inbox_read 读取收件箱。最终文字不会自动进入项目记录；要对用户说就用 post_message，要更新任务就用 update_card，不需要回复就用 no_reply。要交文件，先把工作目录里的成品 artifact_publish 或 project_files_write（发布后进「交付文件」），再用 post_message 的 file_paths 附上；只发本地路径不算交付。你只能操作当前任务。`,
           this.driver.text.wakeText(project, key, unread, reason, extra),
         ].join('\n\n')
         return binding.runtime === 'claude'

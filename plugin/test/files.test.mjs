@@ -85,7 +85,8 @@ test('library paths, revisions and writers are validated before publication', as
 test('message attachments require existing files and retain stable identities across updates', async t => {
   const f = await setup(t), one = await f.files.writeText(f.id, 'owner', { path: 'deliver.md', text: 'one', expected_revision: 0 })
   assert.deepEqual(f.files.attachments(f.id, ['deliver.md', 'deliver.md']), [{ fileId: one.id, path: 'deliver.md', revision: 1 }])
-  assert.throws(() => f.files.attachments(f.id, ['missing']), /不存在/)
+  assert.throws(() => f.files.attachments(f.id, ['missing']), error => /不存在/.test(error.message) && /artifact_publish/.test(error.message) && /不要去掉 file_paths/.test(error.message))
+  assert.throws(() => f.files.attachments(f.id, ['D:\\work\\成片.mp4']), error => /共享文件路径无效/.test(error.message) && /artifact_publish/.test(error.message))
   await f.files.writeText(f.id, 'owner', { path: 'deliver.md', text: 'two', expected_revision: 1 })
   assert.equal(f.files.attachments(f.id, ['deliver.md'])[0].fileId, one.id)
 })
@@ -94,9 +95,9 @@ test('message attachments allow 16 unique files and count duplicates once', asyn
   for (const path of paths) await f.files.writeText(f.id, 'owner', { path, text: path, expected_revision: 0 })
   assert.equal(f.files.attachments(f.id, paths).length, 16)
   assert.equal(f.files.attachments(f.id, [...paths, paths[0]]).length, 16)
-  assert.throws(() => f.files.attachments(f.id, [...paths, 'extra.txt']), /16份/)
+  assert.throws(() => f.files.attachments(f.id, [...paths, 'extra.txt']), error => /16份/.test(error.message) && /全部成品/.test(error.message) && /交付文件/.test(error.message))
   await f.files.writeText(f.id, 'owner', { path: 'extra.txt', text: 'x', expected_revision: 0 })
-  assert.throws(() => f.files.attachments(f.id, [...paths, 'extra.txt']), /16份/)
+  assert.throws(() => f.files.attachments(f.id, [...paths, 'extra.txt']), error => /16份/.test(error.message) && /全部成品/.test(error.message) && /交付文件/.test(error.message))
 })
 test('the same DSH tool call replays its committed file revision after later edits', async t => {
   const f = await setup(t), driver = { deliver() {}, turnOf: () => ({}), status: () => 'idle' }, actions = new Actions(f.store, driver, { files: f.files })

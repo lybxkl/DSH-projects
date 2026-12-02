@@ -293,10 +293,17 @@ export class ProjectFiles {
     return this.uploadedArtifact ? this.publishBlob(projectId, key, { ...input, sha256: this.uploadedArtifact.sha256 }) : this.publishWorkspace(projectId, key, input)
   }
   attachments(projectId, paths = []) {
-    if (!Array.isArray(paths)) fail('每条消息最多附加16份文件')
+    if (!Array.isArray(paths)) fail('file_paths 必须是共享文件路径数组；发布数量不限，消息附件最多16份')
     const unique = [...new Set(paths)]
-    if (unique.length > 16) fail('每条消息最多附加16份文件')
-    return unique.map(path => { const file = this.metadata(projectId, { path });return { fileId: file.id, path: file.path, revision: file.revision } })
+    if (unique.length > 16) fail('每条消息最多附加16份文件；先把全部成品 artifact_publish 或 project_files_write 发布，再在消息里只附最关键的16份，其余会出现在「交付文件」列表，不要因为超过16份就不发布')
+    return unique.map(path => {
+      try {
+        const file = this.metadata(projectId, { path })
+        return { fileId: file.id, path: file.path, revision: file.revision }
+      } catch (error) {
+        fail(`消息附件只能附已发布的项目共享文件；先把工作目录里的成品 artifact_publish 或 project_files_write，再用返回的 path 重发，不要去掉 file_paths。${error?.message ? `（${error.message}）` : ''}`)
+      }
+    })
   }
   static text(bytes) {
     try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes) }

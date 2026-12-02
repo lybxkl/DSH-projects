@@ -39,7 +39,7 @@ async function handle(message) {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {} },
         serverInfo: { name: 'mira-project', version: '1.0.0' },
-        instructions: '这些工具只操作当前项目任务。被唤醒后先 inbox_read；对用户说话用 post_message；交付用 update_card。',
+        instructions: '这些工具只操作当前项目任务。被唤醒后先 inbox_read；对用户说话用 post_message；交付文件先 artifact_publish 或 project_files_write（发布后进「交付文件」），再用 post_message(file_paths) 附上；任务状态用 update_card。',
       } })
       return
     }
