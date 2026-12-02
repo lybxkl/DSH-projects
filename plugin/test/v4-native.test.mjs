@@ -190,15 +190,15 @@ test('a task session is titled with the task alone; one still titled 项目 · �
 test('in a task session the executor answers the owner in plain text, and no role writes internal ids to the owner', t => {
   const f = fixture(t)
   const worker = rolePrompt(f.project, workerKey(f.threadId))
-  // The owner reads a task's DSH session directly, so text is seen there; only woken turns need a platform tool to be seen.
-  // 2026-11-19, after Claude Projects' thread prompt: one outlet per turn. Files go out with the answer in one post_message,
-  // never as a post plus a text reply that narrates where the post went (「已发到任务消息里」).
-  assert.match(worker, /一轮只用一个出口，同一件事不说两遍/)
+  // The owner reads a task's DSH session directly, so the delivered words must also be the turn's visible reply;
+  // post_message is the task record, not a replacement for the text the owner sees in the conversation.
+  assert.match(worker, /有 post_message 的时候，任务详情和会话正文要读到同一段话，不要写成两种说法/)
   assert.match(worker, /直接用文字回答，答完就结束/)
   assert.match(worker, /要交文件，就用一次 post_message 把回答和文件一起发出/)
+  assert.match(worker, /随后把同一段回答作为文字回复写出来/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /别讲幕后怎么运作：不说「线程」「群聊」「卡片」「收件箱」「任务消息」/)
-  assert.match(worker, /被 <mira-wake> 唤醒的回合，要让用户知道的事只用平台工具发/)
-  assert.match(worker, /回合里写下的纯文本不进项目记录、不算回复，但用户打开这个会话也看得到/)
+  assert.match(worker, /被 <mira-wake> 唤醒的回合：要说的用一次 post_message 发，再把同一段话作为这一轮的文字回复写出来/)
+  assert.match(worker, /纯文字不会出现在任务详情里/)
   assert.doesNotMatch(worker, /谁也看不到/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /不写内部编号：消息 id（m_ 开头）、线程 id（t_ 开头）/)
 })
@@ -382,15 +382,16 @@ test('words the owner types in the project conversation are recorded as the owne
 
 test('in its own conversation the project assistant speaks in plain text every turn; its final answer is recorded and counts as the reply', t => {
   const f = fixture(t)
-  // Prompt and wake text (the wake text also reaches sessions started before) say so; executors keep the woken-turn rule.
+  // Prompt and wake text (the wake text also reaches sessions started before) say so; executors write the same
+  // delivery as their visible reply so the task session is not left with only folded tool calls.
   const coordinator = rolePrompt(f.project, COORDINATOR), worker = rolePrompt(f.project, workerKey(f.threadId))
   assert.match(coordinator, /每一轮（不管是他直接说话，还是被 <mira-wake> 唤醒）都直接用文字对他说/)
   assert.doesNotMatch(coordinator, /要让用户知道的事只用平台工具发/)
-  assert.match(worker, /这种回合都必须以一次平台工具调用收尾/)
+  assert.match(worker, /再把同一段话作为这一轮的文字回复写出来/)
   const event = f.actions.ownerPost({ projectId: f.projectId, text: '进展怎么样' })
   const unread = f.store.unread(f.project, COORDINATOR)
   assert.match(wakeText(f.project, COORDINATOR, unread, 'message'), /你写的文字用户看得到：要对他说的直接用文字说/)
-  assert.match(wakeText(f.project, workerKey(f.threadId), unread, 'message'), /本轮必须以一次平台工具调用收尾/)
+  assert.match(wakeText(f.project, workerKey(f.threadId), unread, 'message'), /再把同一段话作为这一轮的文字回复写出来/)
   void event
   // Only a turn's final answer counts: text that comes with a tool call is the model thinking aloud.
   assert.equal(finalText({ content: [{ type: 'text', text: '我先看看' }, { type: 'tool-call', id: 'c', name: 'list_threads' }] }), '')

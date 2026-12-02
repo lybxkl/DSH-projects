@@ -149,7 +149,7 @@ export function createTools({ defineTool, store, driver, actions, files, devices
 
   add('any', {
     name: 'post_message',
-    description: '发一条消息给用户。协调员和记忆助理发在项目群聊，执行者发在自己的线程里。这是用户能看到你说话的唯一方式。',
+    description: '发一条消息到项目记录：协调员和记忆助理发在项目群聊，执行者发在自己的线程里。执行者在任务会话里发完，还要把同一段话作为文字回复写出来，用户在会话正文里才能直接看到。',
     parameters: {
       text: { type: 'string', required: true, description: '消息正文，先说结论，简短。' },
       file_paths: { type: 'array', items: { type: 'string' }, description: '明确附加的项目共享文件路径，最多16份（重复路径只算一份）；先artifact_publish或project_files_write，不能直接附工作目录文件。' },
@@ -165,7 +165,7 @@ export function createTools({ defineTool, store, driver, actions, files, devices
 
   add('any', {
     name: 'no_reply',
-    description: '本轮不需要再对用户说什么时调用（包括刚用 post_message 说过了），直接结束本轮，之后不用再写字。',
+    description: '本轮不需要再对用户说什么时调用，直接结束本轮；在任务会话里，有话说时先把话写成文字回复，不要用 no_reply 代替回复。',
     parameters: { reason: { type: 'string', description: '为什么不需要回复（只记在日志里）。' } },
     output: STRING_OUT,
     async execute(_args, exec) {

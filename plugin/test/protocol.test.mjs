@@ -364,21 +364,30 @@ test('the personal assistant is told its chat shows every word, so a background 
   assert.doesNotMatch(hubWakeText({ projects: new Map() }, 'mira', [{ type: 'message.posted', messageId: 'm_1', author: { kind: 'human' } }], 'conversation'), /这一轮不写文字/, 'a conversation is answered')
 })
 
-test('executors and the memory assistant are told their sessions can be read, so a woken turn ends on its tool with no recap after it', async () => {
+test('a task executor repeats its delivered words as the visible reply, while the memory assistant keeps background turns silent', async () => {
   const env = setup(async (agent) => { await env.call(agent, 'inbox_read'); await env.call(agent, 'no_reply', {}) })
   const { projectId } = env.actions.createProject({ name: '旁白' })
   const project = env.store.get(projectId)
-  const { rolePrompt, wakeText } = await import('../lib/protocol.js')
+  const { rolePrompt, wakeText, projectLiveContext } = await import('../lib/protocol.js')
   const { MIRA } = await import('../lib/store.js')
-  for (const key of [MIRA, workerKey('t_x')]) {
-    const prompt = rolePrompt(project, key)
-    assert.doesNotMatch(prompt, /谁也看不到/)
-    assert.match(prompt, /工具调用之后别再用文字复述或解释（「已交付，卡片已置为待验收」「我递了一张卡」）/)
-    assert.match(prompt, /最后调用 no_reply：它直接结束本轮，不用再写字/)
-  }
+  const taskKey = workerKey('t_x'), task = rolePrompt(project, taskKey), memory = rolePrompt(project, MIRA)
+  assert.match(projectLiveContext(project, taskKey), /这个任务会话的正文只显示你写的文字/)
+  assert.doesNotMatch(projectLiveContext(project, MIRA), /这个任务会话的正文只显示你写的文字/)
+  assert.doesNotMatch(projectLiveContext(project, COORDINATOR), /这个任务会话的正文只显示你写的文字/)
+  assert.doesNotThrow(() => projectLiveContext(project, undefined))
+  assert.doesNotMatch(task, /谁也看不到/)
+  assert.match(task, /发完把同一段话作为这一轮的文字回复写出来/)
+  assert.match(task, /不要再用 no_reply 收尾/)
+  assert.match(task, /随后把同一段回答作为文字回复写出来/)
+  assert.match(task, /没要说的就 no_reply/)
+  assert.doesNotMatch(memory, /发完把同一段话作为这一轮的文字回复写出来/)
+  assert.match(memory, /工具调用之后别再用文字复述或解释（「已交付，卡片已置为待验收」「我递了一张卡」）/)
+  assert.match(memory, /最后调用 no_reply：它直接结束本轮，不用再写字/)
   assert.match(wakeText(project, MIRA, [], 'owner'), /都做完了就调用 no_reply 结束，不再写文字/)
-  assert.match(wakeText(project, workerKey('t_x'), [], 'message'), /都做完了就调用 no_reply 结束（它直接结束本轮），不再写文字/)
-  assert.match(env.tools.find(t => t.definition.name === 'no_reply').definition.description, /包括刚用 post_message 说过了/)
+  assert.match(wakeText(project, undefined, [], 'owner'), /本轮必须以一次平台工具调用收尾/)
+  assert.match(wakeText(project, taskKey, [], 'message'), /再把同一段话作为这一轮的文字回复写出来/)
+  assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.description, /还要把同一段话作为文字回复写出来/)
+  assert.match(env.tools.find(t => t.definition.name === 'no_reply').definition.description, /有话说时先把话写成文字回复/)
 })
 
 test('every role writes to the owner in the owner\'s language, as the task chat, cards and the assistant chat are read by them', async () => {
