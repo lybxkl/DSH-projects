@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ProjectStore, MIRA, COORDINATOR, EXECUTOR_ID, OLD_COORDINATOR_PERSONA, workerKey } from '../lib/store.js'
-import { rolePrompt, wakeText, cadenceLine } from '../lib/protocol.js'
+import { rolePrompt, wakeText, cadenceLine, projectLiveContext } from '../lib/protocol.js'
 import { Actions, finalText } from '../lib/actions.js'
 import { ensureHub, HUB_ID, HubActions, hubRolePrompt, renderHubItem, threadNow } from '../lib/hub.js'
 import { PersonalMira } from '../lib/personal.js'
@@ -348,7 +348,7 @@ function host(f) {
   return { driver, followups, creates, agents }
 }
 
-test('the project conversation is the project assistant\'s own DSH session: made when opened, reused, replaced after settings change with its continuity notice kept', async t => {
+test('the project conversation is the project assistant\'s own DSH session: made when opened, reused, and kept across a settings change that the live context carries', async t => {
   const f = fixture(t), { driver, followups } = host(f)
   const first = await driver.openChat(f.project)
   assert.equal(f.project.sessions.get(COORDINATOR).sessionId, first)
@@ -356,12 +356,14 @@ test('the project conversation is the project assistant\'s own DSH session: made
   const assistants = f.project.members.filter(m => m.kind === 'assistant' && m.active !== false).map(({ id, name, role, persona }) => ({ id, name, role, persona }))
   await f.actions.configureProject({ projectId: f.projectId, expectedRevision: 0, name: f.project.name, instructions: '新说明', members: assistants })
   const next = await driver.openChat(f.project)
-  assert.notEqual(next, first)
-  // Opening made the replacement, so its first wake still says it continues earlier records.
+  // The frozen role prompt stays cacheable; what changed arrives per turn as live context, so the session is kept.
+  assert.equal(next, first, 'a settings change does not throw away what the conversation knows')
+  assert.match(projectLiveContext(f.project, COORDINATOR), /新说明/)
+  // A wake after that change carries the new state, not a continuation notice: nothing was replaced.
   f.actions.ownerPost({ projectId: f.projectId, text: '进展怎么样' })
   await driver.run(f.projectId, COORDINATOR, { running: false, again: false, reason: 'message', wokenThrough: 0 })
   assert.equal(followups[0].session, next)
-  assert.match(followups[0].text, /\[接续\]/)
+  assert.doesNotMatch(followups[0].text, /\[接续\]/)
 })
 
 test('words the owner types in the project conversation are recorded as the owner\'s, wake nobody, and the assistant cites them with "latest"', t => {
@@ -375,11 +377,12 @@ test('words the owner types in the project conversation are recorded as the owne
   // A thread message is not "latest" for the project conversation.
   f.actions.mirrorNativeMessage({ projectId: f.projectId, threadId: f.threadId, text: '这是任务里的话' })
   const { threadId } = f.actions.openThread(f.project, { title: '改首页文案', brief: '改短', assignee: '工程师', cite_message_ids: ['latest'] })
-  assert.deepEqual(f.project.threads.get(threadId).cited, [messageId])
-  // Nothing typed yet in a project's conversation: "latest" cites nothing rather than guessing.
+  assert.deepEqual(f.project.threads.get(threadId).cited.map(c => c.id), [messageId])
+  assert.equal(f.project.threads.get(threadId).cited[0].text, '帮我把首页文案改短一点', 'the words are frozen with the task')
+  // Nothing typed yet in a project's conversation: "latest" refuses rather than quietly citing nothing.
   const other = f.store.get(f.actions.createProject({ name: '空项目' }).projectId)
-  const { threadId: none } = f.actions.openThread(other, { title: '空', brief: '空', assignee: '工程师', cite_message_ids: ['latest'] })
-  assert.deepEqual(other.threads.get(none).cited, [])
+  assert.throws(() => f.actions.openThread(other, { title: '空', brief: '空', assignee: '工程师', cite_message_ids: ['latest'] }), /这一轮里没有用户消息/)
+  assert.equal(other.threads.size, 0, 'a refused citation opens nothing')
   // The assistant is told how to cite in its own conversation.
   assert.match(rolePrompt(f.project, COORDINATOR), /cite_message_ids 填 "latest"/)
 })

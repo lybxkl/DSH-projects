@@ -11,6 +11,7 @@ import { renderItem } from '../protocol.js'
 import { planMiraWake } from '../mira.js'
 import { RuntimeError, inputBatch } from './postgres.js'
 import { ProjectFiles, decodeFileChunk } from '../files.js'
+import { Materials } from '../materials.js'
 import { ProjectRepositories } from '../repositories.js'
 import { DEVICE_TOOL_NAMES } from '../devices.js'
 
@@ -159,7 +160,8 @@ export class ProjectControl {
         }
       } else {
         if (input.op !== 'tool' || input.tool === 'inbox_read') deny('只允许受控平台工具；收件箱有独立的读取接口')
-        const definitions = createTools({ defineTool: d => d, store, driver, actions, files })
+        // Shared materials are readable here; a native DSH attachment is not reachable from this control plane and says so.
+        const definitions = createTools({ defineTool: d => d, store, driver, actions, files, materials: new Materials({ store, files }) })
         const selected = definitions.find(t => t.definition.name === input.tool)
         const agent = { id: actor.sessionId }
         if (!selected || !visibleTo(store, selected.role)({ agent })) deny('当前角色不能调用这个工具')

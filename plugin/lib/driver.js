@@ -56,6 +56,11 @@ export class Driver {
     this.children = new Map()
     /** session id → { provider, model } the session last sent a request with */
     this.models = new Map()
+    /**
+     * session id → the user message that started its current turn. `cite_message_ids: ['latest']` resolves here, so a
+     * task can only ever carry words the model already had, never one that queued up after the turn began.
+     */
+    this.ownerMessages = new Map()
     this.installModelSelection = text.installModelSelection
     /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
     this.pendingContinuity = new Set()
@@ -265,6 +270,28 @@ export class Driver {
   /** The woken turn an Agent is running now, if the driver started it. */
   turnOf(agentId) {
     return this.turns.get(agentId)
+  }
+
+  /** DSH read one of the owner's messages into this session's turn. */
+  noteClaimed(agent, message) {
+    if (message?.source?.kind !== 'user' || typeof message.id !== 'string') return
+    const binding = this.store.bySession?.(agent.id)
+    if (binding === undefined) return
+    this.ownerMessages.set(agent.id, { projectId: binding.projectId, messageId: message.id, at: Date.now() })
+  }
+
+  /** The turn is over: nothing is “the message this turn is about” any more. */
+  noteTurnEnded(agentId) {
+    this.ownerMessages.delete(agentId)
+  }
+
+  /** The owner message this session's running turn started from, or null. */
+  currentOwnerMessage(agentId) {
+    const entry = this.ownerMessages.get(agentId)
+    if (entry === undefined) return null
+    // A turn that never came back (killed process, abandoned session) must not bind a later turn's citation.
+    if (Date.now() - entry.at > 6 * 60 * 60 * 1000) { this.ownerMessages.delete(agentId); return null }
+    return entry
   }
 
   registerScoped(agent) {

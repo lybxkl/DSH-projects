@@ -261,3 +261,19 @@ test('words typed in the assistant\'s own session are answered once: a later wak
   f.personal.reply({ text: '补充：第二件还在等你验收。', replyTo: posted.messageId }, 'session-1')
   assert.equal(f.hubStore.get('hub').events.filter(e => e.type === 'message.posted' && e.replyTo === posted.messageId).length, 2)
 })
+
+test('a picture sent to Mira on its own is handed on with the picture, and what it means stays her note', t => {
+  const f = setup(t), { projectId } = f.actions.createProject({ name: '图片项目' })
+  const media = [{ id: 'mat_' + 'a'.repeat(16), source: 'attachment', kind: 'image', name: 'shot.png', mime: 'image/png', bytes: 2048, attachmentId: 'sha256:' + 'a'.repeat(64), width: 64, height: 32 }]
+  const { messageId } = f.personal.mirrorNative({ text: '', media })
+  // Without words, only the assistant's reading can say what the picture is for; guessing is not allowed.
+  assert.throws(() => f.personal.openTask({ projectId, messageId }), /只有图片/)
+  // A rewritten "quote" is still refused when the message carries a picture: his words never give way to hers.
+  assert.throws(() => f.personal.openTask({ projectId, messageId, quote: '把落地页做出来', note: '照做' }), /原话，一字不差/)
+  const result = f.personal.openTask({ projectId, messageId, note: '照这张图把落地页做出来' })
+  const posted = f.store.get(projectId).messages.get(result.messageId)
+  assert.equal(posted.text, '')
+  assert.deepEqual(posted.media.map(item => item.name), ['shot.png'])
+  assert.equal(posted.handoff.note, '照这张图把落地页做出来')
+  assert.equal(posted.typed, undefined, 'nothing here is the owner\'s words')
+})

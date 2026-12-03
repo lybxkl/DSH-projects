@@ -57,6 +57,7 @@ window.__ModuleLoader__.load({
 		const ACTION_URL = "api/mira-projects/action";
 		const DOCK_URL = "api/mira-projects/dock";
 		const FILE_URL = "api/mira-projects/file";
+		const MATERIAL_URL = "api/mira-projects/material";
 		const PAGE_VIEWS = {
 			today: { title: "今日看板", url: "api/mira-projects/today/view" },
 			workers: { title: "开发者视图", url: "api/mira-projects/workers/view" },
@@ -64,6 +65,7 @@ window.__ModuleLoader__.load({
 		const pageViewURL = page => new URL(PAGE_VIEWS[page].url, document.baseURI).href;
 		const fileURL = (projectId, fileId, revision) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, ...(revision ? { revision: String(revision) } : {}) });
 		const inlineFileURL = (projectId, fileId, revision) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, inline: "1", ...(revision ? { revision: String(revision) } : {}) });
+		const materialURL = (projectId, id, inline) => MATERIAL_URL + "?" + new URLSearchParams({ projectId, id, ...(inline ? { inline: "1" } : {}) });
 
 		async function act(op, body) {
 			const res = await fetch(ACTION_URL, {
@@ -625,6 +627,14 @@ window.__ModuleLoader__.load({
 			return files?.length ? h("div", { className: "mp-file-links" }, files.map(file => h("a", { key: file.fileId, href: fileURL(project.id, file.fileId), download: true }, file.path, `，v${file.latestRevision ?? file.revision}`))) : null;
 		}
 
+		/** Pictures and files the owner sent with a message: one chip each, pictures opening in place. */
+		function MediaLinks({ project, media }) {
+			return media?.length ? h("div", { className: "mp-file-links" }, media.map(item => h("a", {
+				key: item.id, href: materialURL(project.id, item.id, item.kind === "image"),
+				...(item.kind === "image" ? { target: "_blank", rel: "noreferrer" } : { download: true }),
+			}, item.kind === "image" ? `图片·${item.name}` : `文件·${item.name}`))) : null;
+		}
+
 		function MessageBody({ message, project, onOpenThread, activeThreadId, onAnswer, showThreadLabel }) {
 			const card = message.card;
 			let body = null;
@@ -650,6 +660,7 @@ window.__ModuleLoader__.load({
 				message.handoff ? h("button", { type: "button", className: "mp-source-link", onClick: () => navigateHome(message.handoff.sourceRef) }, "来自个人助理，查看原话") : null,
 				body,
 				h(FileLinks, { project, files: message.attachments }),
+				h(MediaLinks, { project, media: message.media }),
 				Object.keys(message.reactions || {}).length ? h("div", { className: "mp-reacts" }, Object.entries(message.reactions).map(([emoji, n]) => h("span", { key: emoji }, emoji, h("b", { className: "mp-mono" }, n)))) : null);
 		}
 
@@ -2637,6 +2648,7 @@ window.__ModuleLoader__.load({
 			const checks = thread.checklist || [], done = checks.filter(c => c.done).length, files = deliveredFiles(project, thread);
 			const related = thread.relatedThreadId ? project.threads.find(t => t.id === thread.relatedThreadId) : null;
 			const asked = (thread.cited || []).filter(m => m.author?.kind === "human" && m.text);
+			const materials = thread.materials || [];
 			const delivered = thread.state === "review_ready" || thread.state === "done";
 			const ownSession = isOutside(thread) ? thread.dshSessionId : thread.sessionId;
 			const showChanges = () => {
@@ -2657,11 +2669,17 @@ window.__ModuleLoader__.load({
 			return h(React.Fragment, null,
 				h(TaskBanner, { project, thread, action: reviewAction }),
 				acceptError ? h("p", { className: "mp-error", role: "alert" }, acceptError) : null,
-				brief || asked.length || related ? h(CardGroup, { label: "背景" },
+				brief || asked.length || related || materials.length ? h(CardGroup, { label: "背景" },
 					brief ? h("div", { className: "mp4-says" }, h(Clamp, { text: brief })) : null,
 					asked.slice(-2).map(m => h("figure", { key: m.id, className: "mp4-quote" },
 						h("blockquote", null, h(Clamp, { text: m.text })),
 						h("figcaption", null, `原话，${dayLabel(m.at)} ${clock(m.at)}`))),
+					materials.slice(0, 12).map(item => h("a", { key: item.id, className: "mp4-setrow", href: materialURL(project.id, item.id, item.kind === "image"), target: "_blank", rel: "noreferrer" },
+						h("span", { className: "mp4-setrow-text" },
+							h("span", { className: "mp4-setrow-title" }, item.name),
+							h("span", { className: "mp4-setrow-desc" }, `${item.kind === "image" ? "图片" : "文件"}${item.source === "shared" ? ` · 共享文件 v${item.revision}` : ""}${item.bytes ? ` · ${sizeLabel(item.bytes)}` : ""}`)),
+						h(Icon, { name: "chevron", size: 14 }))),
+					materials.length > 12 ? h("p", { className: "mp4-muted" }, `另有 ${materials.length - 12} 份材料，执行者可以用 project_materials 看到。`) : null,
 					related ? h("button", { type: "button", className: "mp4-setrow", onClick: () => openTask(project.id, related) }, h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, `接续「${related.title}」`)), h(Icon, { name: "chevron", size: 14 })) : null) : null,
 				!delivered && checks.length ? h(CardGroup, { label: `怎么算完成 ${done}/${checks.length}` }, h("div", { className: "mp4-checks" }, checkRows)) : null,
 				files.length ? h(CardGroup, { label: `产出 ${files.length}` }, files.map(file => h(DeliveredFile, { key: file.id, project, file }))) : null,
@@ -2909,7 +2927,9 @@ window.__ModuleLoader__.load({
 		 * preview here, to read without leaving the list; the icon downloads it.
 		 */
 		function DeliveredFile({ project, file, startOpen = false }) {
-			const [open, setOpen] = useState(false), [text, setText] = useState(null), [error, setError] = useState(null);
+			const [open, setOpen] = useState(false), [text, setText] = useState(null), [error, setError] = useState(null), [note, setNote] = useState(null);
+			// Whether THIS host can hand a path to a file manager; a server or a container says no and the button stays off.
+			const canReveal = useSnapshot().canReveal === true;
 			// A web page renders in a sandboxed frame (scripts may run, but it gets no access to this page or its cookies); an image shows as itself; video, audio and PDF play in place; Office goes to DSH's own document preview.
 			const mime = file.mime || "", isImage = isImagePath(file.path, mime), isSvg = isSvgPath(file.path, mime), isHtml = isHtmlPath(file.path, mime);
 			const kind = mediaKind(file.path, mime), pdf = isPdfPath(file.path, mime), office = isNativeDocPath(file.path), nativeDoc = office && Boolean(file.by?.threadId);
@@ -2938,6 +2958,17 @@ window.__ModuleLoader__.load({
 					shell.sidebar.openResource(sessionResourceAddress(spot.sessionId, spot.path));
 				} catch (e) { setError(String(e?.message || e)); }
 			};
+			// The Host resolves the folder from the project's own records (the exact workspace copy while it still holds these
+			// bytes, else the folder the path names, else the work folder); this side never sends a path. A folder-only answer is
+			// spoken, so the row never claims the exact file is on this machine when it is not.
+			const revealFolder = async () => {
+				setError(null);setNote(null);
+				try {
+					const spot = await act("revealFile", { projectId: project.id, threadId: file.by?.threadId ?? null, fileId: file.id, revision: file.revision });
+					if (spot.kind === "folder") setNote("这一版不在工作区里，已打开它所在的文件夹");
+					else if (spot.kind === "workspace") setNote("这一版不在工作区里，已打开工作目录");
+				} catch (e) { setError(String(e?.message || e)); }
+			};
 			const wide = isHtml || isImage || pdf;
 			return h("div", { className: "mp4-dfile" },
 				h("div", { className: "mp4-dfile-row" },
@@ -2946,8 +2977,10 @@ window.__ModuleLoader__.load({
 						h("span", { className: "mp4-dfile-text" }, h("b", { className: "mp4-ell" }, name), h("span", { className: "mp4-ell" }, parts(dir, sizeLabel(file.size), `第 ${file.revision} 版`)))),
 					readable && canInline ? h("button", { type: "button", className: "mp4-dfile-dl", "aria-expanded": open, title: open ? "收起预览" : "在这里预览", "aria-label": `${open ? "收起" : "预览"} ${name}`, onClick: toggle },
 						h("span", { className: "mp-sec-chev" + (open ? " mp-sec-chev-on" : "") }, h(Icon, { name: "chevron", size: 12 }))) : null,
+					canReveal ? h("button", { type: "button", className: "mp4-dfile-dl", title: "打开所在文件夹", "aria-label": `打开 ${name} 所在文件夹`, onClick: revealFolder }, h(Icon, { name: "folder", size: 16 })) : null,
 					h("a", { className: "mp4-dfile-dl", href: fileURL(project.id, file.id), download: true, title: "下载", "aria-label": `下载 ${name}` }, h(Icon, { name: "download", size: 16 }))),
 				!open && error ? h("p", { className: "mp4-err mp4-dfile-hint" }, error) : null,
+				!open && note ? h("p", { className: "mp4-muted mp4-dfile-hint" }, note) : null,
 				open ? h("div", { className: "mp4-dfile-preview" + (wide ? " mp4-dfile-preview-wide" : "") }, h("div", { className: "mp4-dfile-bar" }, h("button", { type: "button", className: "mp4-pill-btn", onClick: e => { if (!draftInto(e.currentTarget, `请修改 ${file.path}：`) && !draftIntoVisible(`请修改 ${file.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改")), error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { key: file.revision, path: file.path, mime, text, src: inlineFileURL(project.id, file.id, file.revision), name })) : null);
 		}
 

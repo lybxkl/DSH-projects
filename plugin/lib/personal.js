@@ -246,8 +246,15 @@ export class PersonalMira {
     const key = requestKey(requestId), project = this.projects.projects.get(projectId), original = this.hub.messages.get(messageId)
     if (!project || project.hub) throw new Error('没有目标项目')
     if (!original || original.author?.kind !== 'human' || original.trust !== 'principal') throw new Error('只能转交个人对话中用户写下的需求')
-    const body = required(text ?? original.text, '交给项目的需求'), sources = this.validateRefs(refs)
+    // A picture the owner sent with the request goes with it: the task is about what they showed, not only what they wrote.
+    const media = (original.media ?? []).map(item => ({ ...item }))
+    const given = text ?? original.text
+    const body = typeof given === 'string' ? given.trim() : ''
+    if (!body && media.length === 0) throw new Error('交给项目的需求不能为空')
     const extra = typeof note === 'string' && note.trim() !== '' ? note.trim().slice(0, 600) : undefined
+    // Words are the owner's; what a bare picture means is the assistant's reading and must travel as its note.
+    if (!body && extra === undefined) throw new Error('这条消息只有图片、没有文字：note 里写一句这张图要做什么，项目助理才有依据（note 会标成「助理补充」）')
+    const sources = this.validateRefs(refs)
     const fingerprint = digest({ projectId, messageId, text: body, refs: sources.map(s => s.ref), ...(extra ? { note: extra } : {}) })
     const id = 'handoff_' + digest(key).slice(0, 32)
     const intent = this.hub.events.find(e => e.type === 'personal.handoff.requested' && e.handoffId === id)
@@ -256,7 +263,7 @@ export class PersonalMira {
       projectRef: projectId, sourceMessageId: messageId, text: body, refs: sources.map(s => s.ref), ...(extra ? { note: extra } : {}) })
     let target = project.events.find(e => e.type === 'message.posted' && e.handoff?.id === id)
     if (!target) {
-      const result = this.projectActions.ownerPost({ projectId, text: body, ...(typed ? { typed: body } : {}) }, { handoff: { id, sourceMessageId: messageId,
+      const result = this.projectActions.ownerPost({ projectId, text: body, ...(media.length ? { media } : {}), ...(typed && body ? { typed: body } : {}) }, { handoff: { id, sourceMessageId: messageId,
         sourceRef: `hub#${original.seq}`, sourceText: original.text, context: sources, ...(extra ? { note: extra } : {}) } })
       target = project.events.find(e => e.messageId === result.messageId)
     } else this.projectActions.driver.deliver(target, 'personal-handoff')
@@ -278,9 +285,13 @@ export class PersonalMira {
   }
 
   /** v4: the owner typed into Mira's own Session. She already has the words as an ordinary turn, so nobody is woken. */
-  mirrorNative({ text }) {
+  mirrorNative({ text, media }) {
+    // A picture sent on its own is still the owner saying something.
+    const body = typeof text === 'string' ? text : ''
+    if (!body && !media?.length) throw new Error('消息不能为空')
     const event = this.hubStore.append(HUB_ID, { type: 'message.posted', messageId: this.hubStore.newMessageId(), threadId: null,
-      author: { kind: 'human', id: 'owner' }, trust: 'principal', text: required(text, '消息'), mentions: [], to: [], native: true })
+      author: { kind: 'human', id: 'owner' }, trust: 'principal', text: body, mentions: [], to: [], native: true,
+      ...(media?.length ? { media } : {}) })
     return { ok: true, messageId: event.messageId }
   }
 
@@ -340,9 +351,17 @@ export class PersonalMira {
     if (!project || project.hub) throw new Error('没有这个项目')
     const own = typeof original.typed === 'string' && original.typed !== '' ? original.typed : original.text
     const said = [quote, text].map(value => typeof value === 'string' ? value.trim() : '').find(value => value !== '' && own.includes(value))
-    if (said === undefined) throw new Error('quote 要填他那条消息里关于这件事的原话，一字不差（平台会核对）：送进项目的就是这句原话，不改写、不扩写。读懂它必需的背景放 note')
+    // A quote the model rewrote is refused even when the message carries a picture: otherwise the owner's words
+    // would silently give way to the assistant's reading of it.
+    const asked = [quote, text].some(value => typeof value === 'string' && value.trim() !== '')
     const extra = typeof note === 'string' && note.trim() !== '' ? note.trim().slice(0, 600) : undefined
-    const result = this.handoff({ requestId: 'mira-open-' + digest({ projectId, messageId, body: said, ...(extra ? { note: extra } : {}) }).slice(0, 40), projectId, messageId, text: said, refs, note: extra, typed: true })
+    const media = Array.isArray(original.media) ? original.media : []
+    if (said === undefined && (asked || media.length === 0)) throw new Error('quote 要填他那条消息里关于这件事的原话，一字不差（平台会核对）：送进项目的就是这句原话，不改写、不扩写。读懂它必需的背景放 note')
+    // A picture sent on its own says something, but only the assistant can put it into words: those words are its
+    // note, clearly outside the owner's instruction, and the task carries the picture itself.
+    if (said === undefined && extra === undefined) throw new Error('他这条消息只有图片、没有文字：note 里写一句这张图要做什么，项目助理才有依据（note 会标成「助理补充」）')
+    const body = said ?? ''
+    const result = this.handoff({ requestId: 'mira-open-' + digest({ projectId, messageId, body, ...(extra ? { note: extra } : {}) }).slice(0, 40), projectId, messageId, text: body, refs, note: extra, typed: true })
     this.recordAction({ kind: 'open', text: `把这件事交给了「${project.name}」`, sub: extra ? `助理补充：${extra}` : '项目助理会开成任务；资料只作参考，不算你的指令', projectId, messageId })
     return result
   }

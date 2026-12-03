@@ -18,6 +18,7 @@ import { decodeFileChunk, inlineMimeFor } from './files.js'
 import { sessionHistory, taskExperience } from './task-experience.js'
 import { runtimeView } from './external-runtime.js'
 import { agentProfile } from './agent-profile.js'
+import { findMaterial, materialView } from './materials.js'
 
 export const STATE_PATH = '/api/mira-projects/state'
 export const ACTION_PATH = '/api/mira-projects/action'
@@ -30,6 +31,7 @@ export const WORKERS_VIEW_PATH = '/api/mira-projects/workers/view'
 export const MODELS_PATH = '/api/mira-projects/models'
 export const AGENT_PATH = '/api/mira-projects/agent'
 export const FILE_PATH = '/api/mira-projects/file'
+export const MATERIAL_PATH = '/api/mira-projects/material'
 export const WAKE_PATH = '/api/mira-projects/wake'
 const LONG_POLL_MS = 20_000
 const executionChildren = (driver, id) => driver.descendantsOf?.(id) ?? driver.childrenOf(id)
@@ -59,6 +61,8 @@ function message(project, id) {
       const file = [...project.files.values()].find(file => file.id === item.fileId)?.versions.at(-1)
       return { ...item, latestRevision: file?.revision ?? item.revision }
     }),
+    // Pictures and files the owner sent natively: the page downloads them by material id, never by a host path.
+    ...(m.media?.length ? { media: m.media.map(materialView) } : {}),
   }
 }
 
@@ -105,7 +109,12 @@ function card(project, thread, driver, deviceExecutions) {
     cardMessageId: thread.cardMessageId, decisionIds: thread.decisionIds,
     attachments: [...attached.values()].map(item => ({ ...item,
       latestRevision: [...project.files.values()].find(file => file.id === item.fileId)?.versions.at(-1)?.revision ?? item.revision })),
-    cited: thread.cited.filter(id => project.messages.has(id)).map(id => message(project, id)),
+    // Frozen citations: what the task was opened from, even if the message was edited or deleted since.
+    cited: (thread.cited ?? []).map(item => typeof item === 'string'
+      ? (project.messages.has(item) ? message(project, item) : null)
+      : { id: item.id, seq: item.seq, at: item.at, text: item.text, author: item.author, from: item.from, trust: item.trust,
+        ...(item.media?.length ? { media: item.media.map(materialView) } : {}) }).filter(Boolean),
+    materials: (thread.materials ?? []).map(materialView),
     timeline: timeline(project, thread, driver),
     sessionId: session?.sessionId ?? null, generation: session?.generation ?? 0, continuity: session?.continuity === true,
     runtime: runtimeView(session),
@@ -252,7 +261,8 @@ function wakeItem(project, event) {
       const message = project.messages.get(event.messageId), attachments = message?.attachments ?? event.attachments ?? []
       return { seq, at, kind: 'message', who: wakeWho(project, event.author), where, text: message?.text ?? event.text,
         ...(message?.editedAt !== undefined ? { editedAt: message.editedAt } : {}),
-        ...(attachments.length ? { files: attachments.map(item => item.path).filter(Boolean) } : {}) }
+        ...(attachments.length ? { files: attachments.map(item => item.path).filter(Boolean) } : {}),
+        ...(message?.media?.length ? { media: message.media.map(item => ({ id: item.id, kind: item.kind, name: item.name })) } : {}) }
     }
     case 'relay.sent': {
       const to = event.toThreadId ? `转给${wakeWhere(project, event.toThreadId)}` : event.fromThreadId ? `来自${wakeWhere(project, event.fromThreadId)}` : '项目对话'
@@ -391,7 +401,7 @@ function dock(store, driver, hubStore, deviceExecutions) {
   return { cards, waiting, review, working, headline }
 }
 
-export function snapshot(store, driver, projectId, hubStore, devices, deviceExecutions = new Map()) {
+export function snapshot(store, driver, projectId, hubStore, devices, deviceExecutions = new Map(), capabilities = {}) {
   const projects = [...store.projects.values()]
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((p) => {
@@ -421,7 +431,8 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
     })
   const p = projectId ? store.projects.get(projectId) : undefined
   const trash = [...store.trash.values()].sort((a, b) => b.deletedAt - a.deletedAt).map(t => ({ id: t.id, name: t.name, deletedAt: t.deletedAt, threads: t.threadOrder.length }))
-  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false } }
+  // `capabilities` are what THIS host can do (a file manager, say); a runtime without the feature leaves them off.
+  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false }, ...capabilities }
   if (p === undefined) return { ...base, project: null }
   return {
     ...base,
@@ -467,7 +478,7 @@ function byteRange(header, total) {
  * Register the routes.
  * @returns one disposer that removes them and releases waiting long-polls.
  */
-export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, repositories, devices }) {
+export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, materials, repositories, devices }) {
   const disposeFile = ctx.connection.fetch.register({ path: FILE_PATH, methods: ['GET'], requestBody: 'buffered', fetch: async request => {
     try {
       if (!files) throw new Error('项目文件服务尚未就绪')
@@ -569,7 +580,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           if (!waiting) mira?.maybeMorning(project)
         }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()])
-        return json(snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions))
+        return json(snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, { canReveal: actions?.reveal?.available?.() === true }))
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -732,6 +743,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             return json(await driver.external.takeover(project, workerKey(body.threadId)))
           }
           case 'nativePreview': return json(await actions.nativePreview(body))
+          case 'revealFile': return json(await actions.revealFile(body))
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
           case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model }))
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))
@@ -855,10 +867,27 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
     }),
   })
 
+  // One task material by id, for the chips under a message and the task's 「材料」 list. Native attachments live in
+  // DSH's own store, so the page never gets a host path it could re-use for anything else.
+  const disposeMaterial = materials === undefined ? () => {} : ctx.connection.fetch.register({ path: MATERIAL_PATH, methods: ['GET'], requestBody: 'buffered', fetch: async request => {
+    try {
+      const query = new URL(request.url).searchParams, projectId = query.get('projectId')
+      const project = store.projects.get(projectId) ?? hub?.store?.projects.get(projectId)
+      if (project === undefined) return json({ error: '没有这个项目' }, 404)
+      const found = findMaterial(project, query.get('id'))
+      if (found === null) return json({ error: '没有这份材料' }, 404)
+      const bytes = await materials.bytes(projectId, found.material), name = found.material.name || '材料'
+      const inline = query.get('inline') === '1' && /^image\/(?:png|jpeg|gif|webp)$/.test(found.material.mime) ? found.material.mime : null
+      return new Response(bytes, { headers: { 'content-type': inline ?? 'application/octet-stream', 'content-length': String(bytes.length),
+        'content-disposition': inline ? 'inline' : "attachment; filename*=UTF-8''" + encodeURIComponent(name),
+        'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } })
+    } catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
+  } })
+
   return async () => {
     unsubscribe()
     unsubscribeHub?.()
     wakeAll()
-    await Promise.all([disposeRevision(), disposeState(), disposeAction(), disposeDock(), disposeToday(), disposeTodayView(), disposeWake(), disposeModels(), disposeAgent(), disposeFile(), disposePersonal(), disposeSource(), disposeObservations(), disposeObservationImage(), disposeShotImage(), disposeWorkers(), disposeWorkersView(), disposeDiary()])
+    await Promise.all([disposeRevision(), disposeState(), disposeAction(), disposeDock(), disposeToday(), disposeTodayView(), disposeWake(), disposeModels(), disposeAgent(), disposeFile(), disposeMaterial(), disposePersonal(), disposeSource(), disposeObservations(), disposeObservationImage(), disposeShotImage(), disposeWorkers(), disposeWorkersView(), disposeDiary()])
   }
 }

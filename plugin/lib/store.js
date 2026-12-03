@@ -370,6 +370,8 @@ export class ProjectStore {
           text: event.text, mentions: event.mentions ?? [],
           card: event.card, reactions: {},
           attachments: event.attachments ?? [],
+          // Pictures and files the owner sent natively with those words (opaque attachment refs, never host paths).
+          ...(event.media?.length ? { media: event.media } : {}),
           ...(event.refs ? { refs: event.refs } : {}), ...(event.replyTo ? { replyTo: event.replyTo } : {}),
           ...(event.handoff ? { handoff: event.handoff } : {}), ...(event.via ? { via: event.via } : {}),
           // The part the owner typed themself when a page added a prefix (the 随手问 ball adds where they were looking).
@@ -382,6 +384,16 @@ export class ProjectStore {
         project.messages.set(message.id, message)
         if (message.threadId === null) project.chat.push(message.id)
         else project.threads.get(message.threadId)?.messageIds.push(message.id)
+        // Pictures and files sent to a task are that task's materials, whether it reads them from the inbox item or
+        // asks project_materials: a message addressed to a worker is part of the task even when posted in the chat.
+        if (message.media?.length) for (const key of event.to ?? []) {
+          if (typeof key !== 'string' || !key.startsWith('w:')) continue
+          const thread = project.threads.get(key.slice(2))
+          if (thread === undefined) continue
+          if (!Array.isArray(thread.materials)) thread.materials = []
+          const known = new Set(thread.materials.map(item => item.id))
+          for (const item of message.media) if (!known.has(item.id)) { known.add(item.id); thread.materials.push(item) }
+        }
         if (message.author?.kind === 'human' && message.mentions.includes(MIRA)) project.miraAskSeq = message.seq
         if (message.author?.id === MIRA) project.miraReplySeq = message.seq
         break
@@ -419,6 +431,8 @@ export class ProjectStore {
           openedAt: event.at,
           updatedAt: event.at,
           cited: event.cited ?? [],
+          // The exact materials the cited words carried, pinned to the version the task opened from.
+          materials: event.materials ?? [],
           inputs: [],
           cardMessageId: event.cardMessageId,
           relatedThreadId: event.relatedThreadId ?? null,
@@ -660,10 +674,19 @@ export class ProjectStore {
       case 'relay.sent': {
         const target = event.toThreadId ? project.threads.get(event.toThreadId) : undefined
         const source = event.fromThreadId ? project.threads.get(event.fromThreadId) : undefined
-        const relay = { id: event.relayId, seq: event.seq, at: event.at, from: event.from, fromThreadId: event.fromThreadId, toThreadId: event.toThreadId, text: event.text, cited: event.cited ?? [] }
+        const relay = { id: event.relayId, seq: event.seq, at: event.at, from: event.from, fromThreadId: event.fromThreadId, toThreadId: event.toThreadId, text: event.text, cited: event.cited ?? [],
+          ...(event.materials?.length ? { materials: event.materials } : {}) }
         project.relayIndex.set(relay.id, relay)
         project.relayEvents.set(relay.id, event)
         target?.relays.push(relay)
+        // Words relayed into a task bring their materials with them: a later instruction in the same task can still read
+        // the file it was about, at the version that was current when it was said.
+        if (target !== undefined && event.materials?.length) {
+          if (!Array.isArray(target.materials)) target.materials = []
+          const known = new Set(target.materials.map(item => item.id))
+          // The task's opening materials stay: a later relay never pushes out the words it was opened from.
+          for (const item of event.materials) if (!known.has(item.id)) { known.add(item.id);target.materials.push(item) }
+        }
         if (source !== undefined && source !== target) source.relays.push(relay)
         break
       }

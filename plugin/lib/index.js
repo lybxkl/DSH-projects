@@ -50,6 +50,8 @@ import { MacFiles } from './mac-files.js'
 import { Shots } from './shots.js'
 import { BoardDigest } from './board-digest.js'
 import { ExternalRuntime } from './external-runtime.js'
+import { Materials, attachmentMaterial } from './materials.js'
+import { Reveal } from './reveal.js'
 
 export const name = 'mira-projects'
 export const inject = ['tools', 'agents', 'sessions', 'connection', 'systemPrompt']
@@ -82,7 +84,16 @@ export function apply(ctx, config = {}) {
     timer.unref();ctx.effect(() => () => clearInterval(timer), 'mira-projects: file maintenance')
   }
   const files = new ProjectFiles(store, driver, { blobs, workspace: (project, key) => project.threads.get(key.slice(2))?.workspace?.cwd ?? project.cwd ?? defaultFolder(store, project) })
-  const actions = new Actions(store, driver, { files })
+  // Task materials read the same project files the owner published, plus DSH's own attachments when the Host mounts them.
+  const materials = new Materials({
+    store, files, logger: ctx.logger,
+    attachments: () => { try { return ctx.get('attachments') } catch { return undefined } },
+    workspace: (project, thread) => thread?.workspace?.cwd ?? project.cwd ?? defaultFolder(store, project),
+  })
+  // Opening a delivered file's folder is the host's job: the page only knows the ids, never a path.
+  const reveal = new Reveal()
+  const actions = new Actions(store, driver, { files, reveal,
+    workspace: (project, thread) => thread?.workspace?.cwd ?? project.cwd ?? defaultFolder(store, project) })
   const repositories = new ProjectRepositories(files);driver.repositories = repositories
   let devices
   if (Array.isArray(config.deviceRoots) && config.deviceRoots.length) {
@@ -186,7 +197,7 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  const projectTools = createTools({ defineTool, store, driver, actions, files, devices })
+  const projectTools = createTools({ defineTool, store, driver, actions, files, materials, devices })
   const external = new ExternalRuntime(ctx, store, driver, actions, projectTools, {
     root: join(root, '_external-runtime'), executables: config.externalRuntimeExecutables, profiles: config.externalRuntimeProfiles,
   })
@@ -217,17 +228,27 @@ export function apply(ctx, config = {}) {
   // v4: a task opens as its own DSH Session, so the owner types straight into it. Those words reach the worker as an
   // ordinary turn; the thread also records them as the owner's own words (acceptance checks the owner's original text).
   // Only messages the web composer stamped as the user's count; the driver's wakes carry `mira-projects`.
+  // What the owner sent along with the words: DSH admits file/image blocks before the message is inserted, so the
+  // reference here is durable and opaque. The project records that reference, never a host path that could be spoofed.
+  const mediaOf = message => (Array.isArray(message?.content) ? message.content : [])
+    .map(block => (block?.type === 'image' || block?.type === 'file') ? attachmentMaterial(block) : null)
+    .filter(item => item !== null).slice(0, 32)
+
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     if (message?.source?.kind !== 'user') return
     // A removal followed by this insertion was steering or an edit, not a delete.
     const pendingRemoval = removedLater.get(`${agent.id}|${message.id}`)
     if (pendingRemoval !== undefined) { clearTimeout(pendingRemoval);removedLater.delete(`${agent.id}|${message.id}`) }
     const body = (Array.isArray(message.content) ? message.content : []).filter(part => part?.type === 'text').map(part => part.text).join('\n').trim()
-    if (!body) return
+    const media = mediaOf(message)
+    // A picture sent on its own is still the owner saying something.
+    if (!body && media.length === 0) return
     // v4 harness (E2E #12): after a task changes executor its old DSH Session can still be on the owner's screen. What is
     // typed or steered there goes to whoever runs the task now, and the old Session does not run it: two executors never work one task.
     const forwardTyped = () => {
       try {
+        // Words are what can be passed on; a picture without words stays in the session it was sent to.
+        if (!body) return false
         if (!actions.redirectTyped({ sessionId: agent.id, text: body })) return false
         // The wake that comes with the words would open a turn with nothing in it, and the model would answer the silence.
         // That one turn is refused. A turn already running is left to finish: executors change only between turns.
@@ -243,14 +264,14 @@ export function apply(ctx, config = {}) {
       const binding = store.bySession(agent.id)
       if (binding !== undefined && (binding.key.startsWith('w:') || binding.key === COORDINATOR)) {
         const threadId = binding.key === COORDINATOR ? null : binding.key.slice(2)
-        try { actions.recordNativeEdit({ projectId: binding.projectId, threadId, nativeId: message.id, text: body }) } catch (error) { ctx.logger.warn('mira-projects: recording a queue edit failed', error) }
+        if (body) try { actions.recordNativeEdit({ projectId: binding.projectId, threadId, nativeId: message.id, text: body }) } catch (error) { ctx.logger.warn('mira-projects: recording a queue edit failed', error) }
         store.touch()
       }
       return
     }
     // Mira's own Session is her conversation with the owner.
     if (hub?.store.bySession(agent.id)?.key === MIRA) {
-      try { hub.personal.mirrorNative({ text: body }) } catch (error) { ctx.logger.warn('mira-projects: recording a message to Mira failed', error) }
+      try { hub.personal.mirrorNative({ text: body, media }) } catch (error) { ctx.logger.warn('mira-projects: recording a message to Mira failed', error) }
       return
     }
     if (forwardTyped()) return
@@ -261,21 +282,24 @@ export function apply(ctx, config = {}) {
     const threadId = binding.key === COORDINATOR ? null : binding.key.slice(2)
     try {
       if (actions.nativeMirrored({ projectId: binding.projectId, threadId, nativeId: message.id })) {
-        actions.recordNativeEdit({ projectId: binding.projectId, threadId, nativeId: message.id, text: body })
+        if (body) actions.recordNativeEdit({ projectId: binding.projectId, threadId, nativeId: message.id, text: body })
         store.touch()
         return
       }
     } catch (error) { ctx.logger.warn('mira-projects: checking a typed message failed', error) }
     // The project conversation is the project assistant's own Session; a task is its executor's.
     try {
-      if (binding.key === COORDINATOR) actions.mirrorNativeChat({ projectId: binding.projectId, text: body, nativeId: message.id })
-      else actions.mirrorNativeMessage({ projectId: binding.projectId, threadId, text: body, nativeId: message.id })
+      if (binding.key === COORDINATOR) actions.mirrorNativeChat({ projectId: binding.projectId, text: body, nativeId: message.id, media })
+      else actions.mirrorNativeMessage({ projectId: binding.projectId, threadId, text: body, nativeId: message.id, media })
     } catch (error) { ctx.logger.warn('mira-projects: recording a typed message failed', error) }
   })
 
   // A queued message DSH has started reading is no longer waiting; refresh the pages that offer its controls.
   ctx.on('agent/inbox/claimed', ({ agent, message }) => {
     if (message?.source?.kind !== 'user') return
+    // The user message this turn is about: `cite_message_ids: ['latest']` binds here, not to “the newest message in
+    // the project”, so a task can never carry words that queued up after the turn began.
+    try { driver.noteClaimed(agent, message) } catch (error) { ctx.logger.warn('mira-projects: noting the claimed user message failed', error) }
     const binding = store.bySession(agent.id)
     if (binding === undefined || !(binding.key.startsWith('w:') || binding.key === COORDINATOR)) return
     store.touch()
@@ -300,6 +324,11 @@ export function apply(ctx, config = {}) {
   // v4: the project conversation is the project assistant's own Session, so the text that ends its turn is what the owner
   // reads. The project chat records it (memory and search see it) and a woken turn answered this way needs no nudge.
   ctx.on('session/event', (session, event) => {
+    // The turn is over: no message is “the one this turn is about” any more, so a later `latest` must not point at it.
+    if (event?.type === 'turn/end') {
+      try { driver.noteTurnEnded(session?.id) } catch { /* display bookkeeping only */ }
+      return
+    }
     if (event?.type !== 'assistant/message') return
     // A task's own session: the files its tools read become the task board's 输入.
     const task = store.bySession(session?.id)
@@ -342,7 +371,7 @@ export function apply(ctx, config = {}) {
     }, 'mira-projects: native schedule')
   })
 
-  ctx.effect(() => registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, repositories, devices }), 'mira-projects: routes')
+  ctx.effect(() => registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, materials, repositories, devices }), 'mira-projects: routes')
   ctx.effect(() => automations.start(), 'mira-projects: automation bridge')
   ctx.effect(() => gitlab.start(), 'mira-projects: GitLab workflow')
   ctx.effect(() => mira.start(), 'mira-projects: mira')

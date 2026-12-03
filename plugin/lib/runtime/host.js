@@ -17,7 +17,8 @@ export class PostgresSessionHost {
     const slot = this.slots.get(agent.id)
     if (!slot || slot.registered) return
     const { store, lease } = slot, project = store.get(lease.projectId)
-    const defs = createTools({ defineTool: d => d, store, driver: {}, actions: {}, files: this.control.blobs ? {} : null, devices: this.control.devices ? {} : null })
+    // Stubs: the tool runs in the control plane, which holds the real files and materials.
+    const defs = createTools({ defineTool: d => d, store, driver: {}, actions: {}, files: this.control.blobs ? {} : null, materials: {}, devices: this.control.devices ? {} : null })
       .filter(t => visibleTo(store, t.role)({ agent }))
     const allowed = new Set(defs.map(t => t.definition.name))
     // Native tools could bypass the event log and fences. Until execution is

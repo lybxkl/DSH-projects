@@ -4,15 +4,16 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CARD_ACTIONS, CARD_KINDS, COORDINATOR, MEMORY_SECTIONS, MIRA, PRIORITIES, THREAD_STATES, THREAD_INPUTS_MAX, dayKey, workerKey, EXECUTOR_ID, EXECUTOR_MEMBER } from './store.js'
 import { ThreadWorkspaces, repositoryAt, workspaceChanges } from './worktrees.js'
 import { ownerIcon } from './project-icons.js'
 import { RUNTIME_LABELS } from './external-runtime.js'
 import { normalizeGitlab } from './gitlab.js'
 import { normalizeMembers } from './members.js'
+import { attachmentMaterial, dedupeMaterials, sharedMaterial } from './materials.js'
 
 const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
@@ -94,6 +95,13 @@ function text(value, field, max = MAX_TEXT) {
   return value
 }
 
+/** What the owner typed natively, or '' when the message is only pictures and files. */
+function nativeText(body, media) {
+  if (typeof body === 'string' && body.length > MAX_TEXT) throw new Error(`消息太长（上限 ${MAX_TEXT} 字）`)
+  if ((body === undefined || body === '') && !media?.length) throw new Error('消息不能为空')
+  return typeof body === 'string' ? body : ''
+}
+
 function seqList(value, field) {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw new Error(`${field} 要是数字数组`)
@@ -105,15 +113,31 @@ function seqList(value, field) {
 /** A model sometimes copies the platform's escaping back (`Q&amp;A`). The owner reads these fields as plain text. */
 const plain = value => typeof value === 'string' ? value.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&amp;', '&') : value
 
+/** The real path one workspace-relative name resolves to, or null when it leaves the root or no longer exists. */
+function insideWorkspace(root, name) {
+  let target
+  try { target = realpathSync(resolve(root, name)) } catch { return null }
+  const rel = relative(root, target), folded = process.platform === 'win32' ? rel.toLowerCase() : rel
+  if (isAbsolute(folded) || folded === '..' || folded.startsWith('..' + sep)) return null
+  return target
+}
+const isFile = path => { try { return statSync(path).isFile() } catch { return false } }
+const isDirectory = path => { try { return statSync(path).isDirectory() } catch { return false } }
+/** The folder part of a workspace path, using either separator; '' for a name at the root. */
+const parentOf = name => { const cut = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')); return cut < 0 ? '' : name.slice(0, cut) }
+
 export class Actions {
   /**
    * @param {import('./store.js').ProjectStore} store
    * @param {import('./driver.js').Driver} driver
    */
-  constructor(store, driver, { files } = {}) {
+  constructor(store, driver, { files, reveal, workspace } = {}) {
     this.store = store
     this.driver = driver
     this.files = files
+    this.reveal = reveal
+    // The task work folder a delivered version can be shown from; the page never names one.
+    this.workspace = workspace ?? ((project, thread) => thread?.workspace?.cwd ?? project.cwd ?? null)
     this.workspaces = new ThreadWorkspaces(store)
   }
 
@@ -123,12 +147,100 @@ export class Actions {
     return committed
   }
 
-  /** Cited message ids that exist in this project; unknown ids are dropped. */
-  cites(project, ids) {
-    // v4: words typed straight into the project conversation reach the assistant without an id; it cites them as
-    // "latest", which is the owner's newest such message in that conversation (none yet: nothing is cited).
-    const latest = () => project.events.findLast(e => e.type === 'message.posted' && e.native === true && e.threadId === null && e.author?.kind === 'human')?.messageId
-    return [...new Set((Array.isArray(ids) ? ids : []).map(id => id === 'latest' ? latest() : id))].filter(id => typeof id === 'string' && project.messages.has(id)).slice(0, 8)
+  /** The author's display name at the moment of dispatch, frozen into the citation. */
+  authorName(project, author, via) {
+    if (via === 'personal') return '个人助理'
+    if (author?.kind === 'human') return '用户'
+    if (author?.kind === 'system') return '系统'
+    return project.members.find(m => m.id === author?.id)?.name ?? author?.id ?? '未知'
+  }
+
+  /**
+   * A frozen copy of one message: the owner's words plus the exact materials that came with them. A citation is a
+   * snapshot, so editing or deleting the message later cannot change what a task was opened from (dogfood 2026-12-03:
+   * the relayed words drifted when the message was edited, and citing a deleted one silently cited nothing).
+   */
+  citationOf(project, message) {
+    if (message === undefined) return null
+    const attachments = (message.attachments ?? []).map(item => ({ fileId: item.fileId, path: item.path, revision: item.revision }))
+    const media = (message.media ?? []).map(item => ({ ...item }))
+    return {
+      id: message.id,
+      seq: message.seq,
+      at: message.at,
+      author: { kind: message.author?.kind, id: message.author?.id },
+      from: this.authorName(project, message.author, message.via),
+      trust: message.trust,
+      text: message.text,
+      // The personal assistant's own aside travels with the words it explains, outside the owner's instruction.
+      ...(message.handoff ? { handoff: message.handoff } : {}),
+      ...(message.via ? { via: message.via } : {}),
+      ...(attachments.length ? { attachments } : {}),
+      ...(media.length ? { media } : {}),
+    }
+  }
+
+  /**
+   * Resolve cited ids into frozen citations.
+   *
+   * `latest` is the user message that started the caller's current turn — never “the newest message in the project”,
+   * which may be one that queued up after the turn began (dogfood 2026-12-03: the coordinator answered A, B was already
+   * queued, and the task opened from A carried B's words). A session with no recorded claim (a worker inside an outside
+   * runtime) gets nothing for `latest` and is told to use the real id. Unknown ids are dropped; a `latest` that resolves
+   * to nothing is an error, never silence.
+   */
+  citations(project, ids, { agentId, requireLatest = false } = {}) {
+    const latest = () => {
+      if (agentId !== undefined) {
+        const current = this.driver.currentOwnerMessage?.(agentId)
+        return current?.projectId === project.id ? current.messageId : undefined
+      }
+      return project.events.findLast(e => e.type === 'message.posted' && e.native === true && e.threadId === null && e.author?.kind === 'human')?.messageId
+    }
+    const resolved = []
+    let unresolvedLatest = false
+    for (const id of Array.isArray(ids) ? ids : []) {
+      if (id === 'latest') {
+        const found = latest()
+        if (typeof found === 'string' && project.messages.has(found)) resolved.push(found)
+        else unresolvedLatest = true
+        continue
+      }
+      if (typeof id === 'string' && project.messages.has(id)) resolved.push(id)
+    }
+    if (unresolvedLatest && requireLatest) {
+      throw new Error('这条要引用用户原话，但这一轮里没有用户消息：「latest」只能指刚进来的那条用户消息。用原话所在消息的 id，或先不要引用；不要用一条用户早就说过的话冒充这一句。')
+    }
+    const seen = new Set(), out = []
+    for (const id of resolved) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      const citation = this.citationOf(project, project.messages.get(id))
+      if (citation !== null) out.push(citation)
+      if (out.length >= 8) break
+    }
+    return out
+  }
+
+  /** The project file version a message pinned when it was sent. */
+  fileVersion(project, item) {
+    const file = [...(project.files?.values() ?? [])].find(entry => entry.id === item.fileId)
+    return file?.versions?.find(version => version.revision === item.revision) ?? file?.versions?.at(-1)
+  }
+
+  /** Every material the cited words carried, pinned to the version that was current when the task opened. */
+  materialsOf(project, citations) {
+    const list = []
+    for (const citation of citations) {
+      for (const media of citation.media ?? []) list.push({ ...media })
+      for (const item of citation.attachments ?? []) {
+        const version = this.fileVersion(project, item)
+        const material = sharedMaterial({ fileId: item.fileId, path: item.path, revision: item.revision,
+          mime: version?.mime, size: version?.size }, citation.id)
+        if (material !== null) list.push(material)
+      }
+    }
+    return dedupeMaterials(list)
   }
 
   // ------------------------------------------------------------- owner
@@ -248,6 +360,42 @@ export class Actions {
   }
 
   /**
+   * Where one delivered version can be shown in this machine's file manager. The page asks with ids only: the host
+   * picks the path from the project's own records and keeps it inside the task's bound workspace — the exact copy
+   * when it still holds those bytes, else the folder its path names, else the task's work folder. `kind` tells the
+   * page which of the three answered, so it can say so when the exact file is not on this machine.
+   */
+  async revealFile({ projectId, threadId, fileId, revision } = {}) {
+    const project = this.store.get(projectId)
+    // A delivered file names its task; a file on the project's shared page does not, and the project folder answers.
+    const thread = threadId ? project.threads.get(threadId) : undefined
+    if (threadId && !thread) throw new Error('任务不存在')
+    if (!this.files) throw new Error('项目文件服务尚未就绪')
+    if (!this.reveal?.available?.()) throw new Error('当前环境打不开文件夹，先下载文件')
+    const version = this.files.metadata(projectId, { file_id: fileId, ...(revision ? { revision: Number(revision) } : {}) })
+    const rootPath = this.workspace(project, thread)
+    let root
+    try { root = realpathSync(rootPath) } catch { root = null }
+    if (!root || !isDirectory(root)) throw new Error('它所在的文件夹不在本机（可能在远程或容器里），先下载文件')
+    const source = await this.files.nativeSource(projectId, thread ? workerKey(thread.id) : 'owner', version)
+    const exact = source ? insideWorkspace(root, source) : null
+    if (exact && isFile(exact)) {
+      await this.reveal.open(exact, { select: true })
+      return { path: exact, kind: 'file', selected: true }
+    }
+    // This version came from a shared copy, or the workspace copy moved on: open the folder its path names — the
+    // published-from folder first, then the folder the shared path mirrors — and the work folder when neither is here.
+    for (const name of new Set([parentOf(version.sourcePath ?? ''), parentOf(version.path)].filter(Boolean))) {
+      const folder = insideWorkspace(root, name)
+      if (!folder || folder === root || !isDirectory(folder)) continue
+      await this.reveal.open(folder)
+      return { path: folder, kind: 'folder', selected: false }
+    }
+    await this.reveal.open(root)
+    return { path: root, kind: 'workspace', selected: false }
+  }
+
+  /**
    * Change who executes one task: DSH, Claude Code or Codex. Unlike a member's default this is no project
    * configuration: no revision changes, no other task is woken, and a turn that is running finishes with the
    * executor it started with; the next round goes to the new one.
@@ -321,9 +469,11 @@ export class Actions {
     return { ok: true }
   }
 
-  ownerPost({ projectId, threadId, text: body, file_paths = [], typed, interrupt = false }, context = {}) {
+  ownerPost({ projectId, threadId, text: body, file_paths = [], media, typed, interrupt = false }, context = {}) {
     const project = this.store.get(projectId)
-    const content = text(body, '消息')
+    const pictures = Array.isArray(media) ? media.filter(item => item && typeof item.id === 'string').slice(0, 32) : []
+    // Words are the normal case; a message the owner sent as pictures alone still belongs in the record.
+    const content = pictures.length ? (typeof body === 'string' ? body.trim() : '') : text(body, '消息')
     // `typed`: the part of the text the owner typed themself. Only that part counts as their own words for memory
     // and the night review; a canned line or a handoff posted in their name carries none.
     const own = typeof typed === 'string' && typed.trim() !== '' && content.includes(typed.trim()) ? typed.trim() : undefined
@@ -349,6 +499,7 @@ export class Actions {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId: thread?.id ?? null,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions, to, ...(miraFirst ? { miraFirst: true } : {}),
       ...(attachments.length ? { attachments } : {}),
+      ...(pictures.length ? { media: pictures } : {}),
       ...(context.handoff ? { handoff: context.handoff } : {}),
       ...(own ? { typed: own } : {}),
     }, mentions.length > 0 ? 'mention' : 'message')
@@ -511,13 +662,15 @@ export class Actions {
    * v4: the owner typed straight into a task's DSH Session. The worker already has those words as an ordinary turn,
    * so nobody is woken (`to: []`); the thread records them so acceptance and the timeline see the owner's own words.
    */
-  mirrorNativeMessage({ projectId, threadId, text: body, nativeId }) {
+  mirrorNativeMessage({ projectId, threadId, text: body, nativeId, media }) {
     const project = this.store.get(projectId)
     if (!project?.threads.has(threadId)) return null
-    const content = text(body, '消息')
+    // A picture sent on its own has no words: it is still the owner saying something, and the media are the message.
+    const content = nativeText(body, media)
     const event = this.commit(projectId, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true,
+      ...(media?.length ? { media } : {}),
       ...(typeof nativeId === 'string' ? { nativeId } : {}),
     }, 'message')
     return { messageId: event.messageId }
@@ -528,11 +681,12 @@ export class Actions {
    * assistant already has those words as an ordinary turn, so nobody is woken; the project chat records them so memory,
    * search and citations see the owner's own words.
    */
-  mirrorNativeChat({ projectId, text: body, nativeId }) {
-    const content = text(body, '消息')
+  mirrorNativeChat({ projectId, text: body, nativeId, media }) {
+    const content = nativeText(body, media)
     const event = this.commit(projectId, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId: null,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true,
+      ...(media?.length ? { media } : {}),
       ...(typeof nativeId === 'string' ? { nativeId } : {}),
     }, 'message')
     return { messageId: event.messageId }
@@ -741,24 +895,28 @@ export class Actions {
     this.store.append(project.id, { type: 'reaction.added', messageId, emoji: text(emoji, 'emoji', 16), by: this.author(project, key) })
   }
 
-  openThread(project, { title, brief, note, assignee, priority, cite_message_ids, related_thread_id }) {
+  openThread(project, { title, brief, note, assignee, priority, cite_message_ids, related_thread_id }, { agentId } = {}) {
     title = plain(title); brief = plain(brief); note = plain(note)
     if (related_thread_id !== undefined && !project.threads.has(related_thread_id)) throw new Error('来源线程必须属于当前项目')
     // An executor named on purpose (an older task's, or one the owner set up) still takes the task; otherwise the project's.
     const named = typeof assignee === 'string' && assignee.trim() !== ''
     const level = priority ?? 'P2'
     if (!PRIORITIES.includes(level)) throw new Error('priority 只能是 P0 到 P3')
+    text(title, 'title', 80); text(brief, 'brief')
+    // Opening a task is a reply to the owner's message: without an explicit citation, carry that message and its
+    // materials along. An explicit [] means “this task is not about what the owner just said”. Resolved before the
+    // executor is created, so a refused citation leaves no half-opened task behind.
+    const current = agentId === undefined ? null : this.driver.currentOwnerMessage?.(agentId)
+    const ids = cite_message_ids ?? (current?.projectId === project.id ? ['latest'] : [])
+    const cited = this.citations(project, ids, { agentId, requireLatest: Array.isArray(ids) && ids.includes('latest') })
+    const materials = this.materialsOf(project, cited)
     let member
     if (named) {
       member = this.store.memberByName(project, text(assignee, 'assignee', 40))
       if (member === undefined || member.role !== 'worker') throw new Error('assignee 一般不填：任务会交给项目的执行者。填了就必须是已有执行者的名字')
-    } else {
-      text(title, 'title', 80); text(brief, 'brief')
-      member = this.executorOf(project)
-    }
+    } else member = this.executorOf(project)
     const threadId = this.store.newThreadId()
     const cardMessageId = this.store.newMessageId()
-    const cited = this.cites(project, cite_message_ids)
     // r23 (cloud-run-20 #7 「@工程师 @工程师 接口这活是你的…」): the chat line already opens with the assignee's @; a note that
     // repeats it (or the id) loses that prefix once.
     const cleanNote = typeof note === 'string'
@@ -767,7 +925,7 @@ export class Actions {
     const name = text(title, 'title', 80)
     this.commit(project.id, {
       type: 'thread.opened', threadId, title: name, brief: text(brief, 'brief'), note: cleanNote,
-      assignee: member.id, priority: level, openedBy: { kind: 'assistant', id: 'coordinator' }, cited, cardMessageId,
+      assignee: member.id, priority: level, openedBy: { kind: 'assistant', id: 'coordinator' }, cited, materials, cardMessageId,
       repository: project.repository ?? null, repositoryBound: true,
       ...(related_thread_id ? { relatedThreadId: related_thread_id } : {}),
       to: [workerKey(threadId)],
@@ -778,7 +936,8 @@ export class Actions {
       text: named ? (cleanNote ? `@${member.name} ${cleanNote}` : `开了线程，交给 @${member.name}。`) : (cleanNote || '开了任务。'),
       mentions: named ? [member.id] : [], card: { kind: 'thread', threadId }, to: [],
     })
-    return { threadId, assignee: member.name }
+    // Counts let the caller tell the model when a citation it asked for did not exist: silence there reads as success.
+    return { threadId, assignee: member.name, cited: cited.length, materials: materials.length }
   }
 
   updateCard(project, key, args) {
@@ -992,7 +1151,7 @@ export class Actions {
     }
   }
 
-  relay(project, key, { toKey, text: body, cite_message_ids }) {
+  relay(project, key, { toKey, text: body, cite_message_ids }, { agentId } = {}) {
     const from = this.author(project, key)
     // cloud-run-27 #276 (r30): Mira relayed the owner's chat question to the coordinator — who had read it himself — and the
     // relay went out as from_thread="ra" (her key sliced like a worker's). Mira watches and tells the owner; she asks nobody.
@@ -1009,10 +1168,14 @@ export class Actions {
         throw new Error(`线程「${name}」${target.resolved === true ? '已归档' : '已经完成（用户验收过）'}，关了的线程不重开，这条话没转。用户要在它基础上改或补：open_thread 新开一条给同一负责人（note 写明是「${name}」的后续，cite 用户原话 id）；只是问它的情况：read_thread 自己看，在群聊里答。`)
       }
     }
-    this.commit(project.id, {
+    const current = agentId === undefined ? null : this.driver.currentOwnerMessage?.(agentId)
+    const ids = cite_message_ids ?? (current?.projectId === project.id ? ['latest'] : [])
+    const cited = this.citations(project, ids, { agentId, requireLatest: Array.isArray(ids) && ids.includes('latest') })
+    const event = this.commit(project.id, {
       type: 'relay.sent', relayId: this.store.newMessageId(), from, fromThreadId, toThreadId,
-      text: text(body, 'text'), cited: this.cites(project, cite_message_ids), to: [toKey],
+      text: text(body, 'text'), cited, materials: this.materialsOf(project, cited), to: [toKey],
     }, 'relay')
+    return { relayId: event.relayId, cited: cited.length, materials: event.materials.length }
   }
 
   // ------------------------------------------------------------- Mira

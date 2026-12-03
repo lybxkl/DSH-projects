@@ -227,10 +227,12 @@ export class ExternalRuntime {
         const input = JSON.parse(body)
         const tool = tools.find(({ definition }) => definition.name === input.name)
         if (!tool) throw new Error('这个工具不对当前执行者开放')
-        const text = await tool.definition.execute(input.args ?? {}, {
+        const value = await tool.definition.execute(input.args ?? {}, {
           agent: { id: binding.sessionId }, callId: `external-${callPrefix}-${input.clientId ?? 'native'}-${input.callId || randomUUID()}`, concludeTurn() {},
         })
-        reply(200, { text: typeof text === 'string' ? text : JSON.stringify(text) })
+        // A material read returns an envelope plus (for DSH only) a picture; MCP carries text, so the envelope is the answer.
+        const text = value !== null && typeof value === 'object' && typeof value.text === 'string' && value.image === undefined ? value.text : typeof value === 'string' ? value : JSON.stringify(value)
+        reply(200, { text })
       } catch (error) {
         reply(400, { error: String(error?.message ?? error).slice(0, MAX_ERROR) })
       }
@@ -434,7 +436,7 @@ export class ExternalRuntime {
       const attempt = (extra, resume) => {
         const prompt = [
           this.driver.text.rolePrompt(project, key),
-          `你这次由 ${RUNTIME_LABELS[binding.runtime]} 执行。平台工具在名为 mira-project 的 MCP 服务里。先 inbox_read 读取收件箱。最终文字不会自动进入项目记录；要对用户说就用 post_message，要更新任务就用 update_card，不需要回复就用 no_reply。要交文件，先把工作目录里的成品 artifact_publish 或 project_files_write（发布后进「交付文件」），再用 post_message 的 file_paths 附上；只发本地路径不算交付。你只能操作当前任务。`,
+          `你这次由 ${RUNTIME_LABELS[binding.runtime]} 执行。平台工具在名为 mira-project 的 MCP 服务里。先 inbox_read 读取收件箱。最终文字不会自动进入项目记录；要对用户说就用 post_message，要更新任务就用 update_card，不需要回复就用 no_reply。要交文件，先把工作目录里的成品 artifact_publish 或 project_files_write（发布后进「交付文件」），再用 post_message 的 file_paths 附上；只发本地路径不算交付。用户随原话发来的图片和文件用 project_materials 看清单、project_material_read 读：文本直接读；图片和二进制文件在能落盘时会给一份工作目录里的副本路径，以工具返回为准，副本在 .mira-materials/ 下。你只能操作当前任务。`,
           this.driver.text.wakeText(project, key, unread, reason, extra),
         ].join('\n\n')
         return binding.runtime === 'claude'

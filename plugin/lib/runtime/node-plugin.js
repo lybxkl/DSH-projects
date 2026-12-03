@@ -23,7 +23,8 @@ export async function applyContainerNode(ctx) {
     after = page.readThrough
   }
   const project = store.get(hello.projectId), turn = { platform: false, replied: false, end: null, error: null }
-  const defs = createTools({ defineTool: d => d, store, driver: {}, actions: {}, files: hello.projectFiles ? {} : null, devices: hello.projectDevices ? {} : null }).filter(t => visibleTo(store, t.role)({ agent: { id: hello.sessionId } }))
+  // A stub is enough here: every call is forwarded to the supervisor, which runs the real tool with the real services.
+  const defs = createTools({ defineTool: d => d, store, driver: {}, actions: {}, files: hello.projectFiles ? {} : null, materials: {}, devices: hello.projectDevices ? {} : null }).filter(t => visibleTo(store, t.role)({ agent: { id: hello.sessionId } }))
   const platform = new Set(defs.map(t => t.definition.name)), allowed = new Set([...platform, ...(hello.nativeExecution ? NATIVE : [])])
   const preset = 'mira-container-session'
   let controller, presetReady = false, running = false
