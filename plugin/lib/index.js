@@ -235,6 +235,10 @@ export function apply(ctx, config = {}) {
     .filter(item => item !== null).slice(0, 32)
 
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    // The owner's model choice is recorded on the Session before each turn, so a setting changed while a task sits
+    // idle reaches its next turn without restarting anything. Unchanged selections are a no-op in the host.
+    driver.applyConfiguredModel(agent)
+    hub?.driver.applyConfiguredModel(agent)
     if (message?.source?.kind !== 'user') return
     // A removal followed by this insertion was steering or an edit, not a delete.
     const pendingRemoval = removedLater.get(`${agent.id}|${message.id}`)

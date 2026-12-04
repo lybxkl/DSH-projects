@@ -2365,6 +2365,33 @@ window.__ModuleLoader__.load({
 
 		// ---------------------------------------------------------------- left column (every screen)
 
+		const PROJECT_IDLE_MS = 3 * 24 * 60 * 60_000, PROJECT_VISIBILITY_CHECK_MS = 10 * 60_000;
+		const projectWaitingCount = project => (project.threads || []).filter(isWaiting).length;
+		function sidebarProjectLocation(projects, sessionId, route) {
+			// A Session on screen wins over the page behind it, as the row always has. A plugin page (the fallback when a
+			// task has no Session) marks its project as the selected place, not as one of its tasks: nothing else on
+			// screen would carry the selection then.
+			if (!sessionId) return route ? { id: route.projectId, inTask: false } : null;
+			for (const p of projects) {
+				if (p.chatSessionId === sessionId || p.chats?.some(chat => chat.id === sessionId)) return { id: p.id, inTask: false };
+				if (p.threads?.some(t => ownsSession(t, sessionId) || t.nativeSessionIds?.includes(sessionId))) return { id: p.id, inTask: true };
+			}
+			return null;
+		}
+		function sidebarProjects(projects, now, currentId) {
+			const recency = p => p.lastConversationAt ?? p.createdAt;
+			// An older host may not expose these dates; don't hide projects on incomplete data.
+			if (projects.some(p => !Number.isFinite(recency(p)))) return { shown: projects, tucked: [], tuckedWaiting: 0 };
+			const sorted = [...projects].sort((a, b) => recency(b) - recency(a) || (b.createdAt ?? 0) - (a.createdAt ?? 0) || a.id.localeCompare(b.id));
+			const shown = [], tucked = [];
+			let tuckedWaiting = 0;
+			for (const [index, project] of sorted.entries()) {
+				if (index < 3 || recency(project) > now - PROJECT_IDLE_MS || project.id === currentId) shown.push(project);
+				else { tucked.push(project); tuckedWaiting += projectWaitingCount(project); }
+			}
+			return { shown, tucked, tuckedWaiting };
+		}
+
 		function recentTasks(snap) {
 			return allTasks(snap).filter(({ t }) => !t.resolved && t.state !== "done")
 				.sort((a, b) => (b.t.updatedAt || 0) - (a.t.updatedAt || 0)).slice(0, 5);
@@ -2477,8 +2504,52 @@ window.__ModuleLoader__.load({
 			// A sub-agent counts as the Session that sent it out, so the place it belongs to stays marked.
 			const snap = useSnapshot(), hash = useRoute(), onScreen = useOnScreenSession(), here = useRootSession(onScreen);
 			const [menu, setMenu] = useState(null), [deleting, setDeleting] = useState(null), [history, setHistory] = useState(null), [notice, setNotice] = useState(null);
+			const [now, setNow] = useState(Date.now);
+			const nav = useRef(null), more = useRef(null), focused = useRef(null);
+			const location = useMemo(() => sidebarProjectLocation(snap.projects, here || onScreen, readRoute()), [snap.projects, here, onScreen, hash]);
+			const currentId = location?.id;
+			const { shown, tucked, tuckedWaiting } = useMemo(() => sidebarProjects(snap.projects, now, currentId), [snap.projects, now, currentId]);
+			useEffect(() => {
+				if (!wide) return;
+				const check = () => setNow(Date.now());
+				const resumed = () => { if (!document.hidden) check(); };
+				check();
+				const timer = window.setInterval(check, PROJECT_VISIBILITY_CHECK_MS);
+				document.addEventListener("visibilitychange", resumed);
+				return () => { window.clearInterval(timer);document.removeEventListener("visibilitychange", resumed); };
+			}, [wide]);
+			// Below 768px the sidebar is a drawer that keeps this section mounted while closed, so live updates keep
+			// their manual expansion. Reopening the drawer is a fresh look at the list: start folded again, exactly as
+			// a fresh mount does in the wide sidebar. Watching the nav itself also covers hosts that hide rather than unmount.
+			useEffect(() => {
+				const node = nav.current;
+				if (!wide || !node || typeof IntersectionObserver !== "function") return;
+				let away = node.getClientRects().length === 0;
+				const io = new IntersectionObserver(entries => {
+					// Only a real close counts: minimising the window or locking the screen also stops intersecting,
+					// and coming back from that is not the owner putting the sidebar away.
+					if (!entries.some(entry => entry.isIntersecting)) { if (!document.hidden) away = true; return; }
+					if (away && more.current) more.current.open = false;
+					if (away) away = false;
+				});
+				io.observe(node);
+				return () => io.disconnect();
+			}, [wide]);
+			useLayoutEffect(() => {
+				const { node: previous, projectId } = focused.current || {};
+				// Still on screen: inside the open sidebar, not in the closed fold. A row that moved into a closed fold,
+				// or into the fold while it holds no projects, has lost the owner's place even though the node survives.
+				const reachable = node => node.isConnected && !node.closest("[hidden], details:not([open])");
+				if (!wide || !previous || reachable(previous)) return;
+				if (document.activeElement !== document.body && document.activeElement !== previous) return;
+				focused.current = null;
+				const rows = [...(nav.current?.querySelectorAll(".mp-workspace-project") ?? [])];
+				const shownRow = row => !row.closest("[hidden], details:not([open])");
+				const same = rows.find(row => row.dataset.projectId === projectId && shownRow(row));
+				const target = same || (tucked.length ? more.current : rows.find(shownRow)) || nav.current?.querySelector(".mp-workspaces-head button");
+				target?.focus({ preventScroll: true });
+			}, [wide, shown, tucked]);
 			if (!wide) return h("div", { className: "mp-workspaces-rail" });
-			const route = readRoute();
 			const openMenu = (event, project) => {
 				event.preventDefault();
 				setMenu({ project, x: event.clientX, y: event.clientY });
@@ -2496,29 +2567,37 @@ window.__ModuleLoader__.load({
 					setNotice(`已归档「${project.name}」的 ${done.length} 个任务`);
 				} catch (e) { setNotice(`归档失败：${String(e?.message || e)}`); }
 			};
-			const projectRows = snap.projects.map(p => {
+			const projectRow = p => {
 				const threads = p.threads || [];
-				const waiting = threads.filter(isWaiting).length, running = threads.filter(isRunning).length;
+				const waiting = projectWaitingCount(p), running = threads.filter(isRunning).length;
 				// The project conversation is the project assistant's Session; the plugin page is the fallback.
 				// Inside one of the project's tasks the row stays marked, lighter: the task's own row in 最近 is the selected one.
-				const selected = onScreen ? here === p.chatSessionId : route?.projectId === p.id;
-				const within = Boolean(onScreen) && !selected && threads.some(t => t.sessionId === here);
+				const selected = p.id === currentId && !location.inTask, within = p.id === currentId && location.inTask;
 				return h("div", { key: p.id, className: "mp-workspace-row", onContextMenu: e => openMenu(e, p) },
-					h("button", { type: "button", className: "mp-workspace-project" + (selected ? " mp-workspace-selected" : within ? " mp-workspace-within" : ""), "aria-current": selected ? "page" : within ? "true" : undefined, "aria-haspopup": "menu", onContextMenu: e => openMenu(e, p), onKeyDown: e => { if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) { e.preventDefault(); const box = e.currentTarget.getBoundingClientRect(); setMenu({ project: p, x: box.left + 24, y: box.bottom - 4 }); } }, onClick: () => openProject(p.id) },
+					h("button", { type: "button", "data-project-id": p.id, className: "mp-workspace-project" + (selected ? " mp-workspace-selected" : within ? " mp-workspace-within" : ""), "aria-current": selected ? "page" : within ? "true" : undefined, "aria-haspopup": "menu", onContextMenu: e => openMenu(e, p), onKeyDown: e => { if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) { e.preventDefault(); const box = e.currentTarget.getBoundingClientRect(); setMenu({ project: p, x: box.left + 24, y: box.bottom - 4 }); } }, onClick: () => openProject(p.id) },
 						h(ProjectMark, { p, size: 16, plain: true }), h("span", null, p.name),
 						waiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait" }, `${waiting} 待处理`) : running ? h("small", { className: "mp-workspace-meta" }, `${running} 进行中`) : null));
-			});
+			};
 			// 最近 holds conversations only (tasks); a project's own chat is reached from its row above.
 			const recent = recentTasks(snap)
 				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), selected: Boolean(onScreen && here === t.sessionId), open: () => openTask(p.id, t) }));
-			void hash;
 			return h(React.Fragment, null,
-				h("nav", { className: "mp-workspaces", "aria-label": "个人助理与项目" },
+				h("nav", { ref: nav, className: "mp-workspaces", "aria-label": "个人助理与项目",
+					onFocusCapture: e => { const projectId = e.target.dataset?.projectId; focused.current = projectId ? { node: e.target, projectId } : null; },
+					onBlurCapture: e => { if (e.relatedTarget && !e.target.closest("[hidden]")) focused.current = null; } },
 					h("div", { className: "mp-native-sessions" },
 						h("button", { type: "button", className: "mp-native-sessions-head", title: "打开官方会话页", onClick: () => shell.showNative?.() },
 							h(Icon, { name: "panel", size: 14 }), h("span", null, "官方会话页"))),
 					h("div", { className: "mp-workspaces-head" }, h("span", null, "项目"), h("button", { type: "button", "aria-label": "新建项目", onClick: () => window.dispatchEvent(new CustomEvent("mira-projects:create")) }, "+")),
-					projectRows,
+					shown.map(projectRow),
+					// Keep the same disclosure mounted during live updates, even when the folded group is briefly empty.
+					// The narrow rail / closed sidebar removes it, so reopening starts folded without a stored preference.
+					h("details", { className: "mp-workspace-more", hidden: tucked.length === 0 },
+						h("summary", { ref: more }, h(Icon, { name: "chevron", size: 16 }),
+							h("span", { className: "mp-workspace-more-expand" }, `查看更多（${tucked.length}）`),
+							h("span", { className: "mp-workspace-more-collapse" }, "收起旧项目"),
+							tuckedWaiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait mp-workspace-more-wait" }, `${tuckedWaiting} 待处理`) : null),
+						tucked.map(projectRow)),
 					!snap.projects.length ? h("div", { className: "mp-workspace-empty" }, "还没有项目，点上面的 + 新建") : null,
 					recent.length ? h("div", { className: "mp-workspaces-head" }, h("span", null, "最近")) : null,
 					recent.map(r => h("button", { key: r.key, type: "button", className: "mp-workspace-thread mp-workspace-recent" + (r.selected ? " mp-workspace-selected" : ""), onClick: r.open },
@@ -5250,7 +5329,7 @@ html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp
 .mp-nav-toggle span{display:none}
 .mp-nav-overlay>.mp-list{position:absolute;inset:0 auto 0 0;width:min(288px,calc(100% - 48px));z-index:12;box-shadow:var(--float)}
 .mp-nav-scrim{position:absolute;inset:0;border:0;background:rgba(0,0,0,.16);z-index:11;cursor:pointer}
-.mp-nav-toggle:focus-visible,.mp-workspaces button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,var(--rx-blue-9));outline-offset:1px}
+.mp-nav-toggle:focus-visible,.mp-workspaces button:focus-visible,.mp-workspace-more>summary:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,var(--rx-blue-9));outline-offset:1px}
 /* Scoped workspace browser uses DSH tokens, with no vertical divider or rail. */
 .mp-workspaces{padding:8px 12px;overflow:auto;min-height:0;flex:1;font-size:14px;color:var(--dsw-alias-label-primary);font-family:var(--dsw-font-family,inherit);line-height:24px}
 .mp-workspaces button{all:unset;box-sizing:border-box;cursor:pointer;border-radius:8px;display:flex;align-items:center;gap:8px;min-height:32px;min-width:0}
@@ -5270,6 +5349,12 @@ html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp
 .mp-native-sessions{margin:-4px -4px 8px;padding-bottom:8px;border-bottom:.5px solid var(--dsw-alias-border-primary,rgba(0,0,0,.08))}
 .mp-workspaces .mp-native-sessions-head{display:flex;align-items:center;gap:8px;width:100%;padding:8px;color:var(--dsw-alias-label-secondary)}
 .mp-native-sessions-head>span{flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-workspace-more>summary{display:flex;align-items:center;gap:8px;padding:4px 8px;min-height:32px;box-sizing:border-box;border-radius:8px;cursor:pointer;list-style:none;color:var(--dsw-alias-label-secondary)}
+.mp-workspace-more>summary::-webkit-details-marker{display:none}
+.mp-workspace-more>summary:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.mp-workspace-more[open]>summary svg{transform:rotate(90deg)}
+.mp-workspace-more[open]>summary>:is(.mp-workspace-more-expand,.mp-workspace-more-wait),.mp-workspace-more:not([open])>summary>.mp-workspace-more-collapse{display:none}
+.mp-workspace-more-wait{margin-left:auto}
 .mp-workspace-group-label,.mp-workspace-archive>summary{padding:8px 8px 4px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary)}.mp-workspace-archive>summary{cursor:pointer}
 .mp-workspace-dot{width:6px;height:6px;background:var(--dsw-alias-label-caption,var(--rx-gray-9));border-radius:50%;flex:none}
 .mp-workspace-working{background:var(--dsw-alias-state-business-primary,var(--rx-blue-9))}
@@ -6287,7 +6372,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
-		exports.recentTasks = recentTasks; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
+		exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
 	}

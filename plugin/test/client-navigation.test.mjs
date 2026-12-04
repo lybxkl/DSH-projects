@@ -25,6 +25,84 @@ test('recent conversations stay ordered and capped at five', () => {
   assert.deepEqual(client.recentTasks(snap).map(({ t }) => t.id), ['t_6', 't_5', 't_4', 't_3', 't_2'])
 })
 
+const day = 24 * 60 * 60_000
+const now = 30 * day
+const projectsAt = ages => ages.map((age, index) => ({
+  id: String(index), createdAt: day, lastConversationAt: now - age, updatedAt: now + index,
+}))
+const ids = rows => Array.from(rows, p => p.id)
+
+test('the sidebar shows every project inside 72 hours and folds the rest by conversation time', () => {
+  const projects = projectsAt([5 * day, 3 * day - 1, 0, 3 * day, day, 2 * day])
+  const { shown, tucked } = client.sidebarProjects(projects, now)
+  assert.deepEqual(ids(shown), ['2', '4', '5', '1'])
+  assert.deepEqual(ids(tucked), ['3', '0'])
+  assert.deepEqual(ids(projects), ['0', '1', '2', '3', '4', '5'])
+})
+
+test('the sidebar keeps at least the three most recent projects even when all are idle', () => {
+  const projects = projectsAt([5 * day, 4 * day, 8 * day, 7 * day, 6 * day])
+  const { shown, tucked } = client.sidebarProjects(projects, now)
+  assert.deepEqual(ids(shown), ['1', '0', '4'])
+  assert.deepEqual(ids(tucked), ['3', '2'])
+  assert.equal(client.sidebarProjects(projects.slice(0, 2), now).shown.length, 2)
+  assert.equal(client.sidebarProjects([], now).shown.length, 0)
+})
+
+test('new projects get a grace window, and time or a new user message moves rows across the divider', () => {
+  const projects = projectsAt([day, day, day, 3 * day - 1, 8 * day])
+  projects[4].lastConversationAt = null
+  projects[4].createdAt = now
+  assert.deepEqual(ids(client.sidebarProjects(projects, now).shown), ['4', '0', '1', '2', '3'])
+  assert.deepEqual(ids(client.sidebarProjects(projects, now + 10 * 60_000).tucked), ['3'])
+  projects[3].lastConversationAt = now + 11 * 60_000
+  assert.deepEqual(ids(client.sidebarProjects(projects, now + 10 * 60_000).shown), ['3', '4', '0', '1', '2'])
+  const legacy = [{ id: 'older-host', updatedAt: now }]
+  assert.deepEqual(ids(client.sidebarProjects(legacy, now).shown), ['older-host'])
+})
+
+test('an idle current project stays visible without displacing the recent three or changing their order', () => {
+  const projects = projectsAt([6 * day, 5 * day, 4 * day, 8 * day, 9 * day])
+  const pastThreshold = now + 10 * 60_000
+  const times = projects.map(p => p.lastConversationAt)
+  assert.deepEqual(ids(client.sidebarProjects(projects, pastThreshold, '4').shown), ['2', '1', '0', '4'])
+  assert.deepEqual(ids(client.sidebarProjects(projects, pastThreshold, '3').shown), ['2', '1', '0', '3'])
+  assert.deepEqual(ids(client.sidebarProjects(projects, pastThreshold, '2').tucked), ['3', '4'])
+  assert.deepEqual(ids(client.sidebarProjects(projects, pastThreshold).tucked), ['3', '4'])
+  assert.deepEqual(projects.map(p => p.lastConversationAt), times)
+})
+
+test('the foldout counts unresolved waiting tasks in hidden projects only, including new delivery', () => {
+  const projects = projectsAt([day, 2 * day, 3 * day, 4 * day, 5 * day])
+  projects[0].threads = [{ state: 'review_ready' }]
+  projects[3].threads = [{ state: 'blocked' }, { state: 'failed' }, { state: 'failed', resolved: true }]
+  projects[4].threads = [{ state: 'working' }, { state: 'done' }]
+  assert.equal(client.sidebarProjects(projects, now).tuckedWaiting, 2)
+  projects[4].threads[0].state = 'review_ready'
+  assert.equal(client.sidebarProjects(projects, now).tuckedWaiting, 3)
+  assert.equal(client.sidebarProjects(projects, now, '4').tuckedWaiting, 2)
+  assert.equal(client.sidebarProjects(projects, now, '3').tuckedWaiting, 1)
+  assert.equal(client.sidebarProjects(projects.slice(0, 3), now).tuckedWaiting, 0)
+})
+
+test('current project follows live and old DSH conversations, tasks, and plugin fallback routes', () => {
+  const projects = [{ id: 'a', chatSessionId: 'chat', chats: [{ id: 'old-chat' }], threads: [
+    { sessionId: 'worker', nativeSessionIds: ['old-worker'], resolved: true },
+    { sessionId: 'outside', dshSessionId: 'previous-dsh' },
+  ] }, { id: 'b', chatSessionId: 'chat-b' }]
+  const resolve = (...args) => {
+    const result = client.sidebarProjectLocation(projects, ...args)
+    return result ? [result.id, result.inTask] : null
+  }
+  for (const id of ['chat', 'old-chat']) assert.deepEqual(resolve(id), ['a', false])
+  for (const id of ['worker', 'old-worker', 'previous-dsh']) assert.deepEqual(resolve(id), ['a', true])
+  assert.deepEqual(resolve('chat-b', { projectId: 'a' }), ['b', false])
+  assert.deepEqual(resolve(null, { projectId: 'a', threadId: 'outside-task' }), ['a', false])
+  assert.deepEqual(resolve(null, { projectId: 'a' }), ['a', false])
+  assert.equal(resolve('unrelated', { projectId: 'a' }), null)
+  assert.equal(resolve(null, null), null)
+})
+
 test('the two standalone views open inside the app instead of through window.open', () => {
   assert.equal(client.pageViewURL('today'), 'https://dsh.test/app/api/mira-projects/today/view')
   assert.equal(client.pageViewURL('workers'), 'https://dsh.test/app/api/mira-projects/workers/view')

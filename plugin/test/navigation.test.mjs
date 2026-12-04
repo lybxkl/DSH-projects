@@ -40,6 +40,7 @@ test('snapshot agrees across workspace, task and dock when a replaced session st
   const snap = snapshot(store, driver, projectId)
   assert.equal(snap.projects[0].working, 1)
   assert.equal(snap.projects[0].busy, true)
+  assert.deepEqual(snap.projects[0].threads[0].nativeSessionIds, ['old-session', 'new-session'])
   assert.equal(snap.projects[0].threads[0].experience.group, 'executing')
   assert.equal(snap.project.threads[0].experience.execution.phase, 'stopping')
   assert.deepEqual(snap.project.threads[0].sessions.map(s => [s.id, s.current]), [['old-session', false], ['new-session', true]])
@@ -86,4 +87,34 @@ test('follow-up tasks keep a durable source link without reopening or modifying 
   assert.equal(snapshotThread.relatedThreadId, old.threadId)
   assert.equal(replay.get(projectId).threads.get(old.threadId).state, 'done')
   assert.equal(replay.get(projectId).threads.get(old.threadId).resolved, true)
+})
+
+test('sidebar activity tracks owner conversations, not background activity, and replays after a restart', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mira-project-conversations-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const logger = { warn() {} }, store = new ProjectStore(root, logger); store.load()
+  const driver = { deliver() {}, status: () => 'idle', childrenOf: () => [] }
+  const actions = new Actions(store, driver), { projectId } = actions.createProject({ name: '最近对话' })
+  const project = store.get(projectId), started = project.createdAt
+  const row = () => snapshot(store, driver).projects.find(p => p.id === projectId)
+  assert.equal(row().lastConversationAt, null)
+  assert.equal(row().createdAt, started)
+  const { threadId } = actions.openThread(project, { title: '核对日期', brief: '按消息时间' })
+  const post = (id, offset, fields) => store.append(projectId, {
+    type: 'message.posted', at: started + offset, messageId: id, text: '消息', ...fields,
+  })
+  const owner = { author: { kind: 'human', id: 'owner' }, trust: 'principal' }
+  post('chat', 1000, { ...owner, native: true })
+  post('task', 2000, { ...owner, threadId, text: '', media: [{ id: 'image' }] })
+  post('reply', 3000, { author: { kind: 'assistant', id: 'coordinator' }, trust: 'relay' })
+  store.append(projectId, { type: 'automation.triggered', at: started + 4000 })
+  store.append(projectId, { type: 'message.edited', at: started + 5000, messageId: 'task', text: '补充文字' })
+  assert.equal(row().lastConversationAt, started + 2000)
+  assert.equal(row().updatedAt, started + 5000)
+  store.append(projectId, { type: 'message.removed', messageId: 'task' })
+  assert.equal(row().lastConversationAt, started + 1000)
+  const replay = new ProjectStore(root, logger); replay.load()
+  assert.equal(snapshot(replay, driver).projects[0].lastConversationAt, started + 1000)
+  store.append(projectId, { type: 'message.removed', messageId: 'chat' })
+  assert.equal(row().lastConversationAt, null)
 })

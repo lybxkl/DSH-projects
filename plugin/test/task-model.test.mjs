@@ -78,7 +78,102 @@ test('a task session runs on the task\'s own pick, ahead of its member\'s model;
   assert.deepEqual(selections['s-1'].current, { provider: 'ds', model: 'pro' })
 })
 
+test('the configured model is recorded on the Session itself, so its first step runs on it; a task pick wins', async t => {
+  const f = fixture(t), first = f.open('写简介'), second = f.open('改标题')
+  const executor = f.project.threads.get(first).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'pro' } })
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  const open = (threadId, sessionId) => {
+    f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId, assignee: executor })
+    const selected = []
+    const agent = { id: sessionId, ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined }, model: { select: value => selected.push(value) } }
+    driver.registerScoped(agent)
+    return { agent, selected }
+  }
+  const a = open(first, 's-1'), b = open(second, 's-2')
+  assert.deepEqual(a.selected, [{ provider: 'ds', model: 'pro' }])
+  assert.deepEqual(b.selected, [{ provider: 'ds', model: 'pro' }])
+  // A later pick is recorded again on the live Session at its next turn; the task's own pick stays ahead of its
+  // member's, and a task without one keeps the member's model.
+  await f.actions.setTaskModel({ projectId: f.projectId, threadId: first, provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual(driver.applyConfiguredModel(a.agent), { provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual(a.selected.at(-1), { provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual(driver.applyConfiguredModel(b.agent), { provider: 'ds', model: 'pro' })
+  // No model anywhere leaves the Session on its own; a host without the selection API is left alone, never crashed.
+  await f.actions.setTaskModel({ projectId: f.projectId, threadId: first, model: 'default' })
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: null })
+  assert.equal(driver.applyConfiguredModel(a.agent), null)
+  assert.equal(driver.applyConfiguredModel({ id: 's-1' }), null)
+  assert.equal(driver.applyConfiguredModel({ id: 's-1', model: {} }), null)
+})
+
 let client
++test('changing the model keeps the effort this conversation runs with; an effort-only pick is left alone', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-3', assignee: executor })
+  const state = { current: { provider: 'ds', model: 'pro', reasoningEffort: 'high' }, selected: [] }
+  const agent = { id: 's-3', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined },
+    model: { select: value => { state.selected.push(value); state.current = { ...value } }, current: () => state.current } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  driver.registerScoped(agent)
+  assert.deepEqual(state.selected, [{ provider: 'ds', model: 'flash', reasoningEffort: 'high' }], 'the effort travels with the new model')
+  // The owner changes only the effort: nothing is written over it.
+  state.current = { provider: 'ds', model: 'flash', reasoningEffort: 'low' }
+  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
+  assert.equal(state.selected.length, 1)
+  assert.equal(state.current.reasoningEffort, 'low')
+})
++test('a model picked inside the conversation stays through later turns and restarts; a new setting applies again', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'pro' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-1', assignee: executor })
+  const state = { current: undefined, selected: [] }
+  const agent = { id: 's-1', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined },
+    model: { select: value => { state.selected.push(value); state.current = { ...value } }, current: () => state.current } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  driver.registerScoped(agent)
+  assert.deepEqual(state.selected, [{ provider: 'ds', model: 'pro' }], 'the first step runs on the configured model')
+  // The owner changes the model inside this conversation; the host records it on the Session, not through the plugin.
+  state.current = { provider: 'anthropic', model: 'claude-opus-5-5' }
+  assert.equal(driver.applyConfiguredModel(agent), null)
+  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5' }, 'the pick is left alone')
+  assert.equal(state.selected.length, 1, 'nothing is written over it')
+  driver.applyConfiguredModel(agent)
+  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5' }, 'later turns keep it too')
+  // After a restart the log still says which model the plugin had put there, so the pick is recognised again.
+  const restarted = new Driver({ logger: { warn() {} } }, new ProjectStore(f.root, { warn() {} }), c => c, { installModelSelection: () => () => {} })
+  restarted.store.load()
+  assert.equal(restarted.applyConfiguredModel(agent), null)
+  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5' })
+  // Changing the member's model is a new instruction: the conversation goes back to what the project says.
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash' } })
+  const changed = new ProjectStore(f.root, { warn() {} })
+  changed.load()
+  const afterChange = new Driver({ logger: { warn() {} } }, changed, c => c, { installModelSelection: () => () => {} })
+  assert.deepEqual(afterChange.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
+  assert.deepEqual(state.selected.at(-1), { provider: 'ds', model: 'flash' })
+  assert.equal(state.selected.length, 2)
+  // And from then on nothing is rewritten.
+  assert.deepEqual(afterChange.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
+  assert.equal(state.selected.length, 2)
+})
+
+test('a session that ran on another model before the setting existed still gets the configured one', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'pro' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-2', assignee: executor })
+  const selected = []
+  const agent = { id: 's-2', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined },
+    model: { select: value => selected.push(value), current: () => ({ provider: 'ds', model: 'flash' }) } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  driver.registerScoped(agent)
+  assert.deepEqual(selected, [{ provider: 'ds', model: 'pro' }], 'an unknown old selection is not mistaken for a choice')
+  // That record keeps a later owner pick safe here too.
+  const after = { id: 's-2', model: { select: value => selected.push(value), current: () => ({ provider: 'anthropic', model: 'claude-opus-5-5' }) } }
+  assert.equal(driver.applyConfiguredModel(after), null)
+  assert.equal(selected.length, 1)
+})
 runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
   window: { __ModuleLoader__: { load(definition) { client = definition.factory(() => ({})) } } },
 })

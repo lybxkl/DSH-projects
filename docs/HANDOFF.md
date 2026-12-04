@@ -1,17 +1,18 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-03
+更新时间：2026-12-04
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.8`
+- 当前版本：`0.1.9`
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.8` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.8`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.8
+- 最新提交：`v0.1.9` 的发布提交（见下面的 tag）
+- 最新 tag：`v0.1.9`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.9
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
 - 安装入口：`github:lybxkl/DSH-projects`
+- v0.1.9 内容：侧栏折叠不活跃项目（含待处理汇总与当前项目保留）、成员/任务模型真正落到会话（会话内手动选择不被改回）
 
 版本号需要同时存在于：
 
@@ -67,7 +68,7 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 - 唤醒视图保持最新；
 - 新版本 DSH 优先使用原生工具执行。
 
-### 2.4 交付文件：打开所在文件夹（未发布）
+### 2.4 交付文件：打开所在文件夹
 
 任务右栏「交付文件」与任务摘要「产出」的每一行，在预览和下载之间新增一个文件夹按钮，点击在系统文件管理器里定位这份文件：
 
@@ -78,6 +79,40 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 - 没有桌面的宿主（容器、服务器）在快照里 `canReveal=false`，按钮不出现；命令启动失败时在行内给出中文原因。
 
 代码：`plugin/lib/reveal.js`（桌面探测与启动）、`plugin/lib/actions.js` 的 `revealFile`、`plugin/lib/http.js` 的 `revealFile` 动作与 `canReveal` 能力位、`plugin/lib/client.js` 的 `DeliveredFile`。宿主代码需要重启 DSH 才生效，浏览器热更新只替换前端。
+
+### 2.5 侧栏折叠不活跃项目
+
+左侧栏「项目」不再无限拉长：
+
+- 活跃度取「用户最后一次在项目或任务里发消息」的时间（`store.lastConversationAt`）。助手回复、后台任务、自动化、打开页面、查看交付都不算；还没聊过的新项目以创建时间起算；
+- 满 72 小时的项目折进项目列表末尾的「查看更多（N）」，最近 3 个始终常驻，按同一时间倒序；
+- 正在查看的项目（项目对话、任务的 DSH 会话、外部运行器任务、插件回退页面）临时留在外面，不占最近 3 个名额，也不刷新活跃度；
+- 折叠入口汇总里面未归档任务里「待处理」的数量（口径与单个项目行一致：待验收、等你、失败）；
+- 侧栏每 10 分钟复查一次（暂停后台后恢复可见时补查），不改变手动展开状态；关闭再打开侧栏（含 768px 以下的抽屉）重新默认收起；
+- 这版不做手动置顶。
+
+代码：`plugin/lib/store.js` 的 `lastConversationAt` 投影（含 `message.removed` 回退）、`plugin/lib/http.js` 快照新增 `createdAt` / `lastConversationAt` / `nativeSessionIds`、`plugin/lib/client.js` 的 `sidebarProjects`、`sidebarProjectLocation`、`WorkspaceProjects`。`docs/DESIGN.md` 第 5 节与决定记录 0008、0009 同步。
+
+### 2.6 成员/任务模型真正落到会话
+
+问题：项目设置里给执行者选了模型，派单后任务会话仍跑 DSH 默认模型。
+
+原因：旧实现依赖 `installModelSelection(ctx, source)` 的第二个参数（`source.current`）。当前 DSH（0.2.3-alpha.3）的 `@deepseek-ai/dsh-agent` 只保留了一个参数，用它安装“模型切换提示”的 pre-step 监听，**不再读取任何来源对象**；会话真正使用的模型来自 Session 自身的 `modelSelection` 投影（`model/selection` 与 `request/header` 事件），没有记录时落到 `AgentOptions` 或 DSH 默认。于是成员选择只影响展示，不影响执行。
+
+现在：
+
+- `Driver.applyConfiguredModel(agent)` 把「任务自己的选择 ?? 该任务执行者的选择」通过宿主公开的 `agent.model.select()` 记到会话上；没配置就不动，宿主没有该 API 时静默跳过；
+- 会话建立/恢复时（`registerScoped`）立即记录，**第一轮第一步就按配置的模型跑**；
+- 每轮开始前（`agent/inbox/inserted` 顶部）再检查一次：设置改过才写，下一条消息就生效、不用重启；没改不重写；
+- 不再经过 `sessionController.selectModel`，避免把成员模型写成全局默认。
+
+边界：**在会话里手动换的模型归你，之后每一轮都不会被改回**（包括重启 DSH 之后）：插件在项目日志里记着自己最后写到会话上的模型，读回来发现会话跑的已经不是它，就认为是你在这里选的，不再覆盖。只有「设置变了」才会重新下发——改执行者的模型、或改这个任务右栏的模型（`thread.modelSelection`，优先级最高）；设置一直没变时，不会每轮重写。
+
+如果保存的模型后来从网关下线，会话会按 DSH 的“模型不可用”报错停下，而不是悄悄退回默认；在设置里换一个即可恢复。
+
+升级说明：这次修复之前建立的会话没有“插件写过什么”的记录，第一次升级后会按项目设置补写一次模型；如果那个会话曾经被手动改过模型，这一次会被覆盖，之后不会再发生。
+
+项目日志 `events.jsonl` 里新增一条记账事件 `model.applied`（含 `sessionId` 与写下的模型）。它**不改项目活跃度**（`store.apply` 对它跳过 `updatedAt`），也不进任何助理的收件箱（没有 `to`，且不在 `OBSERVABLE` 里），所以时间线、看板、侧栏都不受影响。
 
 ## 3. 关键数据流
 
@@ -171,10 +206,11 @@ artifact_publish / project_files_write
 - `package.json` 与 `plugin/package.json` 版本一致
 - `npm pack --dry-run` 包含 `plugin/lib` 下的相关文件
 
-全量逐文件矩阵（73 个测试文件各自单独起 `node --experimental-sqlite --import ./test/setup.mjs --test-timeout=45000 --test <file>`，超时 120s 强杀）：
+全量逐文件矩阵（73 个测试文件各自单独起 `node --experimental-sqlite --import ./test/setup.mjs --test <file>`，超时 90s 强杀）：
 
-- 当前工作区：**491 通过 / 134 失败**（72 个文件产出摘要合计 491/611，`connectors.test.mjs` 另跑 `--test-force-exit` 为 0/14）
-- HEAD（`a14050d`，临时 worktree）：同样 20 个文件失败，**逐文件通过数完全一致**，唯一差异是 `personal` 当前 10/16、HEAD 9/15（多出的 1 个用例是本次新增且通过）
+- 当前工作区（2026-12-04，含侧栏折叠与模型下发）：**502 通过 / 120 失败**（72 个文件摘要合计 502/622）
+- `connectors.test.mjs` 在本机跑完用例后进程不退出（`WaitForExit` 90s 超时强杀），HEAD 上同样如此，属既有环境问题，单独跳过
+- 与上一轮 HEAD 矩阵（`a14050d`，同样 20 个文件、逐文件通过数完全一致）对照：失败面没有扩大；本次新增的 11 个用例全部通过（`client-navigation` 10/10、`navigation` +1、`task-model` 13/13）
 - 失败集中在 20 个文件：`observations` 0/14、`source-retention` 0/15、`repositories` 0/10、`runtime-takeover` 0/4、`observation-client` 2/20、`computer-history` 1/7、`task-runner` 1/9、`external-runtime` 1/3、`workers-view` 1/4、`mac-files` 10/21、`files` 10/13、`personal` 10/16、`personal-index` 10/14、`file-maintenance` 6/10、`worktrees` 6/10、`device-sources` 7/11、`shots` 7/8、`hub` 13/14、`gitlab` 15/16、`next-steps` 4/5、`connectors` 0/14
 
 已知失败，均不是本次改动引入（HEAD 逐项复现）：
@@ -218,11 +254,11 @@ artifact_publish / project_files_write
 ```sh
 git add <files>
 git commit -m "<message>"
-git tag -a v0.1.8 -m "v0.1.8: <summary>"
+git tag -a v0.1.9 -m "v0.1.9: <summary>"
 git push fork main
-git push fork v0.1.8
-gh release create v0.1.8 -R lybxkl/DSH-projects --verify-tag --latest \
-  --title "v0.1.8" --notes "<release notes>"
+git push fork v0.1.9
+gh release create v0.1.9 -R lybxkl/DSH-projects --verify-tag --latest \
+  --title "v0.1.9" --notes "<release notes>"
 ```
 
 发布前确认：

@@ -26,6 +26,8 @@ export const CARD_KINDS = ['next_step', 'reminder', 'open_loop', 'recap', 'captu
 export const CARD_ACTIONS = ['open_thread', 'reply', 'save_memory', 'copy_text']
 export const MEMORY_SECTIONS = ['now', 'decisions', 'openLoops', 'facts']
 
+const isOwnerConversation = message => message.author?.kind === 'human' && message.trust === 'principal' && Number.isFinite(message.at)
+
 /** Event types Mira watches. Bookkeeping events (acks, turns, tool calls, sessions) are not among them. */
 export const OBSERVABLE = new Set([
   'message.posted', 'thread.opened', 'thread.updated', 'decision.requested', 'decision.answered', 'decision.withdrawn',
@@ -292,6 +294,7 @@ export class ProjectStore {
         courierSessionId: null,
         createdAt: event.at,
         updatedAt: event.at,
+        lastConversationAt: null,
         seq: event.seq,
         events: [event],
         messages: new Map(),
@@ -338,7 +341,8 @@ export class ProjectStore {
     const project = this.projects.get(event.projectId) ?? this.trash.get(event.projectId)
     if (project === undefined) return
     project.seq = Math.max(project.seq, event.seq)
-    project.updatedAt = event.at
+    // Bookkeeping about which model a Session was given is not owner activity: it never reorders projects.
+    if (event.type !== 'model.applied') project.updatedAt = event.at
     project.events.push(event)
     switch (event.type) {
       case 'personal.protocol': project.personalVersion = event.version;project.configRevision = event.seq;break
@@ -382,6 +386,9 @@ export class ProjectStore {
           ...(typeof event.nativeId === 'string' ? { nativeId: event.nativeId } : {}),
         }
         project.messages.set(message.id, message)
+        if (isOwnerConversation(message) && (project.lastConversationAt === null || message.at > project.lastConversationAt)) {
+          project.lastConversationAt = message.at
+        }
         if (message.threadId === null) project.chat.push(message.id)
         else project.threads.get(message.threadId)?.messageIds.push(message.id)
         // Pictures and files sent to a task are that task's materials, whether it reads them from the inbox item or
@@ -409,6 +416,15 @@ export class ProjectStore {
         const message = project.messages.get(event.messageId)
         if (message === undefined) break
         project.messages.delete(message.id)
+        if (isOwnerConversation(message) && message.at === project.lastConversationAt) {
+          // A withdrawn queued message must not keep the project recent. Replay derives the same value.
+          project.lastConversationAt = null
+          for (const other of project.messages.values()) {
+            if (isOwnerConversation(other) && (project.lastConversationAt === null || other.at > project.lastConversationAt)) {
+              project.lastConversationAt = other.at
+            }
+          }
+        }
         const ids = message.threadId === null ? project.chat : project.threads.get(message.threadId)?.messageIds
         const at = ids?.indexOf(message.id) ?? -1
         if (at >= 0) ids.splice(at, 1)

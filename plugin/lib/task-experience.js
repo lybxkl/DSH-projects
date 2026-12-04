@@ -1,16 +1,34 @@
 /** Read models for the product. Business completion never follows a runtime's idle signal. */
 import { deviceNotice, deviceRequestState } from './device-state.js'
+
+/** One `session.bound` record, as the views read it. */
+function boundSession(event) {
+  return {
+    id: event.sessionId, generation: event.generation ?? 1,
+    node: event.node ?? 'local', boundAt: event.at, continuity: event.continuity === true,
+    runtime: event.runtime ?? 'dsh',
+  }
+}
+
 export function sessionHistory(project, key) {
   const sessions = new Map()
   for (const event of project.events) {
     if (event.type !== 'session.bound' || event.key !== key) continue
-    sessions.set(event.sessionId, {
-      id: event.sessionId, generation: event.generation ?? 1,
-      node: event.node ?? 'local', boundAt: event.at, continuity: event.continuity === true,
-      runtime: event.runtime ?? 'dsh',
-    })
+    sessions.set(event.sessionId, boundSession(event))
   }
   return [...sessions.values()]
+}
+
+/** Every key's history in one pass, for a view that reads them all (the sidebar snapshot). */
+export function sessionHistories(project) {
+  const byKey = new Map()
+  for (const event of project.events) {
+    if (event.type !== 'session.bound') continue
+    const sessions = byKey.get(event.key) ?? new Map()
+    sessions.set(event.sessionId, boundSession(event))
+    byKey.set(event.key, sessions)
+  }
+  return new Map([...byKey].map(([key, sessions]) => [key, [...sessions.values()]]))
 }
 
 export function taskExperience(thread, runtime, decisions) {

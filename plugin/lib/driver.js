@@ -26,6 +26,11 @@ const DEBOUNCE_MS = 250
 const MAX_ROUNDS = 6
 const CHILDREN_TTL_MS = 8_000
 
+/** Whether two model selections name the same provider and model. */
+function sameSelection(a, b) {
+  return Boolean(a && b && a.provider === b.provider && a.model === b.model)
+}
+
 export { defaultFolder, folderName }
 
 export class Driver {
@@ -56,6 +61,8 @@ export class Driver {
     this.children = new Map()
     /** session id → { provider, model } the session last sent a request with */
     this.models = new Map()
+    /** "project|session" → the model this plugin last wrote on that Session */
+    this.applied = new Map()
     /**
      * session id → the user message that started its current turn. `cite_message_ids: ['latest']` resolves here, so a
      * task can only ever carry words the model already had, never one that queued up after the turn began.
@@ -303,11 +310,11 @@ export class Driver {
     if (binding.key.startsWith('w:')) this.retitleTask(agent, project, project.threads.get(binding.key.slice(2)))
     else this.retitleMember(agent, project, member)
     if (member?.active === false) throw new Error('这位成员已移出项目')
-    if (member?.modelSelection && !this.installModelSelection) throw new Error('成员模型选择服务尚未就绪')
+    // Either route pins the member model on the Session; a host with neither cannot run what the settings promise.
+    if (member?.modelSelection && !this.installModelSelection && typeof agent?.model?.select !== 'function') throw new Error('成员模型选择服务尚未就绪')
     if (this.installModelSelection) {
-      // Outermost waterfalls override DSH's ordinary session default without changing the global default.
-      // DSH reads `current` before every step, so a member's model change reaches a running session on its next step
-      // (DSH notes the switch in the session); no model configured leaves the session on its own model.
+      // The waterfall supplies DSH's model-switch notice, and older hosts that still read a selection source take the
+      // member model from it. Current hosts ignore the source, so the model itself is recorded below on the Session.
       const driver = this, { projectId, key } = binding
       const selection = {
         assembled: undefined,
@@ -321,6 +328,9 @@ export class Driver {
       }
       this.installModelSelection({ on: (event, listener, options) => agent.ctx.on(event, listener, { ...options, prepend: true }) }, selection)
     }
+    // DSH reads a Session's own model selection before every step; the owner's choice has to be recorded there,
+    // or the first step (and every step after) runs on DSH's default while the card promises the configured model.
+    this.applyConfiguredModel(agent)
     this.watchModel(agent)
     this.text.toolPolicy?.(agent)
     try {
@@ -394,6 +404,79 @@ export class Driver {
   async modelCatalog() {
     if (!this.controller?.modelCatalog) throw new Error('DSH 模型列表尚未就绪')
     return this.controller.modelCatalog()
+  }
+
+  /**
+   * Record the model the owner configured for this Session: the task's own pick first, else its member's.
+   * The host keeps one selection per Session and reads it before each step, so this is what actually runs the
+   * work; nothing configured leaves the Session on its own model. Returns the selection in force, or null.
+   *
+   * A model the owner picks inside the conversation itself is theirs to keep: once this Session no longer runs
+   * what the plugin last recorded, later turns leave it alone. Only a new setting (the member's model, or the
+   * task's own pick) takes the conversation back to the configured model.
+   */
+  applyConfiguredModel(agent) {
+    if (typeof agent?.model?.select !== 'function' || typeof agent.id !== 'string') return null
+    const binding = this.store.bySession(agent.id)
+    if (binding === undefined) return null
+    const project = this.store.projects.get(binding.projectId)
+    if (project === undefined) return null
+    const own = binding.key.startsWith('w:') ? project.threads.get(binding.key.slice(2))?.modelSelection : undefined
+    const configured = own ?? project.members.find(m => m.id === this.assigneeOf(project, binding.key))?.modelSelection
+    if (typeof configured?.provider !== 'string' || typeof configured?.model !== 'string') return null
+    const wanted = { provider: configured.provider, model: configured.model }
+    const running = this.currentModel(agent)
+    // The settings name a model, not an effort: keep whatever effort this conversation already runs with.
+    if (typeof running?.reasoningEffort === 'string') wanted.reasoningEffort = running.reasoningEffort
+    const written = this.appliedModel(project, agent.id)
+    if (sameSelection(written, wanted)) {
+      // Unreadable here: the recorded model is the best statement available, and nothing is rewritten.
+      if (running === undefined || sameSelection(running, written)) return written
+      // The conversation runs a model the owner picked in it; every later turn leaves that alone.
+      return null
+    }
+    try {
+      agent.model.select(wanted)
+    } catch (error) {
+      this.ctx.logger?.warn?.('mira-projects: recording the configured model on the Session failed', error)
+      return null
+    }
+    this.rememberApplied(project, agent.id, binding.key, wanted)
+    return wanted
+  }
+
+  /** What this plugin last recorded on a Session, from the project log so it also survives a restart. */
+  appliedModel(project, sessionId) {
+    const key = project.id + '|' + sessionId
+    if (this.applied.has(key)) return this.applied.get(key)
+    let found = null
+    for (let index = project.events.length - 1; index >= 0; index -= 1) {
+      const event = project.events[index]
+      if (event.type === 'model.applied' && event.sessionId === sessionId) { found = event.selection ?? null;break }
+    }
+    this.applied.set(key, found)
+    return found
+  }
+
+  rememberApplied(project, sessionId, memberKey, selection) {
+    this.applied.set(project.id + '|' + sessionId, selection)
+    try { this.store.append(project.id, { type: 'model.applied', key: memberKey, sessionId, selection }) } catch (error) {
+      // The Session already runs it; the record only protects the owner's later pick from a restart.
+      this.ctx.logger?.warn?.('mira-projects: recording the model a Session was given failed', error)
+    }
+  }
+
+  /** The model a Session is recorded to run, when the host can be asked; undefined on hosts that cannot say. */
+  currentModel(agent) {
+    try {
+      const current = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
+      if (typeof current?.provider !== 'string' || typeof current?.model !== 'string') return undefined
+      // The effort belongs to the owner as well: a model change must not reset it to the adapter default.
+      const effort = typeof current.reasoningEffort === 'string' && current.reasoningEffort !== '' ? { reasoningEffort: current.reasoningEffort } : {}
+      return { provider: current.provider, model: current.model, ...effort }
+    } catch {
+      return undefined
+    }
   }
 
   /** A member's model: the newest of its sessions that has one, else the default. */

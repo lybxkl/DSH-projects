@@ -15,7 +15,7 @@ import { todayHtml } from './today-page.js'
 import { conversationDetail, historyWindowDetail, workersView } from './workers-view.js'
 import { workersHtml } from './workers-page.js'
 import { decodeFileChunk, inlineMimeFor } from './files.js'
-import { sessionHistory, taskExperience } from './task-experience.js'
+import { sessionHistories, sessionHistory, taskExperience } from './task-experience.js'
 import { runtimeView } from './external-runtime.js'
 import { agentProfile } from './agent-profile.js'
 import { findMaterial, materialView } from './materials.js'
@@ -406,20 +406,28 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((p) => {
       const threads = [...p.threads.values()].filter(t => !t.resolved)
-      const navigation = p.threadOrder.map(id => p.threads.get(id)).map(t => ({
-        id: t.id, title: t.title, state: t.state, resolved: t.resolved,
-        // DSH tasks open their native Session; external tasks carry their provider and stay on the project task page.
-        sessionId: p.sessions.get(workerKey(t.id))?.sessionId ?? null, updatedAt: t.updatedAt,
-        runtime: runtimeView(p.sessions.get(workerKey(t.id))),
-        dshSessionId: dshSessionOf(p, workerKey(t.id)),
-        modelSelection: t.modelSelection ?? null, model: taskModel(driver, p, t),
-        experience: taskExperience(t, { status: driver.status(p.id, workerKey(t.id)), children: sessionHistory(p, workerKey(t.id)).flatMap(s => executionChildren(driver, s.id)), lastTurn: p.turns.get(workerKey(t.id)), devices: deviceExecutions.get(p.id + '|' + workerKey(t.id)) }, p.decisions),
-      }))
+      // One pass over the log for every Session this project ever bound, instead of one scan per task.
+      const histories = sessionHistories(p)
+      const historyOf = key => histories.get(key) ?? []
+      const navigation = p.threadOrder.map(id => p.threads.get(id)).map(t => {
+        const key = workerKey(t.id), history = historyOf(key)
+        return {
+          id: t.id, title: t.title, state: t.state, resolved: t.resolved,
+          // DSH tasks open their native Session; external tasks carry their provider and stay on the project task page.
+          sessionId: p.sessions.get(key)?.sessionId ?? null, updatedAt: t.updatedAt,
+          runtime: runtimeView(p.sessions.get(key)),
+          dshSessionId: dshSessionOf(p, key),
+          nativeSessionIds: history.filter(s => s.runtime === 'dsh' && s.node === 'local').map(s => s.id),
+          modelSelection: t.modelSelection ?? null, model: taskModel(driver, p, t),
+          experience: taskExperience(t, { status: driver.status(p.id, key), children: history.flatMap(s => executionChildren(driver, s.id)), lastTurn: p.turns.get(key), devices: deviceExecutions.get(p.id + '|' + key) }, p.decisions),
+        }
+      })
       return {
         id: p.id, name: p.name, icon: p.icon ?? null, color: p.color ?? null, updatedAt: p.updatedAt, desc: String(p.instructions ?? '').split('\n')[0].slice(0, 120),
+        createdAt: p.createdAt, lastConversationAt: p.lastConversationAt ?? null,
         chatSessionId: p.sessions.get(COORDINATOR)?.sessionId ?? null,
         // A settings change starts a new project conversation; the earlier ones stay openable from the project menu.
-        chats: sessionHistory(p, COORDINATOR).map(s => ({ id: s.id, generation: s.generation, boundAt: s.boundAt ?? null, continuity: s.continuity, current: s.id === p.sessions.get(COORDINATOR)?.sessionId })),
+        chats: historyOf(COORDINATOR).map(s => ({ id: s.id, generation: s.generation, boundAt: s.boundAt ?? null, continuity: s.continuity, current: s.id === p.sessions.get(COORDINATOR)?.sessionId })),
         working: navigation.filter(t => t.experience.group === 'executing').length,
         waiting: threads.filter(t => t.state === 'blocked').length,
         review: threads.filter(t => t.state === 'review_ready').length,
