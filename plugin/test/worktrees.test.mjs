@@ -218,3 +218,102 @@ test('a checkout removed outside Git recovers its own registration without pruni
   assert.equal(readFileSync(join(thread.workspace.path, 'plugin/file.txt'), 'utf8'), 'committed before loss')
   assert.equal(readFileSync(join(other.workspace.path, 'plugin/file.txt'), 'utf8'), 'base\n')
 })
+
+/** The settings panel as the browser sends it: the whole member list plus the two fields it can now change. */
+const configure = (env, project, patch) => env.actions.configureProject({
+projectId: project.id,
+expectedRevision: project.configRevision ?? 0,
+name: project.name,
+instructions: project.instructions,
+members: project.members.filter(m => m.kind === 'assistant').map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona || '', modelSelection: m.modelSelection ?? null, runtimeSelection: m.runtimeSelection ?? null })),
+...patch,
+})
+
+test('switching a project to a shared folder retargets only new tasks; the open task keeps its worktree and still lands', async t => {
+const env = setup(t)
+const old = env.project.threads.get(env.open())
+env.workspaces.ensure(env.project, old)
+const path = old.workspace.path
+await configure(env, env.project, { workspaceMode: 'shared' })
+assert.equal(env.project.workspace.mode, 'shared')
+// The open task keeps its checkout and commits its branch on acceptance.
+assert.equal(env.workspaces.ensure(env.project, old), old.workspace.cwd)
+writeFileSync(join(path, 'plugin/file.txt'), 'old task\n')
+env.actions.updateCard(env.project, workerKey(old.id), { state: 'review_ready' })
+env.actions.ownerUpdateThread({ projectId: env.project.id, threadId: old.id, resolved: true, state: 'done' })
+assert.equal(old.workspace.landed.status, 'committed')
+assert.equal(git(path, 'log', '-1', '--format=%s'), '改文件')
+// A task opened after the switch shares the project folder.
+const fresh = env.project.threads.get(env.open())
+assert.equal(env.workspaces.ensure(env.project, fresh), env.repo)
+assert.equal(fresh.workspace, undefined)
+// Replay keeps both facts.
+const replay = new ProjectStore(env.store.root, { warn() {} }); replay.load()
+assert.equal(replay.get(env.project.id).workspace.mode, 'shared')
+assert.equal(replay.get(env.project.id).threads.get(old.id).workspace.landed.status, 'committed')
+})
+
+test('switching back to worktrees targets new tasks; a folder that cannot give one is refused without saving', async t => {
+const env = setup(t)
+const sharedId = env.actions.createProject({ name: '共享', cwd: env.repo, workspaceMode: 'shared' }).projectId
+const project = env.store.get(sharedId)
+const sharedThread = project.threads.get(env.actions.openThread(project, { title: '共享任务', brief: '共享', assignee: '工程师' }).threadId)
+assert.equal(env.workspaces.ensure(project, sharedThread), env.repo)
+await configure(env, project, { workspaceMode: 'worktree' })
+assert.equal(project.workspace.mode, 'worktree')
+const fresh = project.threads.get(env.actions.openThread(project, { title: '新任务', brief: '隔离', assignee: '工程师' }).threadId)
+env.workspaces.ensure(project, fresh)
+assert.match(fresh.workspace.branch, /^codex\/mira\//)
+assert.equal(env.workspaces.ensure(project, sharedThread), env.repo)
+// A folder that is not a committed Git repository cannot take worktrees, and nothing is saved.
+const plain = join(env.root, 'plain'); mkdirSync(plain)
+const plainProject = env.store.get(env.actions.createProject({ name: '普通', cwd: plain }).projectId)
+await assert.rejects(configure(env, plainProject, { workspaceMode: 'worktree' }), /Git/)
+assert.equal(plainProject.workspace.mode, 'shared')
+// A project with no folder only ever shares one.
+const folderless = env.store.get(env.actions.createProject({ name: '无目录' }).projectId)
+assert.throws(() => env.actions.createProject({ name: '无目录隔离', workspaceMode: 'worktree' }), /没有绑定目录/)
+await assert.rejects(configure(env, folderless, { workspaceMode: 'worktree' }), /没有绑定目录/)
+await assert.rejects(configure(env, plainProject, { workspaceMode: 'bogus' }), /workspaceMode/)
+assert.equal(folderless.workspace.mode, 'shared')
+})
+
+test('GitLab can be enabled and disabled from the settings; a task without an MR is accepted like any other', async t => {
+const env = setup(t)
+const project = env.project
+const old = project.threads.get(env.open())
+env.workspaces.ensure(project, old)
+// Delivered while GitLab was off: this task never published an MR.
+writeFileSync(join(old.workspace.path, 'plugin/file.txt'), 'no mr yet\n')
+env.actions.updateCard(project, workerKey(old.id), { state: 'review_ready' })
+assert.equal(project.threads.get(old.id).gitlab, undefined)
+// A shared folder cannot carry GitLab delivery, and the refusal leaves the settings untouched.
+const sharedId = env.actions.createProject({ name: '共享', cwd: env.repo, workspaceMode: 'shared' }).projectId
+const shared = env.store.get(sharedId)
+await assert.rejects(configure(env, shared, { gitlab: { url: 'https://gitlab.example.com', project: 'group/project' } }), /worktree/)
+assert.equal(shared.gitlab, null)
+// Enabling it on a worktree project records the normalized configuration.
+await configure(env, project, { gitlab: { url: 'https://gitlab.example.com', project: 'group/project' } })
+assert.equal(project.gitlab.url, 'https://gitlab.example.com')
+assert.equal(project.gitlab.targetBranch, 'main')
+assert.equal(project.gitlab.tokenEnv, 'GITLAB_TOKEN')
+// The task without an MR is accepted without waiting for one.
+env.actions.ownerUpdateThread({ projectId: project.id, threadId: old.id, resolved: true, state: 'done' })
+assert.equal(project.threads.get(old.id).state, 'done')
+// Disabling keeps the task's own MR record for history and stops merging on acceptance.
+await configure(env, project, { gitlab: null })
+assert.equal(project.gitlab, null)
+const replay = new ProjectStore(env.store.root, { warn() {} }); replay.load()
+  assert.equal(replay.get(project.id).gitlab, null)
+})
+
+test('a task opened in a shared folder is not told about GitLab after the project starts handing out worktrees', async t => {
+  const env = setup(t)
+  const sharedId = env.actions.createProject({ name: '先共享后 GitLab', cwd: env.repo, workspaceMode: 'shared' }).projectId
+  const project = env.store.get(sharedId)
+  const early = project.threads.get(env.actions.openThread(project, { title: '早任务', brief: '共享', assignee: '工程师' }).threadId)
+  await configure(env, project, { workspaceMode: 'worktree', gitlab: { url: 'https://gitlab.example.com', project: 'group/project' } })
+  const late = project.threads.get(env.actions.openThread(project, { title: '新任务', brief: '隔离', assignee: '工程师' }).threadId)
+  assert.doesNotMatch(rolePrompt(project, workerKey(early.id)), /本项目接 GitLab/)
+  assert.match(rolePrompt(project, workerKey(late.id)), /本项目接 GitLab/)
+})

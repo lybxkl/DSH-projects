@@ -8,7 +8,7 @@ import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CARD_ACTIONS, CARD_KINDS, COORDINATOR, MEMORY_SECTIONS, MIRA, PRIORITIES, THREAD_STATES, THREAD_INPUTS_MAX, dayKey, workerKey, EXECUTOR_ID, EXECUTOR_MEMBER } from './store.js'
-import { ThreadWorkspaces, repositoryAt, workspaceChanges } from './worktrees.js'
+import { ThreadWorkspaces, workspaceAt, workspaceChanges } from './worktrees.js'
 import { ownerIcon } from './project-icons.js'
 import { RUNTIME_LABELS } from './external-runtime.js'
 import { normalizeGitlab } from './gitlab.js'
@@ -251,10 +251,8 @@ export class Actions {
     if (folder !== undefined && !(isAbsolute(folder) && statSync(folder, { throwIfNoEntry: false })?.isDirectory())) {
       throw new Error('项目目录要填 DSH 所在电脑上一个已存在文件夹的绝对路径')
     }
-    if (!['auto', 'shared', 'worktree'].includes(workspaceMode)) throw new Error('workspaceMode 只能是 auto、shared 或 worktree')
-    const repository = folder && workspaceMode !== 'shared' ? repositoryAt(folder) : null
-    if (workspaceMode === 'worktree' && (!repository || repository.unavailable)) throw new Error(repository?.unavailable ?? '独立工作目录需要一个已有提交的 Git 仓库')
-    const workspace = repository?.root ? { mode: 'worktree', repository: repository.root, subdirectory: repository.subdirectory } : { mode: 'shared', ...(repository?.unavailable ? { reason: repository.unavailable } : {}) }
+    if (workspaceMode === 'worktree' && folder === undefined) throw new Error('这个项目没有绑定目录，任务只能共用项目目录')
+    const workspace = workspaceAt(folder, workspaceMode)
     const gitlab = normalizeGitlab(gitlabConfig)
     if (gitlab && workspace.mode !== 'worktree') throw new Error('GitLab 交付需要独立 worktree，请选择已有提交的 Git 项目')
     const event = this.store.createProject({
@@ -284,7 +282,7 @@ export class Actions {
     return project.members.find(m => m.id === id)
   }
 
-  async configureProject({ projectId, expectedRevision, name, instructions, members: input }) {
+  async configureProject({ projectId, expectedRevision, name, instructions, members: input, workspaceMode, gitlab: gitlabConfig }) {
     const project = this.store.get(projectId)
     const checkRevision = () => {
       if (!Number.isInteger(expectedRevision) || expectedRevision !== (project.configRevision ?? 0)) throw new Error('项目配置已变化，请刷新设置后再保存')
@@ -306,7 +304,22 @@ export class Actions {
       if (threads.some(t => this.driver.status(project.id, workerKey(t.id)) !== 'idle' || this.store.unread(project, workerKey(t.id)).length)) throw new Error(`${member.name} 还有运行、排队或未读消息，请等处理结束`)
     }
     const keys = [...project.threads.values()].filter(t => !t.resolved && t.state !== 'done').map(t => workerKey(t.id))
-    const event = this.commit(project.id, { type: 'project.configured', name: title, instructions, members, by: { kind: 'human', id: 'owner' }, to: ['coordinator', MIRA, ...keys] }, 'configuration')
+    // What each new task gets is configuration too, but neither setting retargets a task already open: it keeps its
+    // thread.workspace and its MR record, and its acceptance still lands that worktree.
+    let workspace = project.workspace ?? { mode: 'shared' }
+    if (workspaceMode !== undefined) {
+      if (!project.cwd && workspaceMode !== 'shared') throw new Error('这个项目没有绑定目录，新任务只能共用项目目录')
+      workspace = workspaceAt(project.cwd, workspaceMode)
+    }
+    let gitlab = project.gitlab ?? null
+    if (gitlabConfig !== undefined) gitlab = normalizeGitlab(gitlabConfig)
+    if (gitlab && workspace.mode !== 'worktree') throw new Error('GitLab 交付需要独立 worktree，请选择「每个任务用自己的工作副本」')
+    const currentWorkspace = project.workspace ?? { mode: 'shared' }
+    const next = {}
+    // Only write what changed; comparing the whole value also refreshes the shared-folder explanation when it no longer holds.
+    if (JSON.stringify(workspace) !== JSON.stringify(currentWorkspace)) next.workspace = workspace
+    if (JSON.stringify(gitlab) !== JSON.stringify(project.gitlab ?? null)) next.gitlab = gitlab
+    const event = this.commit(project.id, { type: 'project.configured', name: title, instructions, members, ...next, by: { kind: 'human', id: 'owner' }, to: ['coordinator', MIRA, ...keys] }, 'configuration')
     return { ok: true, configRevision: event.seq }
   }
 
@@ -927,6 +940,8 @@ export class Actions {
       type: 'thread.opened', threadId, title: name, brief: text(brief, 'brief'), note: cleanNote,
       assignee: member.id, priority: level, openedBy: { kind: 'assistant', id: 'coordinator' }, cited, materials, cardMessageId,
       repository: project.repository ?? null, repositoryBound: true,
+      // The working copy this task was opened under: a later change to the project setting does not move it.
+      workspacePlan: project.workspace ?? { mode: 'shared' },
       ...(related_thread_id ? { relatedThreadId: related_thread_id } : {}),
       to: [workerKey(threadId)],
     }, 'spawn')
@@ -988,17 +1003,24 @@ export class Actions {
       ignored.push('state')
       closed = true
     }
+    // A task that has an MR of its own merges on the owner's acceptance. A task opened before the project enabled
+    // GitLab (no MR belongs to it) is closed like any other task; either way only the owner's words close a task in a
+    // GitLab project, so a worker cannot mark its own work accepted.
     if (project.gitlab && patch.state === 'done' && thread.state !== 'done') {
       const evidence = this.acceptanceEvidence(project, thread, args.acceptance_message_id)
       const approved = thread.gitlab?.approvedSha && thread.gitlab.approvedSha === thread.gitlab.sha
-      if (!evidence && !approved) throw new Error('只有用户针对本次交付明确验收后才能合并；请引用用户验收原话，或由用户点击「验收通过」')
-      if (!this.gitlabWorkflow) throw new Error('GitLab 验收服务尚未就绪')
-      const acceptance = evidence ? this.gitlabWorkflow.acceptMessage(project.id, thread.id, evidence.id) : this.gitlabWorkflow.accept(project.id, thread.id, thread.gitlab.sha)
-      return acceptance.then(() => {
-        const remaining = { ...patch }; delete remaining.state
-        const result = this.updateCard(project, key, remaining)
-        return { ...result, state: 'done' }
-      })
+      if (!thread.gitlab) {
+        if (!evidence && !approved) throw new Error('只有用户针对本次交付明确验收后才能关单；请引用用户验收原话，或由用户点击「验收通过」')
+      } else {
+        if (!evidence && !approved) throw new Error('只有用户针对本次交付明确验收后才能合并；请引用用户验收原话，或由用户点击「验收通过」')
+        if (!this.gitlabWorkflow) throw new Error('GitLab 验收服务尚未就绪')
+        const acceptance = evidence ? this.gitlabWorkflow.acceptMessage(project.id, thread.id, evidence.id) : this.gitlabWorkflow.accept(project.id, thread.id, thread.gitlab.sha)
+        return acceptance.then(() => {
+          const remaining = { ...patch }; delete remaining.state
+          const result = this.updateCard(project, key, remaining)
+          return { ...result, state: 'done' }
+        })
+      }
     }
     // The same held request again is the same fact, not a second one: cloud-run-21 #161 → #176 sent `state: working`
     // twice while one question waited, the timeline said 「保持等你」 twice and Mira read it as 「线程改回进行中」. The

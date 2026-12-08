@@ -1,17 +1,18 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-04
+更新时间：2026-12-08
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.9`
+- 当前版本：`0.1.10`
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.9` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.9`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.9
+- 最新提交：`v0.1.10` 的发布提交（见下面的 tag）
+- 最新 tag：`v0.1.10`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.10
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
 - 安装入口：`github:lybxkl/DSH-projects`
+- v0.1.10 内容：项目设置「高级」可改工作副本与 GitLab（只影响之后新开的任务，按任务固定工作副本计划；合并只认本任务的 MR，关闭 GitLab 后验收不再合并）；执行者提示、浮动看板与 Mira 验收说明同步
 - v0.1.9 内容：侧栏折叠不活跃项目（含待处理汇总与当前项目保留）、成员/任务模型真正落到会话（会话内手动选择不被改回）
 
 版本号需要同时存在于：
@@ -114,6 +115,20 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 
 项目日志 `events.jsonl` 里新增一条记账事件 `model.applied`（含 `sessionId` 与写下的模型）。它**不改项目活跃度**（`store.apply` 对它跳过 `updatedAt`），也不进任何助理的收件箱（没有 `to`，且不在 `OBSERVABLE` 里），所以时间线、看板、侧栏都不受影响。
 
+### 2.7 项目设置：工作副本与 GitLab 可以改
+
+以前「共用项目目录，还是每个任务一个 Git 工作副本（worktree）」和「交付时是否在 GitLab 提合并请求」只在建项目时决定，设置页没有入口；选错只能重建项目。现在两者都在项目设置的「高级：工作副本与 GitLab」里。
+
+规则：
+
+- **只影响之后新开的任务。** 任务打开时把当时的完整计划钉在 `thread.workspacePlan` 里（共享目录，或仓库根、子目录与 worktree 方式）。之后切到共享目录，已开的任务照旧用它的 worktree 并在验收时提交分支；切回 worktree，之前在共享目录里开的任务仍然共用目录。打开时定为 worktree、还没分配的任务，第一次运行仍按打开时的仓库分配。任务不会因为设置变化被中途换目录。
+- 已经在 GitLab 上的任务保留自己的 `thread.gitlab` 记录；关闭 GitLab 不会关闭已经提的 MR，验收改为只标记完成、不再合并。重新打开 GitLab 后，新任务照常提 MR。
+- 校验：`worktree` 需要项目目录是一个已有提交的 Git 仓库（没有绑定目录的项目只能共享）；GitLab 必须配 worktree，切回共享目录前要先取消 GitLab。校验失败不会写入任何设置。
+- 合并只在「项目开着 GitLab」且「这个任务有自己的 MR」时发生。共用目录里开的任务不会被补一个 MR（执行者也不会被告知有 MR）；已经在待验收、还没有 MR 的任务同样不补，验收按普通任务处理：有自己的 worktree 就提交在任务分支上，否则改动留在项目目录里。在有 GitLab 的项目里，执行者仍然不能用 `state: done` 自己关单，必须引用用户验收原话。
+- GitLab 的 `url` / `project` / `targetBranch` / `tokenEnv` 可以改；保存时归一化（去掉末尾斜杠、默认 `origin` 与 `main`、校验变量名前缀）。
+
+代码位置：`actions.js` 的 `configureProject`（校验与 `project.configured` 事件）、`worktrees.js` 的 `workspaceAt`（创建与设置共用同一套解析）与 `ensure`/`land`（按任务而不是按项目当前设置）、`store.js` 的 `project.configured` 投影、`http.js` 的 `updateThread` 路由与浮动看板的待验收按钮、`protocol.js` 的执行者提示、`personal.js` 的 `acceptTask`、`client.js` 的 `ProjectSettings`。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -206,6 +221,10 @@ artifact_publish / project_files_write
 - `package.json` 与 `plugin/package.json` 版本一致
 - `npm pack --dry-run` 包含 `plugin/lib` 下的相关文件
 
+2026-12-07（设置页可改工作副本与 GitLab）：
+
+`worktrees` 14 例中 10 过（新增 4 例全过：切到共享后老任务仍用 worktree 并在验收时提交分支、切回 worktree 只影响新任务、GitLab 开关与无 MR 验收、共享目录里开的任务不会被告知 GitLab；4 例失败是 Windows 行尾与路径引号，HEAD 逐例复现）；`gitlab` 17 例中 16 过（新增「无 MR 任务由用户验收、执行者不能自己关单」通过，合并成功的任务不再重复记一次提交；1 例 symlink 为 HEAD 同样失败）。两遍审计后 12 个核心文件合计 **157 通过 / 162**（含 `v4-native` 20/20、`protocol` 10/10、`dispatch-materials` 18/18），5 例失败全部是既有 Windows 环境问题，HEAD 逐例复现。
+
 全量逐文件矩阵（73 个测试文件各自单独起 `node --experimental-sqlite --import ./test/setup.mjs --test <file>`，超时 90s 强杀）：
 
 - 当前工作区（2026-12-04，含侧栏折叠与模型下发）：**502 通过 / 120 失败**（72 个文件摘要合计 502/622）
@@ -239,7 +258,10 @@ artifact_publish / project_files_write
    共享文件在控制面可读，原生图片和文件只在 DSH 本机会话里可读；材料工具会说明这一点，并提示由协调员在任务里用文字补充，不会静默失败。
 
 7. 容器和远程宿主里的 `latest` 不可用。  
-   这些会话的工具在控制面执行，拿不到容器内这一轮的用户消息认领；`latest` 会明确报错并要求改用消息 id。执行者本来就从 `inbox_read` 的条目拿 id，不受影响。
+    这些会话的工具在控制面执行，拿不到容器内这一轮的用户消息认领；`latest` 会明确报错并要求改用消息 id。执行者本来就从 `inbox_read` 的条目拿 id，不受影响。
+
+8. 设置里的工作副本/GitLab 改动不追溯已开的任务。
+    要换已经在跑的任务的目录只能新开任务；已经提的 MR 不会因为关闭 GitLab 而被关闭，需要到 GitLab 里自己处理。
 
 ## 7. 下次发布步骤
 
@@ -254,11 +276,11 @@ artifact_publish / project_files_write
 ```sh
 git add <files>
 git commit -m "<message>"
-git tag -a v0.1.9 -m "v0.1.9: <summary>"
+git tag -a v0.1.10 -m "v0.1.10: <summary>"
 git push fork main
-git push fork v0.1.9
-gh release create v0.1.9 -R lybxkl/DSH-projects --verify-tag --latest \
-  --title "v0.1.9" --notes "<release notes>"
+git push fork v0.1.10
+gh release create v0.1.10 -R lybxkl/DSH-projects --verify-tag --latest \
+  --title "v0.1.10" --notes "<release notes>"
 ```
 
 发布前确认：

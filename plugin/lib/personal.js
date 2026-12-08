@@ -409,8 +409,9 @@ export class PersonalMira {
   }
 
   /**
-   * Accepting merges and cannot be undone, so Mira asks first and the owner answers in this conversation:
-   * the cited confirmation must come after Mira's question and may authorize one acceptance only.
+   * Accepting is what closes a task: with an MR it also merges and cannot be undone, so Mira asks first and the owner
+   * answers in this conversation; the cited confirmation must come after Mira's question and may authorize one
+   * acceptance only.
    */
   async acceptTask({ projectId, threadId, confirmMessageId }) {
     const confirm = this.ownerWords(confirmMessageId)
@@ -420,11 +421,13 @@ export class PersonalMira {
     if (this.hub.events.some(e => e.type === 'personal.action' && e.actionKind === 'accept' && e.sourceMessageId === confirmMessageId)) throw new Error('这条确认已经用过一次了')
     const { project, thread } = this.task(projectId, threadId)
     if (thread.resolved || thread.state !== 'review_ready') throw new Error('这个任务现在不在「待验收」')
-    if (project.gitlab) {
+    if (project.gitlab && thread.gitlab) {
       if (!this.gitlab) throw new Error('GitLab 验收服务尚未就绪')
-      await this.gitlab.accept(projectId, threadId, thread.gitlab?.sha)
+      await this.gitlab.accept(projectId, threadId, thread.gitlab.sha)
     } else this.projectActions.ownerUpdateThread({ projectId, threadId, resolved: true, state: 'done' })
-    return this.recordAction({ kind: 'accept', text: `验收了「${thread.title}」${project.gitlab ? '，平台已合并' : `；没接 GitLab，${landingNote(thread)}`}`, sub: `依据你这句「${confirm.text.slice(0, 40)}」`, projectId, threadId, messageId: confirmMessageId })
+    // Say which of the three things happened: merged, committed on its branch, or left where it is.
+    const how = project.gitlab && thread.gitlab ? '，平台已合并' : project.gitlab ? `；${landingNote(thread)}` : `；没接 GitLab，${landingNote(thread)}`
+    return this.recordAction({ kind: 'accept', text: `验收了「${thread.title}」${how}`, sub: `依据你这句「${confirm.text.slice(0, 40)}」`, projectId, threadId, messageId: confirmMessageId })
   }
 
   // ------------------------------------------------------------ v4: which model each assistant runs on

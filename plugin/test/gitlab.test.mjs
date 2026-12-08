@@ -89,6 +89,8 @@ test('acceptance merges the reviewed sha before marking done; stale or dirty cod
   await env.workflow.accept(env.project.id, env.thread.id, env.thread.gitlab.sha)
   assert.equal(env.thread.state, 'done');assert.equal(env.thread.resolved, true)
   assert.equal(env.thread.gitlab.status, 'merged');assert.equal(env.model.merges, 1)
+  // Merged by GitLab: the branch commit is already the delivered one, so acceptance records no second commit.
+  assert.equal(env.thread.workspace.landed, undefined)
   const types = env.project.events.map(e => e.type)
   assert.ok(types.indexOf('mr.accept.requested') < types.indexOf('mr.merged'))
 })
@@ -265,4 +267,19 @@ test('owner HTTP acceptance without an expected SHA returns 400 and never merges
   assert.equal(response.status, 400)
   assert.match((await response.json()).error, /版本/)
   assert.equal(env.thread.state, 'review_ready');assert.equal(env.model.merges, 0)
+})
+
+test('a task that never published an MR is accepted by the owner without merging; a worker cannot close it alone', async t => {
+  const env = await setup(t)
+  // Delivery happened while no GitLab workflow was listening, so this thread has no MR of its own.
+  assert.equal(env.thread.gitlab, undefined)
+  assert.throws(() => env.actions.updateCard(env.project, workerKey(env.thread.id), { state: 'done' }), /关单|验收/)
+  const routes = new Map()
+  const dispose = registerRoutes({ connection: { fetch: { register(route) { routes.set(route.path, route);return () => {} } } } }, { store: env.store, driver: {}, actions: env.actions, gitlab: env.workflow })
+  t.after(dispose)
+  const response = await routes.get(ACTION_PATH).fetch(new Request('http://localhost' + ACTION_PATH, { method: 'POST', body: JSON.stringify({ op: 'updateThread', projectId: env.project.id, threadId: env.thread.id, resolved: true, state: 'done' }) }))
+  assert.equal(response.status, 200)
+  assert.equal(env.thread.state, 'done')
+  assert.equal(env.model.merges, 0)
+  assert.equal(env.thread.workspace.landed.status, 'committed')
 })

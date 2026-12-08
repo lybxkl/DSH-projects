@@ -221,6 +221,8 @@ export class GitLabWorkflow {
           tasks.push(this.close(project.id, thread.id)); continue
         }
         if (thread.state !== 'review_ready' || thread.resolved) continue
+        // A shared-folder task has no branch to publish or merge; only a ready worktree can go through GitLab.
+        if (thread.workspace?.status !== 'ready' || thread.workspace.type) continue
         const state = thread.gitlab
         if (state?.approvedSha && state.approvedSha === state.sha) tasks.push(this.accept(project.id, thread.id, state.approvedSha))
         else if (!state || ['publishing', 'publish_error'].includes(state.status)) tasks.push(this.publish(project.id, thread.id))
@@ -256,8 +258,11 @@ export class GitLabWorkflow {
       const project = this.store.get(event.projectId)
       if (!project.gitlab) return
       const thread = project.threads.get(event.threadId)
+      // Only a task with a ready worktree of its own publishes; a shared-folder task is accepted like any other and
+      // must not leave a failed GitLab attempt behind.
+      const publishable = event.patch?.state === 'review_ready' || (event.patch?.resolved === false && thread.state === 'review_ready')
       const task = event.patch?.resolved === true && thread.state !== 'done' ? this.close(project.id, thread.id)
-        : event.patch?.state === 'review_ready' || (event.patch?.resolved === false && thread.state === 'review_ready') ? this.publish(project.id, thread.id) : null
+        : publishable && thread.workspace?.status === 'ready' && !thread.workspace.type ? this.publish(project.id, thread.id) : null
       task?.catch(error => this.logger.warn('mira-projects: GitLab workflow', error.message))
     })
     this.recover().catch(error => this.logger.warn('mira-projects: GitLab recovery', error.message))

@@ -366,8 +366,8 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       // Lead with what did not happen: cloud-run-07 #125 read 「卡片已更新：…」 and told the owner the thread was back to work.
       if (held && args.state === 'review_ready') return `状态没改：线程还有没答的拍板，不能直接交付「待验收」，仍是「等你」——汇报时别说已交付。${rest}问题已经不成立就先 withdraw_decision（写明原因）再交付；还要答案就等用户选。${twice}`
       if (held) return `状态没改：线程还有没答的拍板，保持「等你」，不是「进行中」——汇报时别说已改回进行中。${rest}要继续做别的直接做，不用改状态；问题不成立就 withdraw_decision。${twice}`
-      // Closing without GitLab commits on the task branch and merges nothing: say which, so nobody reports a merge.
-      const landed = patch.state === 'done' && !project.gitlab ? `${landingNote(project.threads.get(key.slice(2)))}。` : ''
+      // Closing without a merge commits on the task branch and merges nothing: say which, so nobody reports a merge.
+      const landed = patch.state === 'done' && !(project.gitlab && project.threads.get(key.slice(2))?.gitlab) ? `${landingNote(project.threads.get(key.slice(2)))}。` : ''
       const card = project.threads.get(key.slice(2))
       const open = patch.state === 'review_ready' ? (card?.checklist ?? []).filter(item => !item.done) : []
       const unticked = open.length ? `「怎么算完成」勾了 ${card.checklist.length - open.length}/${card.checklist.length}，没勾的：${open.map(item => `「${item.text}」`).join('')}。做到了的现在就 update_card 传整张清单勾上；确实没做到的，在交付消息里说哪条没做到、为什么。` : ''

@@ -824,7 +824,9 @@ window.__ModuleLoader__.load({
 			const [name, setName] = useState("");
 			const [instructions, setInstructions] = useState("");
 			const [cwd, setCwd] = useState("");
-			const [isolated, setIsolated] = useState(true);
+			// Default: tasks share the project folder. A work copy per task is opt-in — it needs a Git repository and
+			// leaves an extra branch and checkout behind for every task.
+			const [isolated, setIsolated] = useState(false);
 			const [gitlabEnabled, setGitlabEnabled] = useState(false);
 			const [gitlabUrl, setGitlabUrl] = useState("");
 			const [gitlabProject, setGitlabProject] = useState("");
@@ -864,6 +866,13 @@ window.__ModuleLoader__.load({
 			const [instructions, setInstructions] = useState(project.instructions || "");
 			const [revision] = useState(project.configRevision || 0);
 			const [members, setMembers] = useState(() => project.members.filter(m => m.kind === "assistant").map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona || "", modelSelection: m.modelSelection || null, runtimeSelection: m.runtimeSelection || null })));
+			// What new tasks get; the server never retargets a task that is already open.
+			const [workspaceMode, setWorkspaceMode] = useState(project.workspace?.mode === "worktree" ? "worktree" : "shared");
+			const [gitlabEnabled, setGitlabEnabled] = useState(Boolean(project.gitlab));
+			const [gitlabUrl, setGitlabUrl] = useState(project.gitlab?.url || "");
+			const [gitlabProject, setGitlabProject] = useState(project.gitlab?.project || "");
+			const [targetBranch, setTargetBranch] = useState(project.gitlab?.targetBranch || "main");
+			const [tokenEnv, setTokenEnv] = useState(project.gitlab?.tokenEnv || "GITLAB_TOKEN");
 			const [catalog, setCatalog] = useState([]);
 			const [error, setError] = useState(null);
 			const [busy, setBusy] = useState(false);
@@ -877,7 +886,7 @@ window.__ModuleLoader__.load({
 			const models = catalog.flatMap(group => group.models.map(model => ({ value: JSON.stringify({ provider: group.id, model: model.id }), label: `${group.name || group.id} / ${model.name || model.id}` })));
 			const save = async event => {
 				event.preventDefault(); setBusy(true); setError(null);
-				try { await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members }); onClose(); }
+				try { await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members, workspaceMode, gitlab: gitlabEnabled ? { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } : null }); onClose(); }
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
 			};
@@ -912,6 +921,20 @@ window.__ModuleLoader__.load({
 						members.map((member, index) => member.role === "worker" && !isProjectExecutor(member) ? field(member, index) : null),
 						h(Btn, { quiet: true, disabled: busy || members.length >= 12, onClick: () => setMembers(list => [...list, { name: `新说明${list.length - 1}`, role: "worker", persona: "", modelSelection: null }]) }, "+ 添加做事说明"))];
 				})(),
+				h("details", { className: "mp-workers-fold mp-project-advanced" },
+					h("summary", null, "高级：工作副本与 GitLab"),
+					h("p", { className: "mp-create-note" }, "只影响之后新开的任务。已经在进行的任务保留它们现在的工作目录；已经提的合并请求不会被关闭，取消 GitLab 后验收只标记完成、不再合并。改地址、项目或目标分支只影响之后的提交与验收，已经提的 MR 仍在原来的 GitLab 上处理。"),
+					h("label", null, "新任务的工作目录", h("select", { "aria-label": "新任务的工作目录", value: workspaceMode, onChange: e => setWorkspaceMode(e.target.value) },
+						h("option", { value: "shared" }, "共用项目目录"),
+						h("option", { value: "worktree" }, "每个任务用自己的工作副本（Git 仓库）"))),
+					h("p", { className: "mp-create-note" }, project.cwd ? `项目目录：${project.cwd}（创建后不可改）` : "这个项目没有绑定目录，新任务只能共用项目目录。"),
+					h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: gitlabEnabled, disabled: !gitlabEnabled && workspaceMode !== "worktree", onChange: e => setGitlabEnabled(e.target.checked) }), "交付时在 GitLab 提合并请求，验收后合并"),
+					gitlabEnabled && workspaceMode !== "worktree" ? h("p", { className: "mp-error" }, "GitLab 交付需要独立 worktree：请选择「每个任务用自己的工作副本」，或取消勾选 GitLab。") : null,
+					gitlabEnabled ? h("div", { className: "mp-gitlab-setup" },
+						h("label", null, "GitLab 地址", h("input", { type: "url", required: true, value: gitlabUrl, onChange: e => setGitlabUrl(e.target.value), placeholder: "https://gitlab.example.com" })),
+						h("label", null, "GitLab 项目", h("input", { required: true, value: gitlabProject, onChange: e => setGitlabProject(e.target.value), placeholder: "group/project 或数字项目 id" })),
+						h("label", null, "目标分支", h("input", { required: true, value: targetBranch, onChange: e => setTargetBranch(e.target.value) })),
+						h("label", null, "服务端凭据变量名", h("input", { required: true, value: tokenEnv, onChange: e => setTokenEnv(e.target.value), spellCheck: false }))) : null),
 				error ? h("div", { className: "mp-error", role: "alert" }, error) : null,
 				revision !== (project.configRevision || 0) ? h("p", { className: "mp-error" }, "其他页面已更新设置；请关闭后重新打开。") : null,
 				h("div", { className: "mp-create-bar" }, h(Btn, { quiet: true, onClick: onClose, disabled: busy }, "关闭设置"), h("button", { className: "mp-btn mp-btn-primary", type: "submit", disabled: busy || revision !== (project.configRevision || 0) }, busy ? "保存中" : "保存项目设置")));
@@ -1075,11 +1098,12 @@ window.__ModuleLoader__.load({
 						h(Avatar, { author: assignee, project, size: "2xs", presence: presenceOf(thread.status, turn, thread.sessionId) }),
 						h("span", null, `${assignee.name}，${activityText(thread.status, thread.activity, turn) || "还没开始"}，${thread.priority}`)),
 					h(Checklist, { items: thread.checklist }),
-					project.gitlab ? h("div", { className: "mp-notice", style: { overflowWrap: "anywhere" } },
+					thread.gitlab ? h("div", { className: "mp-notice", style: { overflowWrap: "anywhere" } },
 						h("b", null, ({ publishing: "正在创建或更新 MR", ready: "MR 已就绪", publish_error: "MR 发布失败", merging: "正在合并已验收的提交", merge_error: "MR 合并失败，线程保持待验收", merged: "MR 已合并", closing: "正在关闭 MR", closed: "MR 已关闭", cancelled: "MR 发布已取消", close_error: "MR 关闭失败" })[thread.gitlab?.status] || "交付后自动创建 MR"),
 						thread.gitlab?.url ? h("div", null, h("a", { href: thread.gitlab.url, target: "_blank", rel: "noopener" }, "打开 GitLab MR"), thread.gitlab.sha ? `，${thread.gitlab.sha.slice(0, 8)}` : "") : null,
 						thread.gitlab?.error ? h("div", { className: "mp-error" }, thread.gitlab.error) : null,
-						thread.gitlab?.status === "publish_error" ? h(Btn, { disabled: acting, onClick: () => run("publishThread", { projectId: project.id, threadId: thread.id }) }, "重试发布 MR") : null) : null,
+						project.gitlab && thread.gitlab?.status === "publish_error" ? h(Btn, { disabled: acting, onClick: () => run("publishThread", { projectId: project.id, threadId: thread.id }) }, "重试发布 MR") : null) : null,
+					!project.gitlab && thread.gitlab && !["merged", "closed", "cancelled"].includes(thread.gitlab.status) ? h("div", { className: "mp-notice" }, "项目的 GitLab 交付已关闭：验收只标记完成，不再合并这次提交。") : null,
 					h(HandoffCard, { thread }),
 					h(Children, { children: thread.children }),
 					thread.generation > 1 ? h("div", { className: "mp-notice" }, `会话已重建（第 ${thread.generation} 代），助理按记录续上。`) : null,
@@ -1089,7 +1113,7 @@ window.__ModuleLoader__.load({
 					thread.resolved && thread.state !== "done"
 							? h(Btn, { onClick: () => act("updateThread", { projectId: project.id, threadId: thread.id, resolved: false }) }, "重新打开")
 							: thread.state === "review_ready"
-								? h(Btn, { strong: true, disabled: acting || (project.gitlab && !["ready", "merge_error"].includes(thread.gitlab?.status)), onClick: () => run("updateThread", { projectId: project.id, threadId: thread.id, resolved: true, state: "done", expectedSha: thread.gitlab?.sha }) }, h(Icon, { name: "check", size: 14 }), project.gitlab ? (thread.gitlab?.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过")
+								? h(Btn, { strong: true, disabled: acting || (project.gitlab && thread.gitlab && !["ready", "merge_error"].includes(thread.gitlab.status)), onClick: () => run("updateThread", { projectId: project.id, threadId: thread.id, resolved: true, state: "done", expectedSha: project.gitlab ? thread.gitlab?.sha : undefined }) }, h(Icon, { name: "check", size: 14 }), project.gitlab && thread.gitlab ? (thread.gitlab.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过")
 								: null,
 						thread.resolved ? null : h(Btn, { quiet: true, disabled: acting, onClick: () => run("updateThread", { projectId: project.id, threadId: thread.id, resolved: true }) }, "归档")), actionError ? h("div", { className: "mp-error" }, actionError) : null) : null);
 		}
@@ -2734,14 +2758,14 @@ window.__ModuleLoader__.load({
 				if (!inTask) return openTask(project.id, thread);
 				try { shell.sidebar?.openTab(CHANGES_TAB_KIND, { revealIfOpened: true }); } catch (_e) { /* the panel is not ready */ }
 			};
-			const mr = thread.gitlab, mergeReady = !project.gitlab || ["ready", "merge_error"].includes(mr?.status);
+			const mr = thread.gitlab, merge = Boolean(project.gitlab && mr), mergeReady = !merge || ["ready", "merge_error"].includes(mr.status);
 			const accept = async () => {
 				setAccepting(true); setAcceptError(null);
 				try { await act("updateThread", { projectId: project.id, threadId: thread.id, resolved: true, state: "done", expectedSha: mr?.sha }); } catch (e) { setAcceptError(e.message); } finally { setAccepting(false); }
 			};
 			const reviewAction = thread.state !== "review_ready" || thread.resolved ? null
 				: inTask || ownSession ? h("button", { type: "button", className: "mp4-btn mp4-btn-strong", onClick: showChanges }, "查看交付")
-				: h("button", { type: "button", className: "mp4-btn mp4-btn-strong", disabled: accepting || !mergeReady, onClick: accept }, project.gitlab ? (mr?.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过");
+				: h("button", { type: "button", className: "mp4-btn mp4-btn-strong", disabled: accepting || !mergeReady, onClick: accept }, merge ? (mr.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过");
 			const checkRows = checks.map((c, i) => h("div", { key: i, className: "mp4-check" + (c.done ? " mp4-check-done" : "") }, h("span", { className: "mp4-check-mark" }, c.done ? h(Icon, { name: "check", size: 14 }) : h("i", { className: "mp4-check-todo" })), h("span", null, c.text)));
 			const brief = thread.brief || summary.goal;
 			// A board of what the owner needs, in the order they read it: where it stands, why it exists, what came out, how it went.
@@ -4358,9 +4382,9 @@ window.__ModuleLoader__.load({
 			const { owner, project, thread } = useTaskOf(useRootSession(sessionId));
 			const [copied, setCopied] = useState(""), [busy, setBusy] = useState(false), [error, setError] = useState(null);
 			if (!thread) return h("div", { className: "mp4-tabpane" }, h("p", { className: "mp4-muted" }, owner ? "正在读取…" : "这个会话不是项目里的任务。"));
-			// Without GitLab, acceptance commits on the task branch (worktrees.js land); merging into the main folder stays the owner's.
-			const branchTask = !project.gitlab && thread.workspace?.branch && !thread.workspace.type;
-			const landed = !thread.gitlab && thread.state === "done" ? thread.workspace?.landed : null;
+			// Without a merge, acceptance commits on the task branch (worktrees.js land); merging into the main folder stays the owner's.
+			const branchTask = thread.workspace?.branch && !thread.workspace.type && !(project.gitlab && thread.gitlab);
+			const landed = !(project.gitlab && thread.gitlab) && thread.state === "done" ? thread.workspace?.landed : null;
 			const LANDED = { committed: "已验收，改动已提交在任务分支上，还没合入主目录", empty: "已验收，任务分支上没有改动要提交", failed: "已验收，但自动提交没成功，改动还在任务工作目录里" };
 			// Some hosts deny clipboard writes (DSH's built-in browser pane does): then select the command for ⌘C.
 			const copy = ev => {
@@ -4373,13 +4397,13 @@ window.__ModuleLoader__.load({
 			const MR = { ready: "已就绪", merged: "已合并", merge_error: "合并失败", publishing: "正在提交", publish_error: "提交失败", closed: "已关闭" };
 			const checks = thread.checklist || [], files = deliveredFiles(project, thread);
 			// The owner's own 验收通过, the same action the server takes when they say it in the conversation.
-			const canAccept = thread.state === "review_ready" && !thread.resolved, ready = !project.gitlab || ["ready", "merge_error"].includes(mr?.status);
+			const merge = Boolean(project.gitlab && mr), canAccept = thread.state === "review_ready" && !thread.resolved, ready = !merge || ["ready", "merge_error"].includes(mr.status);
 			const accept = async () => {
 				setBusy(true); setError(null);
 				try { await act("updateThread", { projectId: project.id, threadId: thread.id, resolved: true, state: "done", expectedSha: mr?.sha }); } catch (e) { setError(e.message); } finally { setBusy(false); }
 			};
-			const acceptLabel = project.gitlab ? (mr?.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过";
-			const after = mr ? "验收后合并这个提交。" : branchTask ? "验收后改动提交在任务分支上，不合入主目录。" : "";
+			const acceptLabel = merge ? (mr.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过";
+			const after = merge ? "验收后合并这个提交。" : branchTask ? "验收后改动提交在任务分支上，不合入主目录。" : "";
 			const openFiles = () => { try { shell.sidebar?.openTab("files", { revealIfOpened: true }); } catch (_e) { /* the panel is not ready */ } };
 			const workspace = h("div", { className: "mp4-meta-row" }, h("span", { className: "mp4-k" }, "工作区"), h("span", { className: "mp4-mono mp4-ell" }, thread.workspace?.branch || project.cwd || "共享目录"),
 				h("button", { type: "button", className: "mp4-link-btn mp4-files-link", onClick: openFiles }, "查看文件", h(Icon, { name: "chevron", size: 12 })));
@@ -4387,7 +4411,7 @@ window.__ModuleLoader__.load({
 				h("p", { className: "mp4-muted mp4-note" }, "交付后，交付的文件、执行者的说明和检查结果都在这里。每一轮的逐文件改动，在对话里那一轮结尾的「改动文件」卡里打开。"), workspace);
 			return h("div", { className: "mp4-tabpane" },
 				h(TaskBanner, { project, thread,
-					title: mr ? `MR ${MR[mr.status] || mr.status || ""}${mr.sha ? "，" + String(mr.sha).slice(0, 8) : ""}` : thread.state === "done" ? LANDED[landed?.status] || "已验收" : undefined,
+					title: merge ? `MR ${MR[mr.status] || mr.status || ""}${mr.sha ? "，" + String(mr.sha).slice(0, 8) : ""}` : thread.state === "done" ? LANDED[landed?.status] || "已验收" : undefined,
 					action: canAccept ? h("button", { type: "button", className: "mp4-btn mp4-btn-strong", disabled: busy || !ready, onClick: accept }, h(Icon, { name: "check", size: 14 }), busy ? "正在验收…" : acceptLabel) : null }),
 				error ? h("p", { className: "mp4-err" }, error) : null,
 				canAccept && after ? h("p", { className: "mp4-muted mp4-note" }, after) : null,

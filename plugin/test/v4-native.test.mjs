@@ -93,7 +93,7 @@ test('accepting through Mira needs the owner\'s confirmation after Mira asked, o
   // A project without a task worktree has no branch to commit on; worktrees.test.mjs covers the committed case.
   assert.match(f.personal.snapshot().actions.at(-1).text, /没接 GitLab，改动直接在项目目录里，平台没提交也没合并/)
   assert.doesNotMatch(hubRolePrompt(f.hubStore.get(HUB_ID)), /验收会合并到主分支/)
-  assert.match(hubRolePrompt(f.hubStore.get(HUB_ID)), /没接 GitLab 的项目验收时平台把改动提交在任务分支上，不合并/)
+  assert.match(hubRolePrompt(f.hubStore.get(HUB_ID)), /没有合并请求的，平台把改动提交在任务分支上，不合并/)
 })
 
 test('Mira reads a project event with what its task is now, so a finished task is never reported as still waiting', async t => {

@@ -249,7 +249,7 @@ export function createHubTools({ defineTool, hubStore, hubDriver, hubActions, pr
   add({ name: 'hub_task_archive', description: '用户在个人对话里明确要你把某个任务收掉（归档、删掉、不要了）时调用：任务从列表里拿走，记录保留，项目页里能找回。任务没有单独的「删除」，归档就是删。只归档他点到的任务。',
     parameters: { project_id: { type: 'string', required: true }, thread_id: { type: 'string', required: true }, user_message_id: OWNER }, output: STRING_OUT,
     async execute(args, exec) { caller(exec); return done(exec, personal.archiveTask({ projectId: args.project_id, threadId: args.thread_id }, { messageId: args.user_message_id ?? '' })) } })
-  add({ name: 'hub_task_accept', description: '验收一个「待验收」的任务（接 GitLab 的项目会合并，收不回；没接的把改动提交在任务分支上，不合并）。必须先向用户说明改了什么（接 GitLab 的再说明合并后收不回），请他回「确认」（他在你会话里直接打字时用文字说，别的页面来的用 hub_reply）；他确认之后才调用，并引用他确认的那条消息。',
+  add({ name: 'hub_task_accept', description: '验收一个「待验收」的任务（这次交付有合并请求的会在 GitLab 合并，收不回；没有合并请求的把改动提交在任务分支上，不合并）。必须先向用户说明改了什么（有合并请求的再说明合并后收不回），请他回「确认」（他在你会话里直接打字时用文字说，别的页面来的用 hub_reply）；他确认之后才调用，并引用他确认的那条消息。',
     parameters: { project_id: { type: 'string', required: true }, thread_id: { type: 'string', required: true }, confirm_message_id: { type: 'string', required: true, description: '用户在你提问之后回复确认的那条消息 id；他直接在你会话里打字回的确认，填 latest' } }, output: STRING_OUT,
     async execute(args, exec) { caller(exec); return done(exec, await personal.acceptTask({ projectId: args.project_id, threadId: args.thread_id, confirmMessageId: args.confirm_message_id })) } })
   add({ name: 'hub_models', description: '查 DSH 已接入的模型（groups，按服务商），以及你自己和各项目每个助理配置的模型（configured，null 表示跟随默认）和最近一次请求实际用的模型（running）。configured 和 running 不同，说明刚换过、它还没再跑：它已开着的会话（包括进行中的任务）下一步就用 configured，不用开新任务或新会话。用户问谁在用什么模型、或要换模型前先查。', parameters: {}, output: STRING_OUT,

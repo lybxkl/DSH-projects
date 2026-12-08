@@ -438,6 +438,8 @@ export class ProjectStore {
           note: event.note ?? '',
           assignee: event.assignee,
           repository: event.repository ?? null, repositoryBound: event.repositoryBound === true,
+          // The working copy this task was opened under; null on records that predate it (they follow the project).
+          workspacePlan: event.workspacePlan ?? null,
           priority: event.priority ?? 'P2',
           state: 'working',
           summary: '',
@@ -533,6 +535,9 @@ export class ProjectStore {
         project.instructions = event.instructions
         project.members = currentNames(event.members, project.hub === true)
         project.configRevision = event.seq
+        // New tasks follow these settings; a task already opened keeps the working copy it was given.
+        if (event.workspace) project.workspace = event.workspace
+        if (event.gitlab !== undefined) project.gitlab = event.gitlab
         for (const binding of project.sessions.values()) {
           if (project.members.find(m => m.id === binding.assignee)?.active === false) this.sessionIndex.delete(binding.sessionId)
         }

@@ -384,7 +384,7 @@ function dock(store, driver, hubStore, deviceExecutions) {
       waiting.push({ projectId: p.id, projectName: p.name, id: d.id, threadId: d.threadId, threadTitle: p.threads.get(d.threadId)?.title ?? '', question: d.question, options: d.options, recommended: d.recommended, at: d.at })
     }
     for (const t of p.threads.values()) {
-      if (!t.resolved && t.state === 'review_ready') review.push({ projectId: p.id, projectName: p.name, id: t.id, title: t.title, summary: t.summary, assigneeName: p.members.find(m => m.id === t.assignee)?.name ?? t.assignee, updatedAt: t.updatedAt, gitlab: t.gitlab ?? null, usesGitlab: Boolean(p.gitlab) })
+      if (!t.resolved && t.state === 'review_ready') review.push({ projectId: p.id, projectName: p.name, id: t.id, title: t.title, summary: t.summary, assigneeName: p.members.find(m => m.id === t.assignee)?.name ?? t.assignee, updatedAt: t.updatedAt, gitlab: t.gitlab ?? null, usesGitlab: Boolean(p.gitlab && t.gitlab) })
       const key = workerKey(t.id)
       const experience = taskExperience(t, { status: driver.status(p.id, key), children: sessionHistory(p, key).flatMap(s => executionChildren(driver, s.id)), devices: deviceExecutions.get(p.id + '|' + key) }, p.decisions)
       if (experience.execution.active) working.push({ projectId: p.id, projectName: p.name, threadId: t.id, title: t.title, who: p.members.find(m => m.id === t.assignee)?.name ?? t.assignee, activity: p.activity.get(key) ?? null, execution: experience.execution })
@@ -815,7 +815,9 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           }
           case 'answerDecision': return json(actions.answerDecision(body))
           case 'updateThread': {
-            if (body.state === 'done' && store.get(body.projectId).gitlab) {
+            const project = store.get(body.projectId), thread = project?.threads.get(body.threadId)
+            // Merge only the task that has an MR of its own; other acceptances take the ordinary path.
+            if (body.state === 'done' && project?.gitlab && thread?.gitlab) {
               if (!gitlab) throw new Error('GitLab 服务尚未就绪')
               return json(await gitlab.accept(body.projectId, body.threadId, body.expectedSha))
             }

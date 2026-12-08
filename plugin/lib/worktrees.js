@@ -52,6 +52,19 @@ export function repositoryAt(directory) {
   return { root: realpathSync(root), subdirectory, baseCommit }
 }
 
+/**
+ * What a project gives each new task: the folder everyone shares, or a worktree of its Git repository. A Git folder
+ * without commits falls back to shared and says why, so the owner can see it in the setting instead of at task open.
+ */
+export function workspaceAt(folder, mode) {
+  if (!['auto', 'shared', 'worktree'].includes(mode)) throw new Error('workspaceMode 只能是 auto、shared 或 worktree')
+  const repository = folder && mode !== 'shared' ? repositoryAt(folder) : null
+  if (mode === 'worktree' && (!repository || repository.unavailable)) throw new Error(repository?.unavailable ?? '独立工作目录需要一个已有提交的 Git 仓库')
+  return repository?.root
+    ? { mode: 'worktree', repository: repository.root, subdirectory: repository.subdirectory }
+    : { mode: 'shared', ...(repository?.unavailable ? { reason: repository.unavailable } : {}) }
+}
+
 function commonDirectory(directory) {
   return realpathSync(resolve(directory, git(directory, 'rev-parse', '--git-common-dir')))
 }
@@ -86,14 +99,19 @@ export class ThreadWorkspaces {
   constructor(store) { this.store = store }
 
   /**
-   * The owner accepted a task in a project without GitLab: commit what its worktree holds on the task's own branch.
+   * The owner accepted a task whose change is not merged by GitLab (no GitLab, or no MR of its own): commit what its
+   * worktree holds on the task's own branch.
    * Dogfood 2026-11-07: every accepted task left its change uncommitted, and the executor waited to be asked. Only
    * that branch moves; the owner's checkout and branches are never touched. Hooks are skipped: this is the platform's
    * commit on its own branch, the server cannot wait on a long hook, and the owner's own merge and push still run theirs.
    */
   land(project, thread) {
     const ws = thread.workspace
-    if (project.gitlab || project.workspace?.mode !== 'worktree' || ws?.status !== 'ready' || ws.type || ws.landed) return null
+    // Keyed on this task, not on the project as it is configured now: a task opened while the project handed out
+    // worktrees still commits its own branch on acceptance after the project switches back to a shared folder, and a
+    // task without an MR of its own still gets its change committed when the project has GitLab. A task that does have
+    // an MR was merged by GitLab; its branch already holds that commit.
+    if ((project.gitlab && thread.gitlab) || !ws || ws.status !== 'ready' || ws.type || ws.landed) return null
     let landed
     try {
       if (git(ws.path, 'symbolic-ref', '--short', 'HEAD') !== ws.branch) throw new Error('任务工作目录不在任务分支上')
@@ -125,14 +143,20 @@ export class ThreadWorkspaces {
       // A failed or interrupted setup keeps its original branch and base commit.
       return { path: prior.path, cwd: prior.cwd, branch: prior.branch, baseCommit: prior.baseCommit, repository: prior.repository }
     }
-    const config = project.workspace
+    // The task keeps the plan it was opened with, even after the project switches its working copy.
+    const config = thread.workspacePlan ?? project.workspace
+    if (config?.mode !== 'worktree' || !config.repository) throw new Error('这个任务共用项目目录，没有独立工作目录')
     const path = join(this.store.root, project.id, 'worktrees', thread.id)
     return { path, cwd: join(path, config.subdirectory || ''), branch: `codex/mira/${project.id}/${thread.id}`,
       baseCommit: git(config.repository, 'rev-parse', '--verify', 'HEAD'), repository: config.repository }
   }
 
   ensure(project, thread) {
-    if (project.workspace?.mode !== 'worktree') return project.cwd
+    // The project decides what a task gets when it is opened: a task opened while the folder was shared keeps sharing
+    // it, and a task opened for a worktree keeps that plan (allocated on first use) after the project switches. A
+    // checkout already given to the task is kept either way, and still lands its branch on acceptance.
+    const config = thread.workspacePlan ?? project.workspace
+    if (config?.mode !== 'worktree' && !thread.workspace?.path) return project.cwd
     const plan = this.plan(project, thread)
     const wasReady = thread.workspace?.status === 'ready'
     const restoring = !existsSync(plan.path)

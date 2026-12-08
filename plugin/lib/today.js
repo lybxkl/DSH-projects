@@ -97,7 +97,7 @@ function threadRow(project, t) {
     id: t.id, title: t.title, state: t.state, stateLabel: STATE_LABEL[t.state] ?? t.state, summary: t.summary,
     assigneeName: project.members.find(m => m.id === t.assignee)?.name ?? t.assignee,
     checklist: { done, total: t.checklist.length }, updatedAt: t.updatedAt,
-    gitlab: t.gitlab ?? null, usesGitlab: Boolean(project.gitlab),
+    gitlab: t.gitlab ?? null, usesGitlab: Boolean(project.gitlab && t.gitlab),
   }
 }
 
