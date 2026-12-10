@@ -1,17 +1,18 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-08
+更新时间：2026-12-10
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.10`
+- 当前版本：`0.1.11`
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.10` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.10`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.10
+- 最新提交：`v0.1.11` 的发布提交（见下面的 tag）
+- 最新 tag：`v0.1.11`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.11
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
 - 安装入口：`github:lybxkl/DSH-projects`
+- v0.1.11 内容：项目设置、任务右栏与助理详情可选思考强度；个人助理「助理与模型」页可一键统一所有 DSH 助理的模型与强度，外部执行器跳过，可选清进行中任务自己的模型；修正旧配置换模型、外部执行器旧模型阻塞保存、失效强度无法清除、任务无法清回跟随执行者等问题，并让配置在每个 `agent/pre-step` 从下一步生效
 - v0.1.10 内容：项目设置「高级」可改工作副本与 GitLab（只影响之后新开的任务，按任务固定工作副本计划；合并只认本任务的 MR，关闭 GitLab 后验收不再合并）；执行者提示、浮动看板与 Mira 验收说明同步
 - v0.1.9 内容：侧栏折叠不活跃项目（含待处理汇总与当前项目保留）、成员/任务模型真正落到会话（会话内手动选择不被改回）
 
@@ -129,6 +130,24 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 
 代码位置：`actions.js` 的 `configureProject`（校验与 `project.configured` 事件）、`worktrees.js` 的 `workspaceAt`（创建与设置共用同一套解析）与 `ensure`/`land`（按任务而不是按项目当前设置）、`store.js` 的 `project.configured` 投影、`http.js` 的 `updateThread` 路由与浮动看板的待验收按钮、`protocol.js` 的执行者提示、`personal.js` 的 `acceptTask`、`client.js` 的 `ProjectSettings`。
 
+### 2.8 模型选择带思考强度，个人助理页可以一键统一
+
+以前成员、任务和个人助理只记 `{provider, model}`，思考强度固定跟随会话或模型默认；套餐或额度变化时要逐个助理改模型。现在三处都能选强度，个人助理的「助理与模型」页顶部还可以一次把个人助理和所有项目的助理设成同一个模型与强度。
+
+规则：
+
+- `modelSelection = { provider, model, reasoningEffort? }`。`reasoningEffort` 是模型目录 `reasoning.efforts[].id`；显式 `null` 表示「模型默认」，和旧配置里没有这个字段不同：旧配置继续沿用会话当前强度（`driver.js` 的 `applyConfiguredModel`），显式 null 会真正把会话切回模型默认。空字符串 `''` 在成员归一化和动作入口都按 `null` 存，页面上清空下拉不会留下第三种写法。
+- 强度必须属于所选模型；不在列表里会报「没有…这一档思考强度；可选：…」。项目设置保存、任务选择、单助理设置、一键统一都走同一套 `pickModel` 校验。旧配置换模型时，如果目录已经加载，会话原来继承的强度只在新模型也提供同 id 时才带过去；否则用新模型的默认，避免下一步被 DSH 拒绝。
+- 界面：项目设置的成员行、任务右栏「执行」、助理详情各有一个「思考强度」下拉，第一项「模型默认」；换模型会把强度重置为模型默认，避免把旧模型的强度带过去。模型目录里已经没有的旧强度仍会显示为「…（已不在列表）」，并且下拉保持可用，可以选回「模型默认」——否则项目设置会永远保存不了。
+- 外部执行器（Claude Code / Codex）的模型归它自己：项目设置、助理详情禁用模型与强度控件并说明；`personal.setModel` / `hub_set_model` 直接拒绝；`configureProject` 不校验外部执行器留下的旧模型（否则一个已经失效的旧模型会阻塞整个项目设置）；一键统一跳过并计数。
+- 任务自己的模型选择可以清掉：任务右栏模型下拉在任务有自己选择时提供「跟随执行者」，服务端写 `thread.modelSelection: null`。任务自己的选择优先于成员；清掉后回到成员。
+- 一键统一：`personal.setAllModels` / `hub_set_all_models` / 页面 `setAllModels`。覆盖个人助理 + 每个项目所有启用的助理；跳过外部执行器并在结果里列出；可选 `includeTasks` 把进行中任务自己的模型清回跟随执行者（已完成/已归档不动）。结果含更新、未变、跳过、失败；部分项目日志写失败时继续改其它项目并回报失败，`ok` 为 false。页面确认只统计 DSH 助理（外部执行器另计并说明会跳过）；结果有失败时显示「部分完成」。
+- 批量写入的 `member.model` / `thread.model` 事件带调用来源：Mira 的工具写 `by: assistant` 和 `sourceMessageId`，页面写 `by: human`。
+- 之后新建的**执行者**继承项目助理的模型与强度，避免套餐切换后新任务落回 DSH 旧默认；之后新建的**项目**不会自动继承，页面上再点一次即可（界面有说明）。
+- 服务端不改 `project.configRevision`，所以已开的会话不被重建；`agent/inbox/inserted`、`agent/created` 和每个 `agent/pre-step` 都会在需要时把配置写到 Session，因此改动从下一步生效（同一轮的工具后续步骤也算），不必等下一次唤醒。旧的 `model.applied` 记录如果带着当时继承的强度，按 provider/model 路由识别，不会被误当成新指令去覆盖用户在会话里改的模型。
+
+代码位置：`members.js` 的 `normalizeMembers`/`pickModel`/`sameModelSelection`/`selectionLabel`；`actions.js` 的 `setTaskModel`/`configureProject`/`executorOf`；`driver.js` 的 `applyConfiguredModel`/`watchModel`；`index.js` 的 `agent/pre-step` 应用；`personal.js` 的 `models`/`setModel`/`setAllModels`；`http.js` 的 `setTaskModel`/`setModel`/`setAllModels` 路由与 `taskModel`；`hub-tools.js` 的 `hub_set_model`/`hub_set_all_models`；`client.js` 的 `ProjectSettings`、`TaskRunner`、`AgentDetail`、`AgentModels` 与 `modelEfforts`/`effortTag`/`samePick`。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -224,6 +243,10 @@ artifact_publish / project_files_write
 2026-12-07（设置页可改工作副本与 GitLab）：
 
 `worktrees` 14 例中 10 过（新增 4 例全过：切到共享后老任务仍用 worktree 并在验收时提交分支、切回 worktree 只影响新任务、GitLab 开关与无 MR 验收、共享目录里开的任务不会被告知 GitLab；4 例失败是 Windows 行尾与路径引号，HEAD 逐例复现）；`gitlab` 17 例中 16 过（新增「无 MR 任务由用户验收、执行者不能自己关单」通过，合并成功的任务不再重复记一次提交；1 例 symlink 为 HEAD 同样失败）。两遍审计后 12 个核心文件合计 **157 通过 / 162**（含 `v4-native` 20/20、`protocol` 10/10、`dispatch-materials` 18/18），5 例失败全部是既有 Windows 环境问题，HEAD 逐例复现。
+
+2026-12-10（思考强度与一键统一）：
+
+`task-model` 19/19、`members` 9/9、`model-effort` 5/5、`v4-native` 20/20，四个模型相关文件合计 **53/53**；审计前相关 8 个文件为 **81/81**。核心 19 个文件此前的基线是 **200 通过 / 222**，22 例失败与 HEAD 同类：`hub` 的 computer context 1 例（HEAD 工作树复现）、`personal`/`personal-index` 的 FTS 与 EPERM、`task-runner` 缺 Claude Code、`workers-view` 的 fsync EPERM；本轮只改模型链路并新增/调整模型用例，未重跑全量（`connectors` 在本机跑完用例后进程不退出）。`npm run test:package` 通过。
 
 全量逐文件矩阵（73 个测试文件各自单独起 `node --experimental-sqlite --import ./test/setup.mjs --test <file>`，超时 90s 强杀）：
 

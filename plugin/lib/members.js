@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto'
 
 const FIELDS = new Set(['id', 'name', 'role', 'persona', 'modelSelection', 'runtimeSelection'])
 const RESERVED = new Set(['owner', '我', '用户', 'user'])
+/** Provider, model and effort ids share one conservative shape; anything else is refused, never guessed. */
+const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_./:@+-]{0,159}$/
 
 export function normalizeMembers(input, previous) {
   // v4: executors are added per task, so a project may have none yet.
@@ -24,9 +26,20 @@ export function normalizeMembers(input, previous) {
     let modelSelection = null
     if (raw.modelSelection !== null && raw.modelSelection !== undefined) {
       const value = raw.modelSelection
-      if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'model'].includes(k))) throw new Error('模型配置只接受 provider 和 model')
-      for (const key of ['provider', 'model']) if (typeof value[key] !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@+-]{0,159}$/.test(value[key])) throw new Error('模型配置需要有效的 provider 和 model')
-      modelSelection = { provider: value.provider, model: value.model }
+      if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'model', 'reasoningEffort'].includes(k))) throw new Error('模型配置只接受 provider、model 和 reasoningEffort')
+      for (const key of ['provider', 'model']) if (typeof value[key] !== 'string' || !MODEL_ID.test(value[key])) throw new Error('模型配置需要有效的 provider 和 model')
+      // An effort is a catalog id or null: null says "the model's own default" out loud, which is different from an
+      // old selection that never named one (that one keeps whatever effort the conversation already runs with).
+      let effort
+      const hasEffort = Object.prototype.hasOwnProperty.call(value, 'reasoningEffort')
+      if (hasEffort) {
+        const named = value.reasoningEffort
+        // '' is accepted as the model default too: the action paths already read it that way, and a page that
+        // clears a select can send it. It is stored as null so every reader sees one spelling.
+        if (named !== null && named !== '' && (typeof named !== 'string' || !MODEL_ID.test(named))) throw new Error('思考强度需要是模型目录里的 id，或 null（模型默认）')
+        effort = named === '' ? null : named
+      }
+      modelSelection = { provider: value.provider, model: value.model, ...(hasEffort ? { reasoningEffort: effort } : {}) }
     }
     let runtimeSelection = null
     if (raw.runtimeSelection !== null && raw.runtimeSelection !== undefined) {
@@ -59,13 +72,26 @@ export function findAssistant(project, ref) {
  * A model DSH offers, from its model catalog: `default` (or nothing) follows DSH's default; otherwise a model id,
  * with the provider when more than one provider offers that id. Anything else is refused, never guessed.
  */
-export function pickModel(catalog, { provider, model }) {
+export function pickModel(catalog, { provider, model, reasoningEffort } = {}) {
   const wanted = typeof model === 'string' ? model.trim() : ''
   if (wanted === '' || wanted === 'default') return null
   const groups = (catalog?.groups ?? []).filter(g => (!provider || g.id === provider) && g.models.some(m => m.id === wanted))
   if (groups.length === 0) throw new Error(`模型不可用：${provider ? provider + '/' : ''}${wanted}；只能从 DSH 已接入的模型里选`)
   if (groups.length > 1) throw new Error(`${wanted} 在多个服务商下都有，请写明 provider：${groups.map(g => g.id).join('、')}`)
-  return { provider: groups[0].id, model: wanted }
+  const group = groups[0], entry = group.models.find(m => m.id === wanted)
+  // undefined leaves the key out (an old caller that never named an effort); null says "model default" explicitly.
+  const hasEffort = reasoningEffort !== undefined
+  let effort = null
+  if (hasEffort && reasoningEffort !== null && reasoningEffort !== '') {
+    if (typeof reasoningEffort !== 'string') throw new Error('思考强度需要是模型目录里的 id，或 null（模型默认）')
+    const efforts = entry.reasoning?.efforts ?? []
+    if (!efforts.some(e => e.id === reasoningEffort)) {
+      const choices = efforts.map(e => e.name || e.id).join('、')
+      throw new Error(choices ? `模型 ${wanted} 没有「${reasoningEffort}」这一档思考强度；可选：${choices}` : `模型 ${wanted} 不支持设置思考强度`)
+    }
+    effort = reasoningEffort
+  }
+  return { provider: group.id, model: wanted, ...(hasEffort ? { reasoningEffort: effort } : {}) }
 }
 
 /** A model's display name from the catalog, falling back to its ids. */
@@ -74,4 +100,30 @@ export function modelLabel(catalog, selection) {
   const group = (catalog?.groups ?? []).find(g => g.id === selection.provider)
   const model = group?.models.find(m => m.id === selection.model)
   return model ? (model.name || model.id) : `${selection.provider}/${selection.model}`
+}
+
+/** The effort a selection names, as people read it; empty when it names none (model default or an old selection). */
+export function effortLabel(catalog, selection) {
+  if (!selection?.reasoningEffort) return ''
+  const model = (catalog?.groups ?? []).find(g => g.id === selection.provider)?.models.find(m => m.id === selection.model)
+  const effort = (model?.reasoning?.efforts ?? []).find(e => e.id === selection.reasoningEffort)
+  return effort ? (effort.name || effort.id) : selection.reasoningEffort
+}
+
+/**
+ * Whether two stored selections are the same instruction. An absent effort and an explicit null are different: the
+ * first keeps the effort a conversation already runs with, the second asks for the model's own default.
+ */
+export function sameModelSelection(a, b) {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.provider !== b.provider || a.model !== b.model) return false
+  const left = Object.prototype.hasOwnProperty.call(a, 'reasoningEffort'), right = Object.prototype.hasOwnProperty.call(b, 'reasoningEffort')
+  return left === right && (left ? (a.reasoningEffort ?? null) === (b.reasoningEffort ?? null) : true)
+}
+
+/** "V4-Pro（高强度）" for messages and rows that must say both. */
+export function selectionLabel(catalog, selection) {
+  const effort = effortLabel(catalog, selection)
+  return effort ? `${modelLabel(catalog, selection)}（${effort}）` : modelLabel(catalog, selection)
 }

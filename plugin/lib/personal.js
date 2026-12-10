@@ -6,8 +6,9 @@ import { HUB_ID } from './hub.js'
 import { MIRA, STARTER_MEMBERS } from './store.js'
 import { STATE_LABEL } from './protocol.js'
 import { PersonalSearchIndex, searchText } from './personal-search-index.js'
-import { findAssistant, modelLabel, pickModel } from './members.js'
+import { findAssistant, pickModel, sameModelSelection, selectionLabel } from './members.js'
 import { landingNote } from './worktrees.js'
+import { RUNTIME_LABELS } from './external-runtime.js'
 import { feishuConversations, own as ownWords, speakerOf } from './followups.js'
 
 const required = (value, name, limit = 20000) => {
@@ -436,10 +437,11 @@ export class PersonalMira {
   async models(catalog) {
     catalog ??= await this.projectActions.driver.modelCatalog()
     const row = (project, member, driver, projectId) => ({ projectId, projectName: projectId ? project.name : null, member: member.id, name: member.name, role: member.role,
-      configured: member.modelSelection ?? null, running: driver.memberModel(project, member.id) })
+      configured: member.modelSelection ?? null, running: driver.memberModel(project, member.id), runtime: member.runtimeSelection?.provider ?? 'dsh' })
     return {
       default: catalog.default ?? null,
-      groups: (catalog.groups ?? []).map(g => ({ id: g.id, name: g.name ?? g.id, models: g.models.map(m => ({ id: m.id, name: m.name ?? m.id })) })),
+      // The efforts travel with each model so a page (or Mira) can offer them without another request.
+      groups: (catalog.groups ?? []).map(g => ({ id: g.id, name: g.name ?? g.id, models: g.models.map(m => ({ id: m.id, name: m.name ?? m.id, ...(m.reasoning ? { reasoning: m.reasoning } : {}) })) })),
       agents: [row(this.hub, this.hub.members.find(m => m.id === MIRA), this.driver, null),
         ...[...this.projects.projects.values()].filter(p => !p.hub).flatMap(p => p.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => row(p, m, this.projectActions.driver, p.id)))],
       // The owner's model strategy in their own words: '' for the personal assistant, then each project by id.
@@ -451,22 +453,81 @@ export class PersonalMira {
    * Point one assistant at a model DSH offers, or back to DSH's default; no project means Mira herself. Running sessions
    * switch on their next step. From Mira's tool it cites the owner's own words and shows as 「已执行」; from the page it is the owner's own act.
    */
-  async setModel({ projectId, member: ref, provider, model }, { messageId } = {}) {
+  async setModel({ projectId, member: ref, provider, model, reasoningEffort }, { messageId } = {}) {
     if (messageId !== undefined) messageId = this.ownerWords(messageId).id
     if (!projectId && ref && String(ref).trim().toLowerCase() !== MIRA) throw new Error('改项目里助理的模型要给 project_id；不给 project_id 只改你自己')
     const project = projectId ? this.projects.projects.get(projectId) : this.hub
     if (!project || (projectId && project.hub)) throw new Error('没有这个项目')
     const member = projectId ? findAssistant(project, ref) : project.members.find(m => m.id === MIRA)
+    if (!member) throw new Error('个人助理还没有建立，无法设置模型')
+    const runner = member.runtimeSelection?.provider ?? 'dsh'
+    if (runner !== 'dsh') throw new Error(`${member.name} 由 ${RUNTIME_LABELS[runner] ?? runner} 执行，模型由它自己配置；要换模型先把执行方式改回 DSH`)
     const catalog = await this.projectActions.driver.modelCatalog()
-    const selection = pickModel(catalog, { provider, model })
-    const label = modelLabel(catalog, selection), who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
+    // The action always states an effort: null means "the model's own default". An omitted effort gets that
+    // default too, never a stale effort carried over from the previous model.
+    const selection = pickModel(catalog, { provider, model, reasoningEffort: reasoningEffort ?? null })
+    const label = selectionLabel(catalog, selection), who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
     const current = member.modelSelection ?? null
-    if (current?.provider === selection?.provider && current?.model === selection?.model) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
+    if (sameModelSelection(current, selection)) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
     ;(projectId ? this.projects : this.hubStore).append(project.id, { type: 'member.model', memberId: member.id, modelSelection: selection,
       by: messageId !== undefined ? { kind: 'assistant', id: MIRA } : { kind: 'human', id: 'owner' }, ...(messageId !== undefined ? { sourceMessageId: messageId } : {}) })
     if (messageId === undefined) return { ok: true, memberId: member.id, modelSelection: selection }
     return { ...this.recordAction({ kind: 'model', text: projectId ? `把${who}换成了 ${label}` : `把我自己的模型换成了 ${label}`, sub: '下一步起生效，不换会话；正在跑的这一步会先跑完', projectId: projectId ?? null, messageId }),
       effect: `${who}已开着的会话（包括进行中的任务）下一步就用 ${label}，不需要新任务或新会话；正在跑的这一步先跑完。` }
+  }
+
+  /**
+   * One switch for every assistant the owner can see: the personal assistant and every active assistant of every
+   * project. Used when a plan or a quota changes and they want everything on one model, at one effort. A member run by
+   * Claude Code or Codex is left alone (its model belongs to that tool) and reported as skipped. With includeTasks, a
+   * task that had its own model pick goes back to following its executor; finished tasks are left as records.
+   */
+  async setAllModels({ provider, model, reasoningEffort, includeTasks = false, messageId } = {}) {
+    if (messageId !== undefined) messageId = this.ownerWords(messageId).id
+    const catalog = await this.projectActions.driver.modelCatalog()
+    const selection = pickModel(catalog, { provider, model, reasoningEffort: reasoningEffort ?? null })
+    if (selection === null) throw new Error('要选一个模型')
+    const mira = this.hub.members.find(m => m.id === MIRA)
+    const targets = mira ? [{ store: this.hubStore, project: this.hub, member: mira }] : []
+    for (const project of this.projects.projects.values()) {
+      if (project.hub) continue
+      for (const member of project.members) if (member.kind === 'assistant' && member.active !== false) targets.push({ store: this.projects, project, member })
+    }
+    const skipped = [], failed = []
+    const by = messageId !== undefined ? { kind: 'assistant', id: MIRA } : { kind: 'human', id: 'owner' }
+    const source = messageId !== undefined ? { sourceMessageId: messageId } : {}
+    let updated = 0, unchanged = 0
+    for (const { store, project, member } of targets) {
+      const runner = member.runtimeSelection?.provider ?? 'dsh'
+      if (runner !== 'dsh') { skipped.push({ projectId: project.id === HUB_ID ? null : project.id, projectName: project.hub ? null : project.name, member: member.id, name: member.name, reason: `由 ${RUNTIME_LABELS[runner] ?? runner} 执行，模型由它自己配置` });continue }
+      if (sameModelSelection(member.modelSelection ?? null, selection)) { unchanged += 1;continue }
+      try {
+        store.append(project.id, { type: 'member.model', memberId: member.id, modelSelection: selection, by, ...source })
+        updated += 1
+      } catch (error) { failed.push({ projectId: project.hub ? null : project.id, projectName: project.hub ? null : project.name, member: member.id, name: member.name, error: String(error?.message ?? error) }) }
+    }
+    let cleared = 0
+    if (includeTasks) {
+      for (const project of this.projects.projects.values()) {
+        if (project.hub) continue
+        for (const thread of project.threads.values()) {
+          if (!thread.modelSelection || thread.resolved || thread.state === 'done') continue
+          try {
+            this.projects.append(project.id, { type: 'thread.model', threadId: thread.id, modelSelection: null, by, ...source })
+            cleared += 1
+          } catch (error) { failed.push({ projectId: project.id, projectName: project.name, threadId: thread.id, name: thread.title, error: String(error?.message ?? error) }) }
+        }
+      }
+    }
+    const result = { ok: failed.length === 0, selection, label: selectionLabel(catalog, selection),
+      assistants: { total: targets.length, updated, unchanged, skipped, failed: failed.filter(f => !f.threadId) },
+      tasks: { cleared, failed: failed.filter(f => f.threadId) } }
+    if (messageId === undefined) return result
+    const text = failed.length ? `有 ${failed.length} 个没能改过来` : updated ? `把所有助理换成了 ${result.label}` : cleared ? '把任务里单独选的模型清回了跟随执行者'
+      : targets.length === 0 ? '没有可改的助理' : skipped.length === targets.length ? '所有助理都由外部执行器运行，模型由它们自己配置，没有可改的' : `所有助理已经是 ${result.label}`
+    const sub = [updated ? `更新 ${updated} 个` : null, unchanged ? `${unchanged} 个本来就是这个` : null, skipped.length ? `跳过 ${skipped.length} 个外部执行器` : null,
+      cleared ? `清掉 ${cleared} 个任务自己的模型` : null, failed.length ? `${failed.length} 个失败` : null].filter(Boolean).join('，')
+    return { ...result, ...this.recordAction({ kind: 'model', text, sub, messageId }), ok: result.ok }
   }
 
   /**

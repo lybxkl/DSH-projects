@@ -219,6 +219,9 @@ export function apply(ctx, config = {}) {
   // DSH removes then re-inserts a message when it is steered or edited; only a removal that nothing follows is a delete.
   const removedLater = new Map()
   ctx.on('agent/pre-step', (payload, next) => {
+    // A model setting changed while a turn is running reaches its next step, not only its next message.
+    driver.applyConfiguredModel(payload.agent)
+    hub?.driver.applyConfiguredModel(payload.agent)
     const at = passedOn.get(payload.agent)
     if (at === undefined) return next()
     passedOn.delete(payload.agent)

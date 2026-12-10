@@ -1,6 +1,6 @@
 {
   "name": "dsh-mira-projects",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "DSH-projects: a context layer for DeepSeek Harness. Projects, tasks, one decisions board and a personal assistant, so every agent gets exactly the context it needs.",
   "repository": {
     "type": "git",

@@ -87,7 +87,7 @@ function taskModel(driver, project, thread) {
   const session = project.sessions.get(workerKey(thread.id))
   if (session === undefined || (session.runtime ?? 'dsh') !== 'dsh') return null
   const seen = driver.modelOf?.(session.sessionId)
-  return seen?.source === 'session' ? { provider: seen.provider, model: seen.model } : null
+  return seen?.source === 'session' ? { provider: seen.provider, model: seen.model, ...(seen.reasoningEffort ? { reasoningEffort: seen.reasoningEffort } : {}) } : null
 }
 
 function card(project, thread, driver, deviceExecutions) {
@@ -753,7 +753,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'nativePreview': return json(await actions.nativePreview(body))
           case 'revealFile': return json(await actions.revealFile(body))
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
-          case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model }))
+          case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'releaseTask': return json(actions.releaseTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'personalPost': return json(personalOnly().post(body))
@@ -761,7 +761,8 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'personalHandoff': return json(personalOnly().handoff(body))
           // v4: Mira's conversation is her own DSH Session; opening it makes one when needed.
           case 'openMiraChat': personalOnly(); return json({ sessionId: await hub.driver.openChat(hub.store.get(HUB_ID), MIRA) })
-          case 'setModel': return json(await personalOnly().setModel({ projectId: body.projectId, member: body.member, provider: body.provider, model: body.model }))
+          case 'setModel': return json(await personalOnly().setModel({ projectId: body.projectId, member: body.member, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
+          case 'setAllModels': return json(await personalOnly().setAllModels({ provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort, includeTasks: body.includeTasks === true }))
           case 'setModelStrategy': return json(personalOnly().setModelStrategy({ projectId: body.projectId || null, text: body.text }))
           case 'importRepository': {
             if (!repositories) throw new Error('仓库导入服务尚未就绪')

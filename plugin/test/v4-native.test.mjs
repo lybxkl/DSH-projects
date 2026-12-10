@@ -115,7 +115,7 @@ test('Mira moves an assistant to a model DSH offers on the owner\'s words, keepi
   const revision = f.project.configRevision ?? 0
   const asked = f.say('把试玩的工程师换成 V4-Pro')
   await f.personal.setModel({ projectId: f.projectId, member: '工程师', model: 'pro' }, { messageId: asked })
-  assert.deepEqual(f.project.members.find(m => m.id === 'engineer').modelSelection, { provider: 'ds', model: 'pro' })
+  assert.deepEqual(f.project.members.find(m => m.id === 'engineer').modelSelection, { provider: 'ds', model: 'pro', reasoningEffort: null })
   assert.equal(f.project.configRevision ?? 0, revision, 'a model-only change does not start new sessions')
   assert.equal(f.personal.snapshot().actions.at(-1).kind, 'model')
   assert.match(f.personal.snapshot().actions.at(-1).text, /工程师换成了 V4-Pro/)
@@ -131,16 +131,16 @@ test('Mira moves an assistant to a model DSH offers on the owner\'s words, keepi
   // The 智能体 page acts as the owner: Mira's own model, no message to cite and no 「已执行」 line.
   const actions = f.personal.snapshot().actions.length
   await f.personal.setModel({ model: 'kimi' })
-  assert.deepEqual(f.hubStore.get(HUB_ID).members.find(m => m.id === MIRA).modelSelection, { provider: 'kth', model: 'kimi' })
+  assert.deepEqual(f.hubStore.get(HUB_ID).members.find(m => m.id === MIRA).modelSelection, { provider: 'kth', model: 'kimi', reasoningEffort: null })
   assert.equal(f.personal.snapshot().actions.length, actions)
   const view = await f.personal.models()
   assert.equal(view.agents[0].projectId, null)
-  assert.deepEqual(view.agents[0].configured, { provider: 'kth', model: 'kimi' })
+  assert.deepEqual(view.agents[0].configured, { provider: 'kth', model: 'kimi', reasoningEffort: null })
   assert.deepEqual(view.agents.filter(a => a.projectId === f.projectId).map(a => a.member), ['coordinator', 'engineer', 'designer', 'researcher', MIRA])
   // The choice survives a restart.
   await f.personal.setModel({ projectId: f.projectId, member: '设计师', model: 'pro' })
   const replay = new ProjectStore(f.root, { warn() {} }); replay.load()
-  assert.deepEqual(replay.get(f.projectId).members.find(m => m.id === 'designer').modelSelection, { provider: 'ds', model: 'pro' })
+  assert.deepEqual(replay.get(f.projectId).members.find(m => m.id === 'designer').modelSelection, { provider: 'ds', model: 'pro', reasoningEffort: null })
 })
 
 test('a running session follows its member\'s model from the next step; with none configured DSH keeps its own', async t => {

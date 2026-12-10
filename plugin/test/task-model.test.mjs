@@ -12,7 +12,9 @@ import { hubWakeText } from '../lib/hub.js'
 import { snapshot } from '../lib/http.js'
 
 const CATALOG = { default: { provider: 'ds', model: 'flash' }, groups: [
-  { id: 'ds', name: 'DeepSeek', models: [{ id: 'flash', name: 'V4.1-Flash' }, { id: 'pro', name: 'V4-Pro' }] },
+  { id: 'ds', name: 'DeepSeek', models: [
+    { id: 'flash', name: 'V4.1-Flash', reasoning: { efforts: [{ id: 'low', name: '快速' }, { id: 'high', name: '深入' }], defaultEffort: 'low' } },
+    { id: 'pro', name: 'V4-Pro', reasoning: { efforts: [{ id: 'high', name: '深入' }, { id: 'max', name: '最大' }], defaultEffort: 'high' } }] },
   { id: 'anthropic', name: 'Anthropic', models: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }] }] }
 
 function fixture(t) {
@@ -32,17 +34,17 @@ test('a task picks its own model from DSH\'s list; going back to default clears 
   const thread = () => f.project.threads.get(threadId)
   assert.equal(thread().modelSelection, null)
   const before = f.project.events.length
-  assert.deepEqual((await f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'anthropic', model: 'claude-opus-5-5' })).modelSelection, { provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual((await f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'anthropic', model: 'claude-opus-5-5' })).modelSelection, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: null })
   const event = f.project.events.at(-1)
   assert.equal(f.project.events.length, before + 1)
   assert.equal(event.type, 'thread.model')
   assert.equal(event.to, undefined, 'picking a model wakes nobody')
-  assert.deepEqual(thread().modelSelection, { provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual(thread().modelSelection, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: null })
   // The same pick again is no new event.
   assert.equal((await f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'anthropic', model: 'claude-opus-5-5' })).unchanged, true)
   assert.equal(f.project.events.length, before + 1)
   const replay = new ProjectStore(f.root, { warn() {} }); replay.load()
-  assert.deepEqual(replay.get(f.projectId).threads.get(threadId).modelSelection, { provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual(replay.get(f.projectId).threads.get(threadId).modelSelection, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: null })
   await f.actions.setTaskModel({ projectId: f.projectId, threadId, model: 'default' })
   assert.equal(thread().modelSelection, null)
 })
@@ -56,6 +58,72 @@ test('a model that is not in DSH\'s list, or no model at all, is refused and cha
   await assert.rejects(f.actions.setTaskModel({ projectId: f.projectId, threadId: 't_missing', provider: 'ds', model: 'pro' }), /没有这个任务/)
   assert.equal(f.project.events.length, before)
   assert.equal(f.project.threads.get(threadId).modelSelection, null)
+})
+
+test('a task can name an effort; a wrong one is refused and changes nothing', async t => {
+  const f = fixture(t), threadId = f.open('写简介')
+  const before = f.project.events.length
+  assert.deepEqual((await f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'ds', model: 'flash', reasoningEffort: 'high' })).modelSelection,
+    { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
+  assert.equal(f.project.events.length, before + 1)
+  assert.equal((await f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'ds', model: 'flash', reasoningEffort: 'high' })).unchanged, true)
+  assert.equal(f.project.events.length, before + 1)
+  await assert.rejects(f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'ds', model: 'flash', reasoningEffort: 'max' }), /没有「max」这一档/)
+  await assert.rejects(f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' }), /不支持设置思考强度/)
+  assert.equal(f.project.events.length, before + 1)
+  const replay = new ProjectStore(f.root, { warn() {} });replay.load()
+  assert.deepEqual(replay.get(f.projectId).threads.get(threadId).modelSelection, { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
+  // The model's own default is written out as null, which is different from an old selection that never named one.
+  await f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'ds', model: 'flash', reasoningEffort: null })
+  assert.deepEqual(thread(f, threadId).modelSelection, { provider: 'ds', model: 'flash', reasoningEffort: null })
+})
+
+function thread(f, id = f.threadId) { return f.project.threads.get(id) }
+
+test('an effort set on the member or task is applied; model default drops it, and the owner\'s own effort is never overwritten', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash', reasoningEffort: 'high' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-4', assignee: executor })
+  const state = { current: undefined, selected: [] }
+  const agent = { id: 's-4', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined },
+    model: { select: value => { state.selected.push(value); state.current = { ...value } }, current: () => state.current } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  driver.registerScoped(agent)
+  assert.deepEqual(state.selected, [{ provider: 'ds', model: 'flash', reasoningEffort: 'high' }])
+  // The owner changes only the effort in the conversation: an explicit setting is not written back over it.
+  state.current = { provider: 'ds', model: 'flash', reasoningEffort: 'low' }
+  assert.equal(driver.applyConfiguredModel(agent), null)
+  assert.equal(state.selected.length, 1)
+  assert.equal(state.current.reasoningEffort, 'low')
+  // A new setting that names the model default is a new instruction: the Session drops the effort.
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash', reasoningEffort: null } })
+  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
+  assert.deepEqual(state.selected.at(-1), { provider: 'ds', model: 'flash' })
+  // From then on the owner's effort pick is left alone again.
+  state.current = { provider: 'ds', model: 'flash', reasoningEffort: 'low' }
+  assert.equal(driver.applyConfiguredModel(agent), null)
+  assert.equal(state.selected.length, 2)
+})
+
+test('an explicit model default resets an effort the owner picked, even when an old selection never named one', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-5', assignee: executor })
+  const state = { current: undefined, selected: [] }
+  const agent = { id: 's-5', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined },
+    model: { select: value => { state.selected.push(value); state.current = { ...value } }, current: () => state.current } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  driver.registerScoped(agent)
+  assert.deepEqual(state.selected, [{ provider: 'ds', model: 'flash' }])
+  // The owner picks an effort by hand, then a new setting says "model default": the Session is asked for the model alone.
+  state.current = { provider: 'ds', model: 'flash', reasoningEffort: 'high' }
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash', reasoningEffort: null } })
+  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
+  assert.deepEqual(state.selected.at(-1), { provider: 'ds', model: 'flash' })
+  assert.equal(state.current.reasoningEffort, undefined)
+  // It is not written again on the next turn.
+  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
+  assert.equal(state.selected.length, 2)
 })
 
 test('a task session runs on the task\'s own pick, ahead of its member\'s model; other tasks keep the member\'s', async t => {
@@ -108,7 +176,7 @@ test('the configured model is recorded on the Session itself, so its first step 
 })
 
 let client
-+test('changing the model keeps the effort this conversation runs with; an effort-only pick is left alone', async t => {
+test('changing the model keeps the effort this conversation runs with; an effort-only pick is left alone', async t => {
   const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
   f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash' } })
   f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-3', assignee: executor })
@@ -118,13 +186,13 @@ let client
   const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
   driver.registerScoped(agent)
   assert.deepEqual(state.selected, [{ provider: 'ds', model: 'flash', reasoningEffort: 'high' }], 'the effort travels with the new model')
-  // The owner changes only the effort: nothing is written over it.
+  // The owner changes only the effort: the plugin adopts it and leaves the Session alone.
   state.current = { provider: 'ds', model: 'flash', reasoningEffort: 'low' }
-  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
-  assert.equal(state.selected.length, 1)
+  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash', reasoningEffort: 'low' })
+  assert.equal(state.selected.length, 1, 'the effort already runs there; nothing is written')
   assert.equal(state.current.reasoningEffort, 'low')
 })
-+test('a model picked inside the conversation stays through later turns and restarts; a new setting applies again', async t => {
+test('a model picked inside the conversation stays through later turns and restarts; a new setting applies again', async t => {
   const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
   f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'pro' } })
   f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-1', assignee: executor })
@@ -139,24 +207,64 @@ let client
   assert.equal(driver.applyConfiguredModel(agent), null)
   assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5' }, 'the pick is left alone')
   assert.equal(state.selected.length, 1, 'nothing is written over it')
+  // The owner changes both the model and the effort; the old selection must not take the model back.
+  state.current = { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' }
+  assert.equal(driver.applyConfiguredModel(agent), null)
+  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' })
+  assert.equal(state.selected.length, 1)
   driver.applyConfiguredModel(agent)
-  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5' }, 'later turns keep it too')
+  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' }, 'later turns keep it too')
   // After a restart the log still says which model the plugin had put there, so the pick is recognised again.
   const restarted = new Driver({ logger: { warn() {} } }, new ProjectStore(f.root, { warn() {} }), c => c, { installModelSelection: () => () => {} })
   restarted.store.load()
   assert.equal(restarted.applyConfiguredModel(agent), null)
-  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' })
   // Changing the member's model is a new instruction: the conversation goes back to what the project says.
   f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash' } })
   const changed = new ProjectStore(f.root, { warn() {} })
   changed.load()
   const afterChange = new Driver({ logger: { warn() {} } }, changed, c => c, { installModelSelection: () => () => {} })
-  assert.deepEqual(afterChange.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
-  assert.deepEqual(state.selected.at(-1), { provider: 'ds', model: 'flash' })
+  assert.deepEqual(afterChange.applyConfiguredModel(agent), { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
+  assert.deepEqual(state.selected.at(-1), { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
   assert.equal(state.selected.length, 2)
   // And from then on nothing is rewritten.
-  assert.deepEqual(afterChange.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
+  assert.deepEqual(afterChange.applyConfiguredModel(agent), { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
   assert.equal(state.selected.length, 2)
+})
+test('an old applied record that carries an inherited effort does not take back a model picked in the conversation', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'pro' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-old', assignee: executor })
+  f.store.append(f.projectId, { type: 'model.applied', key: workerKey(threadId), sessionId: 's-old', selection: { provider: 'ds', model: 'pro', reasoningEffort: 'low' } })
+  const state = { current: { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' }, selected: [] }
+  const agent = { id: 's-old', model: { select: value => { state.selected.push(value); state.current = { ...value } }, current: () => state.current } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  assert.equal(driver.applyConfiguredModel(agent), null)
+  assert.equal(state.selected.length, 0)
+  assert.deepEqual(state.current, { provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: 'high' })
+})
+test('a legacy model change drops an inherited effort the new model does not offer', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-eff', assignee: executor })
+  const state = { current: { provider: 'ds', model: 'pro', reasoningEffort: 'max' }, selected: [] }
+  const agent = { id: 's-eff', model: { select: value => { state.selected.push(value); state.current = { ...value } }, current: () => state.current } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  driver.controller = { async modelCatalog() { return CATALOG } }
+  await driver.modelCatalog()
+  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash' })
+  assert.deepEqual(state.selected, [{ provider: 'ds', model: 'flash' }])
+})
+test('a resumed session with no readable current selection still gets the configured model recorded', async t => {
+  const f = fixture(t), threadId = f.open('写简介'), executor = f.project.threads.get(threadId).assignee
+  f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'flash', reasoningEffort: 'high' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-resume', assignee: executor })
+  f.store.append(f.projectId, { type: 'model.applied', key: workerKey(threadId), sessionId: 's-resume', selection: { provider: 'ds', model: 'flash', reasoningEffort: 'high' } })
+  const state = { current: undefined, selected: [] }
+  const agent = { id: 's-resume', model: { select: value => { state.selected.push(value); state.current = { ...value } }, current: () => state.current } }
+  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: () => () => {} })
+  assert.deepEqual(driver.applyConfiguredModel(agent), { provider: 'ds', model: 'flash', reasoningEffort: 'high' })
+  assert.deepEqual(state.selected, [{ provider: 'ds', model: 'flash', reasoningEffort: 'high' }])
 })
 
 test('a session that ran on another model before the setting existed still gets the configured one', async t => {
@@ -225,7 +333,7 @@ test('the task list and the task card report a session\'s model only once it has
   seen.set('s-1', { provider: 'ds', model: 'flash' })
   for (const row of view()) assert.equal(JSON.stringify(row.model), JSON.stringify({ provider: 'ds', model: 'flash' }))
   await f.actions.setTaskModel({ projectId: f.projectId, threadId, provider: 'anthropic', model: 'claude-opus-5-5' })
-  for (const row of view()) assert.equal(JSON.stringify(row.modelSelection), JSON.stringify({ provider: 'anthropic', model: 'claude-opus-5-5' }))
+  for (const row of view()) assert.equal(JSON.stringify(row.modelSelection), JSON.stringify({ provider: 'anthropic', model: 'claude-opus-5-5', reasoningEffort: null }))
 })
 
 test('a wake shows the owner\'s own words: the last messages it counts, the page\'s prefix dropped, their typed words kept', () => {

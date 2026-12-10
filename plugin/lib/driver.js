@@ -26,9 +26,17 @@ const DEBOUNCE_MS = 250
 const MAX_ROUNDS = 6
 const CHILDREN_TTL_MS = 8_000
 
-/** Whether two model selections name the same provider and model. */
+/** Whether two selections name the same route and effort; an effort that is absent reads as no explicit effort. */
 function sameSelection(a, b) {
-  return Boolean(a && b && a.provider === b.provider && a.model === b.model)
+  return Boolean(a && b && a.provider === b.provider && a.model === b.model && (a.reasoningEffort ?? null) === (b.reasoningEffort ?? null))
+}
+
+/** Whether two instructions agree exactly, so an explicit "model default" (null) is not confused with an old selection. */
+function sameIntent(a, b) {
+  if (a === b) return true
+  if (!a || !b || a.provider !== b.provider || a.model !== b.model) return false
+  const left = Object.prototype.hasOwnProperty.call(a, 'reasoningEffort'), right = Object.prototype.hasOwnProperty.call(b, 'reasoningEffort')
+  return left === right && (left ? (a.reasoningEffort ?? null) === (b.reasoningEffort ?? null) : true)
 }
 
 export { defaultFolder, folderName }
@@ -61,6 +69,8 @@ export class Driver {
     this.children = new Map()
     /** session id → { provider, model } the session last sent a request with */
     this.models = new Map()
+    /** Last model catalog seen, so a legacy model change can tell whether an inherited effort exists there. */
+    this.catalog = undefined
     /** "project|session" → the model this plugin last wrote on that Session */
     this.applied = new Map()
     /**
@@ -311,7 +321,8 @@ export class Driver {
     else this.retitleMember(agent, project, member)
     if (member?.active === false) throw new Error('这位成员已移出项目')
     // Either route pins the member model on the Session; a host with neither cannot run what the settings promise.
-    if (member?.modelSelection && !this.installModelSelection && typeof agent?.model?.select !== 'function') throw new Error('成员模型选择服务尚未就绪')
+    // An external runner ignores this field entirely, so a missing DSH model service must not block its task.
+    if (member?.modelSelection && (member.runtimeSelection?.provider ?? 'dsh') === 'dsh' && !this.installModelSelection && typeof agent?.model?.select !== 'function') throw new Error('成员模型选择服务尚未就绪')
     if (this.installModelSelection) {
       // The waterfall supplies DSH's model-switch notice, and older hosts that still read a selection source take the
       // member model from it. Current hosts ignore the source, so the model itself is recorded below on the Session.
@@ -323,7 +334,9 @@ export class Driver {
           // A task's own pick wins over its member's.
           const own = key.startsWith('w:') ? now?.threads.get(key.slice(2))?.modelSelection : undefined
           const configured = own ?? now?.members.find(m => m.id === driver.assigneeOf(now, key))?.modelSelection
-          return configured ? { provider: configured.provider, model: configured.model } : undefined
+          if (!configured) return undefined
+          const effort = typeof configured.reasoningEffort === 'string' && configured.reasoningEffort !== '' ? { reasoningEffort: configured.reasoningEffort } : {}
+          return { provider: configured.provider, model: configured.model, ...effort }
         },
       }
       this.installModelSelection({ on: (event, listener, options) => agent.ctx.on(event, listener, { ...options, prepend: true }) }, selection)
@@ -365,9 +378,10 @@ export class Driver {
     this.watched.add(agent)
     const note = (route) => {
       if (route && typeof route.model === 'string' && route.model !== '') {
-        const prev = this.models.get(agent.id)
-        if (prev?.model === route.model && prev?.provider === route.provider) return
-        this.models.set(agent.id, { provider: typeof route.provider === 'string' ? route.provider : null, model: route.model })
+        const seen = { provider: typeof route.provider === 'string' ? route.provider : null, model: route.model }
+        if (typeof route.reasoningEffort === 'string' && route.reasoningEffort !== '') seen.reasoningEffort = route.reasoningEffort
+        if (sameSelection(this.models.get(agent.id), seen)) return
+        this.models.set(agent.id, seen)
         this.store.touch()
       }
     }
@@ -395,7 +409,8 @@ export class Driver {
     try {
       const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
       if (selection && typeof selection.model === 'string' && selection.model !== '') {
-        return { provider: selection.provider ?? null, model: selection.model, source: 'default' }
+        const effort = typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== '' ? { reasoningEffort: selection.reasoningEffort } : {}
+        return { provider: selection.provider ?? null, model: selection.model, ...effort, source: 'default' }
       }
     } catch { /* not available on this profile */ }
     return null
@@ -403,7 +418,17 @@ export class Driver {
 
   async modelCatalog() {
     if (!this.controller?.modelCatalog) throw new Error('DSH 模型列表尚未就绪')
-    return this.controller.modelCatalog()
+    const catalog = await this.controller.modelCatalog()
+    this.catalog = catalog
+    return catalog
+  }
+
+  /** The effort ids a catalog model offers, or undefined when this driver has not seen the catalog/model yet. */
+  catalogEfforts(provider, model) {
+    const entry = this.catalog?.groups?.find(group => group.id === provider)?.models?.find(item => item.id === model)
+    if (entry === undefined) return undefined
+    const efforts = entry.reasoning?.efforts
+    return Array.isArray(efforts) ? efforts.map(item => item.id) : []
   }
 
   /**
@@ -426,13 +451,40 @@ export class Driver {
     if (typeof configured?.provider !== 'string' || typeof configured?.model !== 'string') return null
     const wanted = { provider: configured.provider, model: configured.model }
     const running = this.currentModel(agent)
-    // The settings name a model, not an effort: keep whatever effort this conversation already runs with.
-    if (typeof running?.reasoningEffort === 'string') wanted.reasoningEffort = running.reasoningEffort
+    // An explicit effort (including null for the model's default) is the instruction; an old selection that never
+    // named one keeps whatever effort this conversation already runs with, as it always did.
+    const hasEffort = Object.prototype.hasOwnProperty.call(configured, 'reasoningEffort')
+    if (hasEffort) {
+      if (typeof configured.reasoningEffort === 'string' && configured.reasoningEffort !== '') wanted.reasoningEffort = configured.reasoningEffort
+    } else if (typeof running?.reasoningEffort === 'string' && running.reasoningEffort !== '') {
+      // The effort belongs to the model it ran on. Keep it across a legacy model change only when the new model
+      // offers the same id; otherwise the Session would be given an effort DSH refuses at the next step.
+      const efforts = this.catalogEfforts(configured.provider, configured.model)
+      if (efforts === undefined || efforts.includes(running.reasoningEffort)) wanted.reasoningEffort = running.reasoningEffort
+    }
+    // What the setting asks for, including an explicit null. DSH's own selection schema has no null: the Session is
+    // asked for the model alone, while this record still tells "model default" apart from an old selection. An old
+    // selection that never named an effort records only the route: the effort belongs to the conversation, so a later
+    // model picked there is not mistaken for a new instruction just because its effort differs too.
+    const intent = hasEffort
+      ? { provider: configured.provider, model: configured.model, reasoningEffort: typeof configured.reasoningEffort === 'string' && configured.reasoningEffort !== '' ? configured.reasoningEffort : null }
+      : { provider: configured.provider, model: configured.model }
     const written = this.appliedModel(project, agent.id)
-    if (sameSelection(written, wanted)) {
-      // Unreadable here: the recorded model is the best statement available, and nothing is rewritten.
-      if (running === undefined || sameSelection(running, written)) return written
-      // The conversation runs a model the owner picked in it; every later turn leaves that alone.
+    // For an old selection that never named an effort, the route is the whole instruction: records written before this
+    // version may also carry the effort inherited at the time, and those must not look like a new instruction.
+    const recorded = hasEffort ? sameIntent(written, intent) : Boolean(written && written.provider === configured.provider && written.model === configured.model)
+    if (recorded) {
+      // No current selection to compare with (a resumed Session whose projection has not loaded yet): record the
+      // configured one so its first step does not fall back to DSH's default.
+      if (running === undefined) {
+        try { agent.model.select(wanted) } catch (error) {
+          this.ctx.logger?.warn?.('mira-projects: recording the configured model on the Session failed', error)
+          return null
+        }
+        return wanted
+      }
+      if (sameSelection(running, wanted)) return wanted
+      // The conversation runs a model or effort the owner picked in it; every later turn leaves that alone.
       return null
     }
     try {
@@ -441,7 +493,7 @@ export class Driver {
       this.ctx.logger?.warn?.('mira-projects: recording the configured model on the Session failed', error)
       return null
     }
-    this.rememberApplied(project, agent.id, binding.key, wanted)
+    this.rememberApplied(project, agent.id, binding.key, intent)
     return wanted
   }
 

@@ -12,7 +12,7 @@ const selection = { provider: 'kth', model: 'kimi-k2.8-highspeed' }
 function setup(t) {
   const directory = mkdtempSync(join(tmpdir(), 'mira-members-'));t.after(() => rmSync(directory, { recursive: true, force: true }))
   const store = new ProjectStore(directory, { warn() {} });store.load()
-  const driver = { deliver() {}, status() { return 'idle' }, async modelCatalog() { return { groups: [{ id: 'kth', models: [{ id: selection.model }] }] } } }
+  const driver = { deliver() {}, status() { return 'idle' }, async modelCatalog() { return { groups: [{ id: 'kth', models: [{ id: selection.model, reasoning: { efforts: [{ id: 'low', name: '快速' }, { id: 'high', name: '深入' }], defaultEffort: 'low' } }] }] } } }
   const actions = new Actions(store, driver), project = store.get(actions.createProject({ name: '配置项目' }).projectId)
   const members = () => project.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona, modelSelection: m.modelSelection ?? null }))
   const configure = patch => actions.configureProject({ projectId: project.id, expectedRevision: project.configRevision ?? 0, name: project.name, instructions: project.instructions, members: members(), ...patch })
@@ -30,6 +30,24 @@ test('project description and new member persist with explicit model selection a
   const replay = new ProjectStore(e.directory, { warn() {} });replay.load()
   assert.equal(replay.get(e.project.id).instructions, '只做测试，不改生产')
   assert.deepEqual(replay.get(e.project.id).members.find(m => m.name === '测试员').modelSelection, selection)
+})
+
+test('a member can carry an effort; a wrong one is refused, and null is the model default', async t => {
+  const e = setup(t)
+  const high = { ...selection, reasoningEffort: 'high' }
+  await e.configure({ members: e.members().map(m => m.id === 'engineer' ? { ...m, modelSelection: high } : m) })
+  assert.deepEqual(e.store.memberByName(e.project, '工程师').modelSelection, high)
+  const replay = new ProjectStore(e.directory, { warn() {} });replay.load()
+  assert.deepEqual(replay.get(e.project.id).members.find(m => m.id === 'engineer').modelSelection, high)
+  const before = e.project.seq
+  await assert.rejects(e.configure({ members: e.members().map(m => m.id === 'engineer' ? { ...m, modelSelection: { ...selection, reasoningEffort: 'max' } } : m) }), /没有「max」这一档/)
+  assert.equal(e.project.seq, before)
+  const explicit = { ...selection, reasoningEffort: null }
+  await e.configure({ members: e.members().map(m => m.id === 'engineer' ? { ...m, modelSelection: explicit } : m) })
+  assert.deepEqual(e.store.memberByName(e.project, '工程师').modelSelection, explicit)
+  // A cleared select can arrive as ''; it means the same as the explicit model default.
+  await e.configure({ members: e.members().map(m => m.id === 'engineer' ? { ...m, modelSelection: { ...selection, reasoningEffort: '' } } : m) })
+  assert.deepEqual(e.store.memberByName(e.project, '工程师').modelSelection, explicit)
 })
 
 test('unavailable model, credentials in model fields, duplicate names and missing core roles are refused atomically', async t => {

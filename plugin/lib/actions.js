@@ -12,7 +12,7 @@ import { ThreadWorkspaces, workspaceAt, workspaceChanges } from './worktrees.js'
 import { ownerIcon } from './project-icons.js'
 import { RUNTIME_LABELS } from './external-runtime.js'
 import { normalizeGitlab } from './gitlab.js'
-import { normalizeMembers } from './members.js'
+import { normalizeMembers, pickModel, sameModelSelection } from './members.js'
 import { attachmentMaterial, dedupeMaterials, sharedMaterial } from './materials.js'
 
 const MAX_TEXT = 20_000
@@ -277,7 +277,10 @@ export class Actions {
     const taken = new Set(project.members.map(m => m.id))
     const id = taken.has(EXECUTOR_ID) ? `${EXECUTOR_ID}_${randomBytes(4).toString('hex')}` : EXECUTOR_ID
     const names = new Set(project.members.filter(m => m.active !== false).map(m => m.name))
-    const member = { ...EXECUTOR_MEMBER, id, name: names.has(EXECUTOR_MEMBER.name) ? '默认执行者' : EXECUTOR_MEMBER.name }
+    // A new executor starts on what the project assistant runs: after a one-switch model change, the next task must not
+    // fall back to DSH's default (which may be a plan that ran out). An owner can still pick another model for it.
+    const inherited = project.members.find(m => m.id === COORDINATOR && m.active !== false)?.modelSelection ?? null
+    const member = { ...EXECUTOR_MEMBER, id, name: names.has(EXECUTOR_MEMBER.name) ? '默认执行者' : EXECUTOR_MEMBER.name, ...(inherited ? { modelSelection: inherited } : {}) }
     this.store.append(project.id, { type: 'member.added', member, by: { kind: 'system' } })
     return project.members.find(m => m.id === id)
   }
@@ -291,10 +294,12 @@ export class Actions {
     const title = text(name, '项目名', 80).trim()
     if (typeof instructions !== 'string' || instructions.length > MAX_TEXT) throw new Error('项目说明最多 20000 字')
     const members = normalizeMembers(input, project.members)
-    const selected = members.filter(m => m.active !== false && m.modelSelection).map(m => m.modelSelection)
+    // A member run by Claude Code / Codex ignores this field; an old pick left behind must not block saving the project.
+    const selected = members.filter(m => m.active !== false && m.modelSelection && (m.runtimeSelection?.provider ?? 'dsh') === 'dsh').map(m => m.modelSelection)
     if (selected.length) {
       const catalog = await this.driver.modelCatalog()
-      for (const route of selected) if (!catalog.groups?.some(g => g.id === route.provider && g.models.some(m => m.id === route.model))) throw new Error(`模型不可用：${route.provider}/${route.model}；请从当前模型列表选择`)
+      // Validates the model and, when one is named, that this model really offers that effort.
+      for (const route of selected) pickModel(catalog, route)
     }
     checkRevision()
     const removed = project.members.filter(m => m.active !== false && !members.some(next => next.id === m.id && next.active !== false))
@@ -443,17 +448,18 @@ export class Actions {
     if (fresh.length) this.store.append(projectId, { type: 'thread.read', threadId, paths: fresh })
   }
 
-  async setTaskModel({ projectId, threadId, provider, model }) {
+  async setTaskModel({ projectId, threadId, provider, model, reasoningEffort }) {
     const { thread } = this.ownedTask(projectId, threadId)
     let selection = null
     if (model !== 'default') {
       if (typeof provider !== 'string' || typeof model !== 'string' || !provider || !model) throw new Error('要选一个模型')
       const catalog = await this.driver.modelCatalog()
-      if (!catalog.groups?.some(g => g.id === provider && g.models.some(m => m.id === model))) throw new Error(`模型不可用：${provider}/${model}；请从当前模型列表选择`)
-      selection = { provider, model }
+      // The action always states an effort: null means "the model's own default". The page sends it explicitly;
+      // an older caller that omits it gets the same default rather than a stale effort from the previous model.
+      selection = pickModel(catalog, { provider, model, reasoningEffort: reasoningEffort ?? null })
     }
     const before = thread.modelSelection ?? null
-    if (before?.provider === selection?.provider && before?.model === selection?.model) return { ok: true, unchanged: true, modelSelection: before }
+    if (sameModelSelection(before, selection)) return { ok: true, unchanged: true, modelSelection: before }
     this.store.append(projectId, { type: 'thread.model', threadId, modelSelection: selection, by: { kind: 'human', id: 'owner' } })
     return { ok: true, modelSelection: selection }
   }

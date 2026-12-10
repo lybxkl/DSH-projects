@@ -372,7 +372,9 @@ window.__ModuleLoader__.load({
 			if (!member || member.kind !== "assistant") return null;
 			const info = modelInfo(member.model);
 			const source = member.model?.source === "default" ? "（DSH 默认模型，还没跑过）" : member.model?.source === "member" ? "（成员配置，下一次唤醒生效）" : "（最近请求实测）";
-			const configured = member.modelSelection && member.modelSelection.model !== member.model?.model ? `；下一次唤醒配置：${member.modelSelection.provider} / ${member.modelSelection.model}` : "";
+			const selection = member.modelSelection, seen = member.model;
+			const configured = selection && (!seen || !samePick(selection, seen))
+				? `；下一次唤醒配置：${selection.provider} / ${selection.model}${selection.reasoningEffort ? ` / ${selection.reasoningEffort}` : ""}` : "";
 			return h("span", { className: "mp-model" + (mono ? " mp-mono" : ""), title: info.model ? `${member.model.provider ? `${member.model.provider} / ` : ""}${info.model}${source}${configured}` : "跟随 DSH 的默认模型" }, info.model ? info.short : "默认模型");
 		}
 
@@ -865,7 +867,7 @@ window.__ModuleLoader__.load({
 			const [name, setName] = useState(project.name);
 			const [instructions, setInstructions] = useState(project.instructions || "");
 			const [revision] = useState(project.configRevision || 0);
-			const [members, setMembers] = useState(() => project.members.filter(m => m.kind === "assistant").map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona || "", modelSelection: m.modelSelection || null, runtimeSelection: m.runtimeSelection || null })));
+			const [members, setMembers] = useState(() => project.members.filter(m => m.kind === "assistant" && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona || "", modelSelection: m.modelSelection || null, runtimeSelection: m.runtimeSelection || null })));
 			// What new tasks get; the server never retargets a task that is already open.
 			const [workspaceMode, setWorkspaceMode] = useState(project.workspace?.mode === "worktree" ? "worktree" : "shared");
 			const [gitlabEnabled, setGitlabEnabled] = useState(Boolean(project.gitlab));
@@ -899,8 +901,14 @@ window.__ModuleLoader__.load({
 				// The project assistant is kept in what is saved but not listed: it is not a member the owner manages. The
 				// per-task roles the project assistant wrote sit under a fold: the owner sees tasks and models, not roles.
 				...(() => { const field = (member, index) => {
-					const value = member.modelSelection ? JSON.stringify(member.modelSelection) : "";
+					const selected = member.modelSelection || null;
+					const value = modelKey(selected);
 					const runner = member.runtimeSelection?.provider || "dsh";
+					const efforts = modelEfforts(catalog, selected);
+					const effort = selected && selected.reasoningEffort ? selected.reasoningEffort : "";
+					// An old effort can outlive its catalog entry. Keep the select usable so the owner can go back to
+					// the model default; a disabled select would make the whole project unsaveable.
+					const clearable = Boolean(selected);
 					return h("fieldset", { key: member.id || `new-${index}`, className: "mp-member-settings", "data-member-id": member.id || "new" },
 						h("legend", null, member.role === "memory" ? "记忆助理" : isProjectExecutor(member) ? "执行者" : member.name),
 						h("label", null, member.role === "memory" ? "成员名" : "名称", h("input", { value: member.name, maxLength: 40, required: true, readOnly: member.id === "mira" || isProjectExecutor(member), onChange: e => update(index, { name: e.target.value }) })),
@@ -908,13 +916,19 @@ window.__ModuleLoader__.load({
 						member.role === "worker" ? h("label", null, "由谁执行", h("select", { value: runner, "aria-label": `${member.name}由谁执行`, onChange: e => update(index, { runtimeSelection: e.target.value === "dsh" ? null : { provider: e.target.value, deviceId: "local" } }) },
 							h("option", { value: "dsh" }, "DSH（默认）"),
 							Object.keys(RUNNER_NAMES).map(id => h("option", { key: id, value: id, disabled: !runtimes[id] && runner !== id }, RUNNER_NAMES[id] + (runtimes[id] ? "" : "（这台机器没装）"))))) : null,
-						h("label", null, "使用模型", h("select", { value, disabled: runner !== "dsh", "aria-label": `${member.name}使用模型`, onChange: e => update(index, { modelSelection: e.target.value ? JSON.parse(e.target.value) : null }) },
+						h("label", null, "使用模型", h("select", { value, disabled: runner !== "dsh", "aria-label": `${member.name}使用模型`, onChange: e => update(index, { modelSelection: e.target.value ? { ...JSON.parse(e.target.value), reasoningEffort: null } : null }) },
 							h("option", { value: "" }, "跟随 DSH 默认模型"),
-							value && !models.some(m => m.value === value) ? h("option", { value }, `${member.modelSelection.provider} / ${member.modelSelection.model}（当前配置）`) : null,
+							value && !models.some(m => m.value === value) ? h("option", { value }, `${selected.provider} / ${selected.model}（当前配置）`) : null,
 							models.map(m => h("option", { key: m.value, value: m.value }, m.label)))),
-						runner !== "dsh" ? h("p", { className: "mp-create-note" }, `${RUNNER_NAMES[runner] || runner} 用它自己配置的模型，上面的「使用模型」对它不起作用。它的任务没有 DSH 对话：在项目的任务列表里点开，可以留言，也可以拿到「在终端接着做」的命令。`) : null,
+						h("label", null, "思考强度", h("select", { value: effort, disabled: runner !== "dsh" || !clearable, "aria-label": `${member.name}思考强度`, onChange: e => update(index, { modelSelection: { ...selected, reasoningEffort: e.target.value || null } }) },
+							!selected ? h("option", { value: "" }, "先选模型") : [
+								h("option", { key: "default", value: "" }, efforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
+								effort && !efforts.some(x => x.id === effort) ? h("option", { key: "stale", value: effort }, `${effort}（已不在列表）`) : null,
+								efforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
+							])),
+						runner !== "dsh" ? h("p", { className: "mp-create-note" }, `${RUNNER_NAMES[runner] || runner} 用它自己配置的模型，上面的「使用模型」和「思考强度」对它不起作用。它的任务没有 DSH 对话：在项目的任务列表里点开，可以留言，也可以拿到「在终端接着做」的命令。`) : null,
 						member.role === "worker" && !isProjectExecutor(member) ? h(Btn, { quiet: true, disabled: busy, onClick: () => setMembers(list => list.filter((_, i) => i !== index)) }, "移除") : null);
-				}; const workers = members.filter(m => m.role === "worker" && !isProjectExecutor(m)).length; return [
+				}; const workers = members.filter(m => m.role === "worker" && !isProjectExecutor(m) && m.active !== false).length; return [
 					...members.map((member, index) => member.role === "memory" || isProjectExecutor(member) ? field(member, index) : null),
 					h("details", { key: "workers", className: "mp-workers-fold" },
 						h("summary", null, `做事说明 ${workers}`),
@@ -2249,6 +2263,32 @@ window.__ModuleLoader__.load({
 			}
 			return out.join(" ");
 		}
+		/** The effort choices a catalog model offers, from the catalog the page already holds. */
+		function modelEfforts(groups, selection) {
+			if (!selection) return [];
+			return (((groups || []).find(g => g.id === selection.provider) || {}).models || []).find(m => m.id === selection.model)?.reasoning?.efforts || [];
+		}
+		/** The effort a selection names, as people read it; empty for "model default" and for an old selection that names none. */
+		function effortName(groups, selection) {
+			if (!selection || !selection.reasoningEffort) return "";
+			const effort = modelEfforts(groups, selection).find(e => e.id === selection.reasoningEffort);
+			return effort ? (effort.name || effort.id) : selection.reasoningEffort;
+		}
+		/** "（高强度）" for rows that must say both the model and the effort. */
+		function effortTag(groups, selection) {
+			const name = effortName(groups, selection);
+			return name ? `（${name}）` : "";
+		}
+		/** The part a model picker compares: provider and model, never the effort. */
+		function modelKey(selection) {
+			return selection ? JSON.stringify({ provider: selection.provider, model: selection.model }) : "";
+		}
+		/** Whether a configured pick is already what a session runs. An explicit effort must match; "model default" matches any effort. */
+		function samePick(configured, running) {
+			if (!configured || !running) return configured === running;
+			if (configured.provider !== running.provider || configured.model !== running.model) return false;
+			return !configured.reasoningEffort || configured.reasoningEffort === running.reasoningEffort;
+		}
 		/**
 		 * Who executes a task, as the owner sees it: Claude Code or Codex when one of them runs it, else the model it runs
 		 * on. The project assistant's per-task roles stay in the data; the owner sees only what does the work.
@@ -3105,7 +3145,8 @@ window.__ModuleLoader__.load({
 		function TaskRunner({ project, thread }) {
 			const runtimes = useSnapshot().runtimes || {}, catalog = useModelCatalog();
 			const [busy, setBusy] = useState(false), [error, setError] = useState(null);
-			const next = thread.runner || "dsh", bound = thread.runtime ? thread.runtime.provider : null, name = id => EXECUTOR_NAMES[id] || id;
+			// The task's next round goes to its own switch, else the runner its member is bound to.
+			const next = outsideRunner(project, thread) || "dsh", bound = thread.runtime ? thread.runtime.provider : null, name = id => EXECUTOR_NAMES[id] || id;
 			const closed = thread.state === "done" || thread.resolved, running = thread.status === "running", held = thread.held;
 			const call = async (op, body) => {
 				setBusy(true); setError(null);
@@ -3113,29 +3154,40 @@ window.__ModuleLoader__.load({
 				catch (e) { setError(String(e?.message || e)); }
 				finally { setBusy(false); }
 			};
-			const current = thread.modelSelection || (thread.model && thread.model.model ? { provider: thread.model.provider, model: thread.model.model } : null);
+			const current = thread.modelSelection || (thread.model && thread.model.model ? { provider: thread.model.provider, model: thread.model.model, ...(thread.model.reasoningEffort ? { reasoningEffort: thread.model.reasoningEffort } : {}) } : null);
 			const groups = (catalog && catalog.groups) || [];
 			const find = sel => sel ? groups.find(g => g.id === sel.provider)?.models.find(m => m.id === sel.model) : null;
 			const modelLabel = sel => sel ? (find(sel)?.name || modelName(sel)) : "默认模型";
 			const fallback = thread.sessionId ? "沿用会话原来的模型" : `默认模型${catalog && catalog.default ? `（${modelLabel(catalog.default)}）` : ""}`;
-			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) : "");
+			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) + effortTag(groups, current) : "");
 			if (closed) return h(Section, { label: "执行" }, h("p", { className: "mp4-muted" }, `由 ${used} 执行，任务已结束`), thread.handoff ? h("p", { className: "mp4-muted mp4-note" }, handoffNote(thread.handoff)) : null);
-			const key = sel => sel ? JSON.stringify({ provider: sel.provider, model: sel.model }) : "";
-			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalog, "aria-label": "模型", onChange: e => call("setTaskModel", JSON.parse(e.target.value)) },
-				current ? null : h("option", { value: "" }, catalog ? fallback : "正在读取模型…"),
+			const key = sel => modelKey(sel);
+			const efforts = modelEfforts(groups, current), effort = current && current.reasoningEffort ? current.reasoningEffort : "";
+			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalog, "aria-label": "模型", onChange: e => {
+				const picked = e.target.value;
+				return picked ? call("setTaskModel", { ...JSON.parse(picked), reasoningEffort: null }) : call("setTaskModel", { model: "default" });
+			} },
+				current ? (thread.modelSelection ? h("option", { key: "follow", value: "" }, "跟随执行者") : null) : h("option", { value: "" }, catalog ? fallback : "正在读取模型…"),
 				current && !find(current) ? h("option", { value: key(current) }, modelLabel(current)) : null,
 				groups.map(g => h("optgroup", { key: g.id, label: g.name || g.id }, g.models.map(m => h("option", { key: m.id, value: key({ provider: g.id, model: m.id }) }, m.name || m.id)))));
+			const effortControl = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || !catalog || !current || (!efforts.length && !effort), "aria-label": "思考强度", onChange: e => call("setTaskModel", { provider: current.provider, model: current.model, reasoningEffort: e.target.value || null }) },
+				!current ? h("option", { value: "" }, "先选模型") : [
+					h("option", { key: "default", value: "" }, efforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
+					effort && !efforts.some(x => x.id === effort) ? h("option", { key: "stale", value: effort }, `${effort}（已不在列表）`) : null,
+					efforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
+				]);
 			const status = held ? `你接手中，${clock(held.at)} 起${running ? "，它这一轮跑完就停" : ""}`
 				: bound && bound !== next ? `下一轮起换成 ${name(next)}${running ? `，${name(bound)} 这一轮先做完` : ""}`
 				: running ? "正在执行" : "自动执行";
 			const hint = !held ? null
-				: isOutside(thread) ? "想自己在终端里接着同一个会话做，用下面「接着做」里的命令。做完点交还，执行者会被告知这段时间变了什么。"
+				: next !== "dsh" || isOutside(thread) ? "想自己在终端里接着同一个会话做，用下面「接着做」里的命令。做完点交还，执行者会被告知这段时间变了什么。"
 				: "可以直接在这个任务的对话里说话，也可以自己改工作区。做完点交还，执行者会被告知这段时间变了什么。";
 			const row = (key, name, control) => h("div", { key, className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, name), control);
 			return h(CardGroup, { label: "执行" },
 				row("harness", "执行方式", h("select", { className: "mp4-agent-select mp4-setline-select", value: next, disabled: busy, "aria-label": "用什么执行", onChange: e => call("setTaskRunner", { provider: e.target.value }) },
 					Object.keys(EXECUTOR_NAMES).map(id => h("option", { key: id, value: id, disabled: id !== "dsh" && !runtimes[id] && next !== id }, EXECUTOR_NAMES[id] + (id === "dsh" || runtimes[id] ? "" : "（这台机器没装）"))))),
 				models ? row("model", "模型", models) : null,
+				effortControl ? row("effort", "思考强度", effortControl) : null,
 				h("div", { className: "mp4-setline" },
 					h("span", { className: "mp4-setline-k mp4-setline-plain mp4-muted mp4-ell" }, status),
 					held
@@ -3352,8 +3404,11 @@ window.__ModuleLoader__.load({
 				fetch("api/mira-projects/agent?" + new URLSearchParams({ projectId: agent.projectId || "", member: agent.member }), { credentials: "same-origin", cache: "no-store" })
 					.then(async r => { const d = await r.json(); if (!r.ok) throw Error(d.error || "读不到这个助理"); setP(d); }).catch(e => setError(e.message));
 			}, [agent.projectId, agent.member]);
-			const options = (data.groups || []).flatMap(g => g.models.map(m => ({ value: JSON.stringify({ provider: g.id, model: m.id }), label: `${g.name || g.id} ${m.name || m.id}` })));
-			const value = agent.configured ? JSON.stringify({ provider: agent.configured.provider, model: agent.configured.model }) : "";
+			const options = (data.groups || []).flatMap(g => g.models.map(m => ({ value: modelKey({ provider: g.id, model: m.id }), label: `${g.name || g.id} ${m.name || m.id}` })));
+			const value = modelKey(agent.configured);
+			const efforts = modelEfforts(data.groups, agent.configured);
+			const effort = agent.configured && agent.configured.reasoningEffort ? agent.configured.reasoningEffort : "";
+			const external = Boolean(agent.runtime && agent.runtime !== "dsh");
 			const where = agent.projectId ? `「${agent.projectName}」的${agent.name}` : "你自己（个人助理）";
 			const role = p?.roleLabel || (agent.projectId ? AGENT_ROLE[agent.role] || "" : "");
 			// Laid out like Codex's settings: a heading per group, one bordered card, a row per fact, the name left and the value right.
@@ -3369,10 +3424,18 @@ window.__ModuleLoader__.load({
 					h("div", { className: "mp4-setlist" },
 						h("div", { key: "status", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "状态", p?.lastTurn?.at ? h("small", null, `上次运行 ${dayLabel(p.lastTurn.at)} ${clock(p.lastTurn.at)}`) : null), h("span", { className: "mp4-setline-v" }, p ? AGENT_STATUS[p.status] || p.status : "…")),
 						line("harness", "运行方式", p ? HARNESS_LABEL[p.harness] || p.harness : "…"),
-						h("div", { key: "model", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "模型", h(AskMira, { quiet: true, label: "让助理换", text: `把${where}换成更合适的模型。我想要：` })), h("select", { className: "mp4-agent-select mp4-setline-select", value, disabled: busy, "aria-label": `${where}用的模型`, onChange: e => onChange(agent, e.target.value) },
+						h("div", { key: "model", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "模型", external ? null : h(AskMira, { quiet: true, label: "让助理换", text: `把${where}换成更合适的模型。我想要：` })), h("select", { className: "mp4-agent-select mp4-setline-select", value, disabled: busy || external, "aria-label": `${where}用的模型`, onChange: e => onChange(agent, e.target.value, null) },
 							h("option", { value: "" }, `跟随默认（${data.default ? label(data.default) : "DSH 默认"}）`),
 							value && !options.some(o => o.value === value) ? h("option", { value }, `${label(agent.configured)}（已不在列表里）`) : null,
-							options.map(o => h("option", { key: o.value, value: o.value }, o.label)))))),
+							options.map(o => h("option", { key: o.value, value: o.value }, o.label)))),
+						external ? h("p", { className: "mp4-muted mp4-note" }, `${RUNNER_NAMES[agent.runtime] || agent.runtime} 用它自己配置的模型，这里的模型与思考强度不会生效。`) : null,
+						h("div", { key: "effort", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "思考强度"),
+							h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || external || !agent.configured, "aria-label": `${where}的思考强度`, onChange: e => onChange(agent, value, e.target.value || null) },
+								!agent.configured ? h("option", { value: "" }, "先选模型") : [
+									h("option", { key: "default", value: "" }, efforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
+									effort && !efforts.some(x => x.id === effort) ? h("option", { key: "stale", value: effort }, `${effort}（已不在列表）`) : null,
+									efforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
+								])))),
 				h("div", { className: "mp4-setgroup" }, h("h4", null, "什么时候醒"),
 					h("div", { className: "mp4-setlist" }, p ? p.wakes.map((w, i) => h("div", { key: i, className: "mp4-setline" }, typeof w === "string" ? h("span", { className: "mp4-setline-k mp4-setline-plain" }, w) : h("span", { className: "mp4-setline-k" }, w.name, h("small", null, w.detail)))) : line("loading", "正在读取…", ""))),
 				h("div", { className: "mp4-setgroup" }, h("h4", null, p?.example ? `每轮读到的说明，以「${p.example.title}」为例` : "每轮读到的说明"),
@@ -3384,19 +3447,38 @@ window.__ModuleLoader__.load({
 		/** 助理与模型: every assistant by whom it works for, each project's model strategy, and a page per assistant. */
 		function AgentModels({ revision }) {
 			const [data, setData] = useState(null), [error, setError] = useState(null), [busy, setBusy] = useState(null), [open, setOpen] = useState(null);
+			// 一键统一: one model and effort for every assistant; the button asks once before it overwrites anything.
+			const [bulkModel, setBulkModel] = useState(""), [bulkEffort, setBulkEffort] = useState(""), [includeTasks, setIncludeTasks] = useState(false);
+			const [bulkConfirm, setBulkConfirm] = useState(false), [bulkBusy, setBulkBusy] = useState(false), [bulkNote, setBulkNote] = useState(null);
 			const load = () => fetch("api/mira-projects/models", { credentials: "same-origin", cache: "no-store" })
 				.then(async r => { const d = await r.json(); if (!r.ok) throw Error(d.error || "模型列表暂不可用"); setData(d); })
 				.catch(e => setError(e.message));
 			useEffect(() => { load(); }, [revision]);
 			if (!data) return (error ? h("p", { className: "mp4-err" }, error) : h(Loading, null));
 			const agents = data.agents || [];
-			const label = sel => { if (!sel) return "—"; const m = (data.groups || []).find(g => g.id === sel.provider)?.models.find(x => x.id === sel.model); return m ? (m.name || m.id) : `${sel.provider}/${sel.model}`; };
-			const change = async (a, value) => {
+			const label = sel => { if (!sel) return "—"; const m = (data.groups || []).find(g => g.id === sel.provider)?.models.find(x => x.id === sel.model); return m ? `${m.name || m.id}${effortTag(data.groups, sel)}` : `${sel.provider}/${sel.model}`; };
+			const change = async (a, value, effort = null) => {
+				if (a.runtime && a.runtime !== "dsh") return;
 				const key = (a.projectId || "") + ":" + a.member, pick = value ? JSON.parse(value) : { model: "default" };
 				setBusy(key); setError(null);
-				try { await act("setModel", { projectId: a.projectId, member: a.member, ...pick }); await load(); setOpen(o => o && (agents.find(x => x.projectId === o.projectId && x.member === o.member) || o)); }
+				try { await act("setModel", { projectId: a.projectId, member: a.member, ...pick, ...(pick.model === "default" ? {} : { reasoningEffort: effort }) }); await load(); setOpen(o => o && (agents.find(x => x.projectId === o.projectId && x.member === o.member) || o)); }
 				catch (e) { setError(e.message); }
 				finally { setBusy(null); }
+			};
+			const catalogModels = (data.groups || []).flatMap(g => g.models.map(m => ({ value: modelKey({ provider: g.id, model: m.id }), label: `${g.name || g.id} ${m.name || m.id}` })));
+			const bulkPick = bulkModel || modelKey(data.default), bulkSelection = bulkPick ? JSON.parse(bulkPick) : null;
+			const bulkEfforts = modelEfforts(data.groups, bulkSelection);
+			// The catalog can change while this page is open; never send an effort the model no longer offers.
+			const bulkEffortValue = bulkEfforts.some(x => x.id === bulkEffort) ? bulkEffort : "";
+			const bulkEffortName = bulkEffortValue ? (bulkEfforts.find(x => x.id === bulkEffortValue)?.name || bulkEffortValue) : "";
+			const bulkLabel = bulkSelection ? `${label(bulkSelection)}${bulkEffortName ? `（${bulkEffortName}）` : ""}` : "—";
+			const eligible = agents.filter(a => (a.runtime ?? "dsh") === "dsh").length;
+			const runBulk = async () => {
+				if (!bulkSelection) return;
+				setBulkBusy(true); setError(null); setBulkNote(null);
+				try { const res = await act("setAllModels", { ...bulkSelection, reasoningEffort: bulkEffortValue || null, includeTasks }); setBulkConfirm(false); setBulkNote(res); await load(); }
+				catch (e) { setError(e.message); }
+				finally { setBulkBusy(false); }
 			};
 			const nameOf = a => a.projectId ? (isProjectExecutor({ id: a.member }) ? "执行任务" : a.name) : "个人助理";
 			if (open) {
@@ -3407,15 +3489,39 @@ window.__ModuleLoader__.load({
 				...[...new Set(agents.filter(a => a.projectId).map(a => a.projectId))].map(id => ({ id, name: agents.find(a => a.projectId === id).projectName, items: agents.filter(a => a.projectId === id) }))];
 			return h(React.Fragment, null,
 				h("div", { className: "mp4-page-head mp4-page-head-row" }, h("h3", { className: "mp4-tab-title" }, "助理与模型"), h(AskMira, { quiet: true, label: "让助理帮我配", text: "帮我看看各个助理现在用的模型合不合适，按你的建议配好。我更在意：" })),
+				h("div", { className: "mp4-setgroup" }, h("h4", null, "一键统一模型"),
+					h("div", { className: "mp4-setlist" },
+						h("div", { key: "bulk-model", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "模型"),
+							h("select", { className: "mp4-agent-select mp4-setline-select", value: bulkPick, disabled: bulkBusy || !data.groups?.length, "aria-label": "统一使用的模型", onChange: e => { setBulkModel(e.target.value); setBulkEffort(""); setBulkConfirm(false); setBulkNote(null); } },
+								!bulkPick ? h("option", { value: "" }, "选择模型…") : bulkPick && !catalogModels.some(o => o.value === bulkPick) ? h("option", { value: bulkPick }, `${bulkLabel}（已不在列表）`) : null,
+								(data.groups || []).map(g => h("optgroup", { key: g.id, label: g.name || g.id }, g.models.map(m => h("option", { key: m.id, value: modelKey({ provider: g.id, model: m.id }) }, m.name || m.id)))))),
+						h("div", { key: "bulk-effort", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "思考强度"),
+							h("select", { className: "mp4-agent-select mp4-setline-select", value: bulkEffortValue, disabled: bulkBusy || !bulkSelection, "aria-label": "统一使用的思考强度", onChange: e => { setBulkEffort(e.target.value); setBulkConfirm(false); setBulkNote(null); } },
+								!bulkSelection ? h("option", { value: "" }, "先选模型") : [
+									h("option", { key: "default", value: "" }, bulkEfforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
+									bulkEfforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
+								])),
+						h("div", { key: "bulk-tasks", className: "mp4-setline" },
+							h("label", { className: "mp4-setline-k mp4-setline-plain" }, h("input", { type: "checkbox", checked: includeTasks, disabled: bulkBusy, onChange: e => { setIncludeTasks(e.target.checked); setBulkConfirm(false); setBulkNote(null); } }), "同时清掉任务里单独选的模型"),
+							h("span", { className: "mp4-setline-v mp4-muted" }, "进行中")),
+						h("div", { key: "bulk-run", className: "mp4-setline" },
+							h("span", { className: "mp4-setline-k mp4-setline-plain mp4-muted" }, bulkConfirm ? `确定把 ${eligible} 个助理都设为 ${bulkLabel}？${agents.length > eligible ? `另有 ${agents.length - eligible} 个外部执行器会跳过。` : ""}` : "个人助理和所有项目的助理"),
+							h("span", { className: "mp4-setline-v" }, bulkConfirm
+								? [h("button", { key: "cancel", type: "button", className: "mp4-btn", disabled: bulkBusy, onClick: () => { setBulkConfirm(false); setBulkNote(null); } }, "取消"),
+									h("button", { key: "yes", type: "button", className: "mp4-btn mp4-btn-strong", disabled: bulkBusy, onClick: runBulk }, bulkBusy ? "正在设置…" : "确定")]
+								: h("button", { type: "button", className: "mp4-btn mp4-btn-strong", disabled: bulkBusy || !bulkSelection || !catalogModels.some(o => o.value === bulkPick) || eligible === 0, onClick: () => { setBulkConfirm(true); setBulkNote(null); } }, "全部设为这个")))),
+					h("p", { className: "mp4-muted" }, "把个人助理和所有项目里启用的助理都设为这个模型与思考强度。外部执行器（Claude Code / Codex）用它自己的模型，会跳过；之后新建的项目再点一次。"),
+					bulkNote ? h("p", { className: "mp4-note" }, (() => { const a = bulkNote.assistants || {}, bits = [`更新 ${a.updated || 0} 个`, `${a.unchanged || 0} 个未变`]; if (a.skipped?.length) bits.push(`跳过 ${a.skipped.length} 个外部执行器`); if (bulkNote.tasks?.cleared) bits.push(`清掉 ${bulkNote.tasks.cleared} 个任务的单独选择`); const failed = (a.failed?.length || 0) + (bulkNote.tasks?.failed?.length || 0); if (failed) bits.push(`${failed} 个失败`); return `${bulkNote.ok === false ? "部分完成" : "已设为"} ${bulkNote.label}：${bits.join("，")}`; })()) : null),
 				error ? h("p", { className: "mp4-err", role: "alert" }, error) : null,
 				agents.length === 0 ? h("p", { className: "mp4-muted" }, "还没有助理。") : null,
 				groups.filter(g => g.items.length).map(g => h("div", { key: g.id || "mira", className: "mp4-setgroup" }, h("h4", null, g.id ? g.name : "个人"),
 					h("div", { className: "mp4-setlist" }, h(ModelStrategy, { projectId: g.id, name: g.id ? g.name : "个人助理", text: (data.strategies || {})[g.id] || "", onSaved: load }), g.items.map(a => {
-						const ran = a.running?.source === "session" ? a.running : null, model = label(ran || a.configured);
+						const runtime = a.runtime && a.runtime !== "dsh" ? RUNNER_NAMES[a.runtime] || a.runtime : null;
+						const ran = a.running?.source === "session" ? a.running : null, model = runtime || label(ran || a.configured);
 						return h("button", { key: (a.projectId || "") + ":" + a.member, type: "button", className: "mp4-setrow", "data-agent": (a.projectId || "") + ":" + a.member, onClick: () => setOpen(a) },
 							h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, nameOf(a)),
-								(() => { const sub = parts(a.projectId ? (isProjectExecutor({ id: a.member }) ? "执行者" : AGENT_ROLE[a.role] && AGENT_ROLE[a.role] !== nameOf(a) ? AGENT_ROLE[a.role] : "") : "",
-									a.configured && ran && (a.configured.provider !== ran.provider || a.configured.model !== ran.model) ? `下一步起换成 ${label(a.configured)}` : null); return sub.length ? h("span", { className: "mp4-setrow-desc" }, sub) : null; })()),
+								(() => { const sub = parts(runtime ? `由 ${runtime} 执行` : a.projectId ? (isProjectExecutor({ id: a.member }) ? "执行者" : AGENT_ROLE[a.role] && AGENT_ROLE[a.role] !== nameOf(a) ? AGENT_ROLE[a.role] : "") : "",
+									runtime ? "模型由它自己配置" : a.configured && ran && !samePick(a.configured, ran) ? `下一步起换成 ${label(a.configured)}` : null); return sub.length ? h("span", { className: "mp4-setrow-desc" }, sub) : null; })()),
 							h("span", { className: "mp4-setline-v" }, model === "—" ? `跟随默认（${data.default ? label(data.default) : "DSH 默认"}）` : model),
 							h(Icon, { name: "chevron", size: 14 }));
 					})))));
@@ -6394,7 +6500,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.executionRows = executionRows;
 		exports.livePosts = livePosts;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
-		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
+		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
