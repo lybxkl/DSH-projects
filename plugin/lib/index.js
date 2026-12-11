@@ -77,6 +77,8 @@ export function apply(ctx, config = {}) {
   const driver = new Driver(ctx, store, makeMessage, { installModelSelection, toolPolicy: agent => {
     try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
   } })
+  // Warm the catalog so a new executor can inherit the coordinator's model only after it is known to be valid.
+  void driver.modelCatalog().catch(error => ctx.logger.warn('mira-projects: model catalog is not ready yet', error))
   const blobs = new FileBlobs(join(root, '_files'), { quotaBytes: config.fileQuotaBytes })
   if (config.fileQuotaBytes !== undefined || config.fileGcIntervalMs !== undefined) {
     const maintenance = new BlobMaintenance(blobs, { liveKeys: () => liveBlobKeysFromStore(store, blobs), quotaBytes: config.fileQuotaBytes, retentionMs: config.fileRetentionMs })

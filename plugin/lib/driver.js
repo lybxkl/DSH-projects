@@ -417,10 +417,26 @@ export class Driver {
   }
 
   async modelCatalog() {
-    if (!this.controller?.modelCatalog) throw new Error('DSH 模型列表尚未就绪')
-    const catalog = await this.controller.modelCatalog()
-    this.catalog = catalog
-    return catalog
+    // DSH 0.2.3 moved the catalog out of the session controller: the settings controller owns it as
+    // modelController (the `models` Remote namespace). Keep the session-controller call for older hosts.
+    let models
+    try { models = this.ctx?.get?.('modelController') } catch { models = undefined }
+    if (typeof models?.catalog === 'function') {
+      try {
+        const catalog = await models.catalog()
+        this.catalog = catalog
+        return catalog
+      } catch (error) {
+        if (typeof this.controller?.modelCatalog !== 'function') throw error
+        this.ctx?.logger?.warn?.('mira-projects: modelController catalog failed; falling back to the SessionController', error)
+      }
+    }
+    if (typeof this.controller?.modelCatalog === 'function') {
+      const catalog = await this.controller.modelCatalog()
+      this.catalog = catalog
+      return catalog
+    }
+    throw new Error('DSH 模型列表尚未就绪')
   }
 
   /** The effort ids a catalog model offers, or undefined when this driver has not seen the catalog/model yet. */

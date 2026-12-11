@@ -9,6 +9,7 @@ import { ProjectStore } from '../store.js'
 import { snapshot } from '../http.js'
 import { PostgresRuntime } from './postgres.js'
 import { ProjectControl } from './control.js'
+import { warmNativeTools } from '../native-tools.js'
 import { PostgresSessionHost } from './host.js'
 import { DeviceBroker } from './device-broker.js'
 import { createFileBlobs, postgresBlobLock } from '../storage.js'
@@ -18,6 +19,7 @@ const respond = (value, status = 200) => new Response(JSON.stringify(value), { s
   headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
 
 export async function applyPostgresLab(ctx, config) {
+  await warmNativeTools(ctx.logger)
   if (!config.runtimeSchema) throw new Error('Postgres lab requires an explicit isolated schema')
   if (!process.env.MIRA_PG_CONFIG || !process.env.MIRA_PG_MODULE) throw new Error('Postgres lab requires private Pool configuration and pg module paths')
   const module = await import(pathToFileURL(process.env.MIRA_PG_MODULE).href)

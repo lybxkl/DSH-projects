@@ -29,6 +29,29 @@ function fixture(t) {
   return { root, store, actions, project, projectId, open }
 }
 
+test('a current DSH reads the catalog from modelController, not the removed session-controller method', async t => {
+  const f = fixture(t)
+  let asked = 0
+  const driver = new Driver({
+    logger: { warn() {} },
+    get(name) { return name === 'modelController' ? { async catalog() { asked++; return CATALOG } } : undefined },
+  }, f.store, c => c, { installModelSelection: () => () => {} })
+  assert.deepEqual(await driver.modelCatalog(), CATALOG)
+  assert.equal(asked, 1)
+})
+
+test('a failing modelController falls back to the older SessionController catalog', async t => {
+  const f = fixture(t)
+  const driver = new Driver({
+    logger: { warn() {} },
+    get(name) { return name === 'modelController' ? { async catalog() { throw new Error('settings controller unavailable') } } : undefined },
+  }, f.store, c => c, { installModelSelection: () => () => {} })
+  let asked = 0
+  driver.controller = { async modelCatalog() { asked++; return CATALOG } }
+  assert.deepEqual(await driver.modelCatalog(), CATALOG)
+  assert.equal(asked, 1)
+})
+
 test('a task picks its own model from DSH\'s list; going back to default clears it, and the pick survives a restart', async t => {
   const f = fixture(t), threadId = f.open('写简介')
   const thread = () => f.project.threads.get(threadId)

@@ -598,7 +598,7 @@ function insideRoot(filePath, root) {
  */
 export function restrictPersonalAgent(agent, hubTools, attachmentRoot) {
   const allowed = new Set([...hubTools, ...PERSONAL_NATIVE_TOOLS, ...(attachmentRoot ? ['read'] : [])])
-  const denied = agent.ctx.tools.registrations.getAll().map(t => t.name).filter(name => !allowed.has(name))
+  const denied = agent.ctx.tools.registrations.getAll(agent).map(t => t.name).filter(name => !allowed.has(name))
   if (denied.length) agent.ctx.tools.restrict({ deny: denied })
   agent.ctx.tools.guard(exec => {
     if (exec.name === 'run_code') return

@@ -278,8 +278,13 @@ export class Actions {
     const id = taken.has(EXECUTOR_ID) ? `${EXECUTOR_ID}_${randomBytes(4).toString('hex')}` : EXECUTOR_ID
     const names = new Set(project.members.filter(m => m.active !== false).map(m => m.name))
     // A new executor starts on what the project assistant runs: after a one-switch model change, the next task must not
-    // fall back to DSH's default (which may be a plan that ran out). An owner can still pick another model for it.
-    const inherited = project.members.find(m => m.id === COORDINATOR && m.active !== false)?.modelSelection ?? null
+    // fall back to DSH's default (which may be a plan that ran out). Only a catalog-verified pick is inherited: a model
+    // that has since left DSH must not become the first step of every new task. Unknown catalog means no inheritance.
+    const source = project.members.find(m => m.id === COORDINATOR && m.active !== false)?.modelSelection ?? null
+    let inherited = null
+    if (source && this.driver.catalog) {
+      try { inherited = pickModel(this.driver.catalog, source) } catch { inherited = null }
+    }
     const member = { ...EXECUTOR_MEMBER, id, name: names.has(EXECUTOR_MEMBER.name) ? '默认执行者' : EXECUTOR_MEMBER.name, ...(inherited ? { modelSelection: inherited } : {}) }
     this.store.append(project.id, { type: 'member.added', member, by: { kind: 'system' } })
     return project.members.find(m => m.id === id)
@@ -295,7 +300,21 @@ export class Actions {
     if (typeof instructions !== 'string' || instructions.length > MAX_TEXT) throw new Error('项目说明最多 20000 字')
     const members = normalizeMembers(input, project.members)
     // A member run by Claude Code / Codex ignores this field; an old pick left behind must not block saving the project.
-    const selected = members.filter(m => m.active !== false && m.modelSelection && (m.runtimeSelection?.provider ?? 'dsh') === 'dsh').map(m => m.modelSelection)
+    // Only a changed selection is validated. An unchanged selection whose model/provider was removed from DSH is kept
+    // as it was, so the owner can still save a name, persona or another member and then replace that stale pick; if the
+    // owner does change it, the normal pickModel error says exactly what is unavailable.
+    const previous = new Map(project.members.map(m => [m.id, m]))
+    const selected = members
+      .filter(m => m.active !== false && m.modelSelection && (m.runtimeSelection?.provider ?? 'dsh') === 'dsh')
+      .filter(m => {
+        const before = previous.get(m.id)
+        // Switching an external executor back to DSH activates the model field it ignored until now; validate it even
+        // when the stored selection itself did not change.
+        const wasRunner = before?.runtimeSelection?.provider ?? 'dsh'
+        const nowRunner = m.runtimeSelection?.provider ?? 'dsh'
+        return wasRunner !== nowRunner || !sameModelSelection(before?.modelSelection ?? null, m.modelSelection)
+      })
+      .map(m => m.modelSelection)
     if (selected.length) {
       const catalog = await this.driver.modelCatalog()
       // Validates the model and, when one is named, that this model really offers that effort.

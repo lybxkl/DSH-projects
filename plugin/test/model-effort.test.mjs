@@ -25,7 +25,7 @@ function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'mira-model-effort-')); t.after(() => rmSync(root, { recursive: true, force: true }))
   const store = new ProjectStore(root, { warn() {} }); store.load()
   const hubStore = new ProjectStore(join(root, '_hub'), { warn() {} }); hubStore.load(); ensureHub(hubStore)
-  const driver = { deliver() {}, status: () => 'idle', memberModel: () => null, turnOf: () => undefined, async modelCatalog() { return CATALOG } }
+  const driver = { deliver() {}, status: () => 'idle', memberModel: () => null, turnOf: () => undefined, catalog: CATALOG, async modelCatalog() { return CATALOG } }
   const actions = new Actions(store, driver)
   const personal = new PersonalMira(hubStore, driver, store, actions)
   const { projectId: a } = actions.createProject({ name: '项目甲' })
@@ -44,6 +44,12 @@ test('the page reads efforts from the catalog and never treats model default as 
   assert.equal(client.modelKey({ provider: 'ds', model: 'flash', reasoningEffort: 'high' }), JSON.stringify({ provider: 'ds', model: 'flash' }))
   assert.equal(client.samePick({ provider: 'ds', model: 'flash', reasoningEffort: null }, { provider: 'ds', model: 'flash', reasoningEffort: 'low' }), true)
   assert.equal(client.samePick({ provider: 'ds', model: 'flash', reasoningEffort: 'high' }, { provider: 'ds', model: 'flash', reasoningEffort: 'low' }), false)
+  assert.equal(client.modelListed(groups, { provider: 'ds', model: 'flash' }), true)
+  assert.equal(client.modelListed(groups, { provider: 'ds', model: 'removed' }), false)
+  assert.equal(client.modelListed(groups, null), false)
+  assert.equal(client.sameStoredSelection({ provider: 'ds', model: 'flash' }, { provider: 'ds', model: 'flash' }), true)
+  assert.equal(client.sameStoredSelection({ provider: 'ds', model: 'flash', reasoningEffort: null }, { provider: 'ds', model: 'flash' }), false)
+  assert.equal(client.sameStoredSelection(null, null), true)
 })
 
 test('one assistant can be given a model and an effort; the model default is explicit and wrong efforts are refused', async t => {
@@ -131,6 +137,13 @@ test('one switch sets every assistant to the same model and effort, skips extern
   assert.equal(f.hubStore.get(HUB_ID).events.length, beforeHub)
 })
 
+test('a new executor does not inherit a coordinator model that is no longer in the catalog', async t => {
+  const f = setup(t)
+  f.store.append(f.a, { type: 'member.model', memberId: 'coordinator', modelSelection: { provider: 'gone', model: 'gone', reasoningEffort: 'max' } })
+  const executor = f.actions.executorOf(f.store.get(f.a))
+  assert.equal(executor.modelSelection, null)
+})
+
 test('a stale model left on an external runner does not block project settings, and that runner cannot be given a DSH model', async t => {
   const f = setup(t)
   f.store.append(f.a, { type: 'member.added', member: { id: 'claude-worker', kind: 'assistant', role: 'worker', name: '外部执行者', persona: '', modelSelection: { provider: 'gone', model: 'gone', reasoningEffort: 'max' }, runtimeSelection: { provider: 'claude', deviceId: 'local' }, active: true } })
@@ -139,4 +152,62 @@ test('a stale model left on an external runner does not block project settings, 
   await f.actions.configureProject({ projectId: f.a, expectedRevision: project.configRevision ?? 0, name: project.name, instructions: project.instructions, members })
   assert.ok(f.store.get(f.a).configRevision > 0)
   await assert.rejects(f.personal.setModel({ projectId: f.a, member: 'claude-worker', provider: 'ds', model: 'flash' }), /由它自己配置/)
+})
+test('a removed model left untouched does not block saving another project change, but changing it still validates', async t => {
+  const f = setup(t)
+  f.store.append(f.a, { type: 'member.model', memberId: 'coordinator', modelSelection: { provider: 'gone', model: 'gone', reasoningEffort: 'max' } })
+  const project = f.store.get(f.a)
+  const assistants = () => project.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona ?? '', modelSelection: m.modelSelection ?? null, runtimeSelection: m.runtimeSelection ?? null }))
+  // The owner changes the engineer's model while the coordinator still carries a pick whose provider left DSH.
+  const next = assistants().map(m => m.id === 'engineer' ? { ...m, modelSelection: { provider: 'ds', model: 'flash' } } : m)
+  await f.actions.configureProject({ projectId: f.a, expectedRevision: project.configRevision ?? 0, name: project.name, instructions: '换了执行者的模型', members: next })
+  const saved = f.store.get(f.a)
+  assert.equal(saved.instructions, '换了执行者的模型')
+  assert.deepEqual(member(saved, 'coordinator').modelSelection, { provider: 'gone', model: 'gone', reasoningEffort: 'max' })
+  assert.deepEqual(member(saved, 'engineer').modelSelection, { provider: 'ds', model: 'flash' })
+  // Changing the stale pick itself must fail with the normal unavailable-model error; nothing is written.
+  const before = saved.seq
+  await assert.rejects(f.actions.configureProject({ projectId: f.a, expectedRevision: saved.configRevision ?? 0, name: saved.name, instructions: '改了失效的模型', members: assistants().map(m => m.id === 'coordinator' ? { ...m, modelSelection: { provider: 'gone2', model: 'gone2' } } : m) }), /模型不可用/)
+  assert.equal(f.store.get(f.a).seq, before)
+  // Clearing the stale pick is a change and is allowed: it means "follow DSH's default".
+  await f.actions.configureProject({ projectId: f.a, expectedRevision: saved.configRevision ?? 0, name: saved.name, instructions: '清掉失效模型', members: assistants().map(m => m.id === 'coordinator' ? { ...m, modelSelection: null } : m) })
+  assert.equal(member(f.store.get(f.a), 'coordinator').modelSelection, null)
+})
+
+test('saving an opened settings snapshot does not roll back a model changed elsewhere', async t => {
+  const f = setup(t)
+  const before = f.store.get(f.a)
+  const snapshot = before.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona ?? '', modelSelection: m.modelSelection ?? null, runtimeSelection: m.runtimeSelection ?? null }))
+  // Another page changes the coordinator while this settings page is still open.
+  f.store.append(f.a, { type: 'member.model', memberId: 'coordinator', modelSelection: { provider: 'ds', model: 'pro', reasoningEffort: 'high' } })
+  // The settings page submits its old snapshot, omitting the model it did not touch.
+  const payload = snapshot.map(({ modelSelection, ...member }) => member)
+  await f.actions.configureProject({ projectId: f.a, expectedRevision: before.configRevision ?? 0, name: before.name, instructions: '只改说明', members: payload })
+  assert.deepEqual(member(f.store.get(f.a), 'coordinator').modelSelection, { provider: 'ds', model: 'pro', reasoningEffort: 'high' })
+  assert.equal(f.store.get(f.a).instructions, '只改说明')
+})
+
+test('an unchanged stale selection saves even while the catalog itself is unavailable', async t => {
+  const f = setup(t)
+  f.store.append(f.a, { type: 'member.model', memberId: 'coordinator', modelSelection: { provider: 'gone', model: 'gone', reasoningEffort: 'max' } })
+  const project = f.store.get(f.a)
+  const assistants = project.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona ?? '', modelSelection: m.modelSelection ?? null, runtimeSelection: m.runtimeSelection ?? null }))
+  f.driver.modelCatalog = async () => { throw new Error('catalog down') }
+  await f.actions.configureProject({ projectId: f.a, expectedRevision: project.configRevision ?? 0, name: project.name, instructions: '目录不可用时也能保存其它设置', members: assistants })
+  assert.equal(f.store.get(f.a).instructions, '目录不可用时也能保存其它设置')
+  assert.deepEqual(member(f.store.get(f.a), 'coordinator').modelSelection, { provider: 'gone', model: 'gone', reasoningEffort: 'max' })
+})
+
+test('switching an external runner back to DSH validates the stale model it ignored while external', async t => {
+  const f = setup(t)
+  f.store.append(f.a, { type: 'member.added', member: { id: 'claude-worker', kind: 'assistant', role: 'worker', name: '外部执行者', persona: '', modelSelection: { provider: 'gone', model: 'gone' }, runtimeSelection: { provider: 'claude', deviceId: 'local' }, active: true } })
+  const project = f.store.get(f.a)
+  const assistants = () => project.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona ?? '', modelSelection: m.modelSelection ?? null, runtimeSelection: m.runtimeSelection ?? null }))
+  const switched = assistants().map(m => m.id === 'claude-worker' ? { ...m, runtimeSelection: null } : m)
+  await assert.rejects(f.actions.configureProject({ projectId: f.a, expectedRevision: project.configRevision ?? 0, name: project.name, instructions: '切回 DSH', members: switched }), /模型不可用/)
+  assert.deepEqual(member(f.store.get(f.a), 'claude-worker').runtimeSelection, { provider: 'claude', deviceId: 'local' })
+  // Clearing the ignored stale model is the explicit recovery; then the switch sticks.
+  const cleared = assistants().map(m => m.id === 'claude-worker' ? { ...m, runtimeSelection: null, modelSelection: null } : m)
+  await f.actions.configureProject({ projectId: f.a, expectedRevision: f.store.get(f.a).configRevision ?? 0, name: project.name, instructions: '切回 DSH', members: cleared })
+  assert.equal(member(f.store.get(f.a), 'claude-worker').runtimeSelection, null)
 })

@@ -4,7 +4,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { ProjectStore } from '../store.js'
 import { createTools, visibleTo } from '../tools.js'
-import { presentNativeTools } from '../native-tools.js'
+import { deniedNativeTools, nativeToolNames, presentNativeTools, warmNativeTools } from '../native-tools.js'
 import { rolePrompt, wakeText, continuityNotice, NUDGE, UNANSWERED } from '../protocol.js'
 import { NodeClient } from './node-client.js'
 import { readWorkspaceFile, FILE_CHUNK_BYTES } from '../files.js'
@@ -13,6 +13,9 @@ const digest = value => createHash('sha256').update(value).digest('hex')
 const NATIVE = new Set(['read', 'read_image', 'write', 'edit', 'bash', 'grep', 'glob'])
 
 export async function applyContainerNode(ctx) {
+  // Mounting a native root needs the registry class before the first Agent is created; the main apply()
+  // starts the same import, but this runtime is an independent entry and must not race it.
+  await warmNativeTools(ctx.logger)
   const remote = new NodeClient(process.env.MIRA_NODE_SOCKET, process.env.MIRA_NODE_CAPABILITY)
   const hello = await remote.rpc({ op: 'hello' }), store = new ProjectStore('', ctx.logger)
   let after = 0
@@ -34,9 +37,14 @@ export async function applyContainerNode(ctx) {
   })
   ctx.on('agent/created', ({ agent }) => {
     if (agent.id !== hello.sessionId) return
-    const inherited = ctx.tools.schemas().map(tool => tool.name).filter(name => name !== 'run_code')
+    const mounted = presentNativeTools(agent)
+    const nativeNames = nativeToolNames(agent)
+    if (!mounted && nativeNames.length === 0) throw new Error('原生工具根未安装，容器运行时无法保证工具边界')
+    if (!mounted && nativeNames.every(name => name === 'run_code')) throw new Error('容器 DSH 只有 PTC 的 run_code 根，无法提供项目平台工具')
+    // The preset's native file/shell tools are part of what this container is allowed to do when the host granted
+    // nativeExecution; deny only the tools inherited from outside the preset (and run_code) in that case.
+    const inherited = deniedNativeTools(agent, hello.nativeExecution ? NATIVE : new Set())
     if (inherited.length) agent.ctx.tools.restrict({ deny: inherited })
-    presentNativeTools(agent)
     agent.ctx.systemPrompt.section({ name: 'mira-projects:container-role', order: 10100, interpolate: false, text: rolePrompt(project, hello.key) })
     agent.ctx.on('agent/error', ({ error }) => { turn.error = error || new Error('DSH turn failed') })
     for (const { definition } of defs) agent.ctx.tools.register(defineTool({ ...definition, execute: async (args, exec) => {
@@ -89,7 +97,7 @@ export async function applyContainerNode(ctx) {
     const resolved = await controller.resolveAgent(hello.sessionId)
     if ('error' in resolved) throw resolved.error
     const agent = resolved.agent
-    const unexpected = agent.ctx.tools.schemas().map(t => t.name).filter(name => !allowed.has(name))
+    const unexpected = nativeToolNames(agent).filter(name => !allowed.has(name))
     if (unexpected.length) throw new Error('Container preset exposed unexpected tools: ' + unexpected.join(','))
     await ctx.sessions.flush(agent.session)
     await remote.rpc({ op: 'ready' })

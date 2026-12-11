@@ -868,6 +868,9 @@ window.__ModuleLoader__.load({
 			const [instructions, setInstructions] = useState(project.instructions || "");
 			const [revision] = useState(project.configRevision || 0);
 			const [members, setMembers] = useState(() => project.members.filter(m => m.kind === "assistant" && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona || "", modelSelection: m.modelSelection || null, runtimeSelection: m.runtimeSelection || null })));
+			// The models this form opened with: an untouched member's pick is omitted on save, so a model changed
+			// meanwhile elsewhere is not rolled back by this snapshot.
+			const [baseline] = useState(() => new Map(project.members.map(m => [m.id, m])));
 			// What new tasks get; the server never retargets a task that is already open.
 			const [workspaceMode, setWorkspaceMode] = useState(project.workspace?.mode === "worktree" ? "worktree" : "shared");
 			const [gitlabEnabled, setGitlabEnabled] = useState(Boolean(project.gitlab));
@@ -876,11 +879,12 @@ window.__ModuleLoader__.load({
 			const [targetBranch, setTargetBranch] = useState(project.gitlab?.targetBranch || "main");
 			const [tokenEnv, setTokenEnv] = useState(project.gitlab?.tokenEnv || "GITLAB_TOKEN");
 			const [catalog, setCatalog] = useState([]);
+			const [catalogReady, setCatalogReady] = useState(false);
 			const [error, setError] = useState(null);
 			const [busy, setBusy] = useState(false);
 			useEffect(() => {
 				let alive = true;
-				fetch("api/mira-projects/models", { credentials: "same-origin" }).then(async r => { const data = await r.json(); if (!r.ok) throw Error(data.error || "模型列表暂不可用"); if (alive) setCatalog(data.groups || []); }).catch(e => { if (alive) setError(e.message); });
+				fetch("api/mira-projects/models", { credentials: "same-origin" }).then(async r => { const data = await r.json(); if (!r.ok) throw Error(data.error || "模型列表暂不可用"); if (alive) { setCatalog(data.groups || []); setCatalogReady(true); } }).catch(e => { if (alive) setError(e.message); });
 				return () => { alive = false; };
 			}, []);
 			const update = (index, patch) => setMembers(list => list.map((m, i) => i === index ? { ...m, ...patch } : m));
@@ -888,7 +892,15 @@ window.__ModuleLoader__.load({
 			const models = catalog.flatMap(group => group.models.map(model => ({ value: JSON.stringify({ provider: group.id, model: model.id }), label: `${group.name || group.id} / ${model.name || model.id}` })));
 			const save = async event => {
 				event.preventDefault(); setBusy(true); setError(null);
-				try { await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members, workspaceMode, gitlab: gitlabEnabled ? { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } : null }); onClose(); }
+				try {
+					const payload = members.map(member => {
+						const before = member.id ? baseline.get(member.id) : undefined;
+						if (!before || !sameStoredSelection(before.modelSelection, member.modelSelection)) return member;
+						const { modelSelection: _unchanged, ...rest } = member;
+						return rest;
+					});
+					await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members: payload, workspaceMode, gitlab: gitlabEnabled ? { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } : null }); onClose();
+				}
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
 			};
@@ -906,9 +918,15 @@ window.__ModuleLoader__.load({
 					const runner = member.runtimeSelection?.provider || "dsh";
 					const efforts = modelEfforts(catalog, selected);
 					const effort = selected && selected.reasoningEffort ? selected.reasoningEffort : "";
-					// An old effort can outlive its catalog entry. Keep the select usable so the owner can go back to
-					// the model default; a disabled select would make the whole project unsaveable.
-					const clearable = Boolean(selected);
+					// An old effort can outlive its catalog entry even when the model is still listed; keep the select
+					// usable then so the owner can go back to the model default.
+					// The dropdown keeps a removed model visible so its owner can see what is stored, but an effort
+					// cannot be written against it: only a listed model can be validated. Re-pick the model or choose
+					// "follow DSH default" instead.
+					// An empty catalog means the server could not read any provider; that is not evidence that this
+					// member's model was removed, so do not call it stale or disable the effort control on that basis.
+					const catalogKnown = catalogReady && catalog.length > 0;
+					const listed = catalogKnown && modelListed(catalog, selected);
 					return h("fieldset", { key: member.id || `new-${index}`, className: "mp-member-settings", "data-member-id": member.id || "new" },
 						h("legend", null, member.role === "memory" ? "记忆助理" : isProjectExecutor(member) ? "执行者" : member.name),
 						h("label", null, member.role === "memory" ? "成员名" : "名称", h("input", { value: member.name, maxLength: 40, required: true, readOnly: member.id === "mira" || isProjectExecutor(member), onChange: e => update(index, { name: e.target.value }) })),
@@ -920,12 +938,13 @@ window.__ModuleLoader__.load({
 							h("option", { value: "" }, "跟随 DSH 默认模型"),
 							value && !models.some(m => m.value === value) ? h("option", { value }, `${selected.provider} / ${selected.model}（当前配置）`) : null,
 							models.map(m => h("option", { key: m.value, value: m.value }, m.label)))),
-						h("label", null, "思考强度", h("select", { value: effort, disabled: runner !== "dsh" || !clearable, "aria-label": `${member.name}思考强度`, onChange: e => update(index, { modelSelection: { ...selected, reasoningEffort: e.target.value || null } }) },
-							!selected ? h("option", { value: "" }, "先选模型") : [
+						h("label", null, "思考强度", h("select", { value: effort, disabled: runner !== "dsh" || !listed, "aria-label": `${member.name}思考强度`, onChange: e => update(index, { modelSelection: { ...selected, reasoningEffort: e.target.value || null } }) },
+							!selected ? h("option", { value: "" }, "先选模型") : !listed ? h("option", { value: effort }, "先重新选择模型") : [
 								h("option", { key: "default", value: "" }, efforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
 								effort && !efforts.some(x => x.id === effort) ? h("option", { key: "stale", value: effort }, `${effort}（已不在列表）`) : null,
 								efforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
 							])),
+						selected && !listed && runner === "dsh" ? h("p", { className: "mp-create-note" }, "当前模型已不在 DSH 的列表里；请重新选择模型，或选「跟随 DSH 默认模型」。") : null,
 						runner !== "dsh" ? h("p", { className: "mp-create-note" }, `${RUNNER_NAMES[runner] || runner} 用它自己配置的模型，上面的「使用模型」和「思考强度」对它不起作用。它的任务没有 DSH 对话：在项目的任务列表里点开，可以留言，也可以拿到「在终端接着做」的命令。`) : null,
 						member.role === "worker" && !isProjectExecutor(member) ? h(Btn, { quiet: true, disabled: busy, onClick: () => setMembers(list => list.filter((_, i) => i !== index)) }, "移除") : null);
 				}; const workers = members.filter(m => m.role === "worker" && !isProjectExecutor(m) && m.active !== false).length; return [
@@ -2263,6 +2282,11 @@ window.__ModuleLoader__.load({
 			}
 			return out.join(" ");
 		}
+		/** Whether the catalog still lists the selected provider and model. */
+		function modelListed(groups, selection) {
+			if (!selection) return false;
+			return Boolean(((groups || []).find(g => g.id === selection.provider) || {}).models?.some(m => m.id === selection.model));
+		}
 		/** The effort choices a catalog model offers, from the catalog the page already holds. */
 		function modelEfforts(groups, selection) {
 			if (!selection) return [];
@@ -2282,6 +2306,14 @@ window.__ModuleLoader__.load({
 		/** The part a model picker compares: provider and model, never the effort. */
 		function modelKey(selection) {
 			return selection ? JSON.stringify({ provider: selection.provider, model: selection.model }) : "";
+		}
+		/** Whether two stored picks are the exact same instruction, including an absent effort versus an explicit model default. */
+		function sameStoredSelection(a, b) {
+			const left = a ?? null, right = b ?? null;
+			if (left === right) return true;
+			if (!left || !right || left.provider !== right.provider || left.model !== right.model) return false;
+			const hasLeft = Object.prototype.hasOwnProperty.call(left, "reasoningEffort"), hasRight = Object.prototype.hasOwnProperty.call(right, "reasoningEffort");
+			return hasLeft === hasRight && (!hasLeft || (left.reasoningEffort ?? null) === (right.reasoningEffort ?? null));
 		}
 		/** Whether a configured pick is already what a session runs. An explicit effort must match; "model default" matches any effort. */
 		function samePick(configured, running) {
@@ -3163,15 +3195,19 @@ window.__ModuleLoader__.load({
 			if (closed) return h(Section, { label: "执行" }, h("p", { className: "mp4-muted" }, `由 ${used} 执行，任务已结束`), thread.handoff ? h("p", { className: "mp4-muted mp4-note" }, handoffNote(thread.handoff)) : null);
 			const key = sel => modelKey(sel);
 			const efforts = modelEfforts(groups, current), effort = current && current.reasoningEffort ? current.reasoningEffort : "";
-			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalog, "aria-label": "模型", onChange: e => {
+			// A removed model cannot be sent back for validation; require a new pick before an effort can be changed.
+			// An empty catalog (every provider failed) is unknown, not evidence that the current model is gone.
+			const catalogKnown = Boolean(catalog?.groups?.length);
+			const stale = Boolean(current && catalogKnown && !find(current));
+			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalogKnown, "aria-label": "模型", onChange: e => {
 				const picked = e.target.value;
 				return picked ? call("setTaskModel", { ...JSON.parse(picked), reasoningEffort: null }) : call("setTaskModel", { model: "default" });
 			} },
 				current ? (thread.modelSelection ? h("option", { key: "follow", value: "" }, "跟随执行者") : null) : h("option", { value: "" }, catalog ? fallback : "正在读取模型…"),
 				current && !find(current) ? h("option", { value: key(current) }, modelLabel(current)) : null,
 				groups.map(g => h("optgroup", { key: g.id, label: g.name || g.id }, g.models.map(m => h("option", { key: m.id, value: key({ provider: g.id, model: m.id }) }, m.name || m.id)))));
-			const effortControl = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || !catalog || !current || (!efforts.length && !effort), "aria-label": "思考强度", onChange: e => call("setTaskModel", { provider: current.provider, model: current.model, reasoningEffort: e.target.value || null }) },
-				!current ? h("option", { value: "" }, "先选模型") : [
+			const effortControl = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || !catalogKnown || !current || stale || (!efforts.length && !effort), "aria-label": "思考强度", onChange: e => call("setTaskModel", { provider: current.provider, model: current.model, reasoningEffort: e.target.value || null }) },
+				!current ? h("option", { value: "" }, "先选模型") : stale ? h("option", { value: effort }, "先重新选择模型") : [
 					h("option", { key: "default", value: "" }, efforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
 					effort && !efforts.some(x => x.id === effort) ? h("option", { key: "stale", value: effort }, `${effort}（已不在列表）`) : null,
 					efforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
@@ -3188,6 +3224,7 @@ window.__ModuleLoader__.load({
 					Object.keys(EXECUTOR_NAMES).map(id => h("option", { key: id, value: id, disabled: id !== "dsh" && !runtimes[id] && next !== id }, EXECUTOR_NAMES[id] + (id === "dsh" || runtimes[id] ? "" : "（这台机器没装）"))))),
 				models ? row("model", "模型", models) : null,
 				effortControl ? row("effort", "思考强度", effortControl) : null,
+				stale && next === "dsh" ? h("p", { className: "mp4-muted mp4-note" }, "当前模型已不在 DSH 的列表里；请先重新选择模型" + (thread.modelSelection ? "，或选「跟随执行者」" : "；改执行者的模型或一键统一会在下一次运行生效") + "。") : null,
 				h("div", { className: "mp4-setline" },
 					h("span", { className: "mp4-setline-k mp4-setline-plain mp4-muted mp4-ell" }, status),
 					held
@@ -3408,6 +3445,8 @@ window.__ModuleLoader__.load({
 			const value = modelKey(agent.configured);
 			const efforts = modelEfforts(data.groups, agent.configured);
 			const effort = agent.configured && agent.configured.reasoningEffort ? agent.configured.reasoningEffort : "";
+			const catalogKnown = (data.groups || []).length > 0;
+			const listed = catalogKnown && modelListed(data.groups, agent.configured);
 			const external = Boolean(agent.runtime && agent.runtime !== "dsh");
 			const where = agent.projectId ? `「${agent.projectName}」的${agent.name}` : "你自己（个人助理）";
 			const role = p?.roleLabel || (agent.projectId ? AGENT_ROLE[agent.role] || "" : "");
@@ -3430,12 +3469,13 @@ window.__ModuleLoader__.load({
 							options.map(o => h("option", { key: o.value, value: o.value }, o.label)))),
 						external ? h("p", { className: "mp4-muted mp4-note" }, `${RUNNER_NAMES[agent.runtime] || agent.runtime} 用它自己配置的模型，这里的模型与思考强度不会生效。`) : null,
 						h("div", { key: "effort", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "思考强度"),
-							h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || external || !agent.configured, "aria-label": `${where}的思考强度`, onChange: e => onChange(agent, value, e.target.value || null) },
-								!agent.configured ? h("option", { value: "" }, "先选模型") : [
+							h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || external || !catalogKnown || !listed, "aria-label": `${where}的思考强度`, onChange: e => onChange(agent, value, e.target.value || null) },
+								!agent.configured ? h("option", { value: "" }, "先选模型") : !listed ? h("option", { value: effort }, "先重新选择模型") : [
 									h("option", { key: "default", value: "" }, efforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
 									effort && !efforts.some(x => x.id === effort) ? h("option", { key: "stale", value: effort }, `${effort}（已不在列表）`) : null,
 									efforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
 								])))),
+				agent.configured && catalogKnown && !listed && !external ? h("p", { className: "mp4-muted mp4-note" }, "当前模型已不在 DSH 的列表里；请重新选择模型，或选「跟随默认」。") : null,
 				h("div", { className: "mp4-setgroup" }, h("h4", null, "什么时候醒"),
 					h("div", { className: "mp4-setlist" }, p ? p.wakes.map((w, i) => h("div", { key: i, className: "mp4-setline" }, typeof w === "string" ? h("span", { className: "mp4-setline-k mp4-setline-plain" }, w) : h("span", { className: "mp4-setline-k" }, w.name, h("small", null, w.detail)))) : line("loading", "正在读取…", ""))),
 				h("div", { className: "mp4-setgroup" }, h("h4", null, p?.example ? `每轮读到的说明，以「${p.example.title}」为例` : "每轮读到的说明"),
@@ -6500,7 +6540,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.executionRows = executionRows;
 		exports.livePosts = livePosts;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
-		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
+		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;

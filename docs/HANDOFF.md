@@ -1,17 +1,18 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-10
+更新时间：2026-12-11
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.11`
+- 当前版本：`0.1.12`
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.11` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.11`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.11
+- 最新提交：`v0.1.12` 的发布提交（见下面的 tag）
+- 最新 tag：`v0.1.12`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.12
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
 - 安装入口：`github:lybxkl/DSH-projects`
+- v0.1.12 内容：DSH 0.2.3-alpha.4 兼容（模型目录、原生工具根注册表、容器/Postgres 运行时、Cordis peer）；已下线模型不再阻塞项目设置保存，新执行者只继承目录里仍存在的模型；设置页并发保存不再回滚别处刚改的模型；模型目录失败时回退旧接口，空目录不再误判模型下线；容器原生工具白名单与原生根失败降级修正（见 2.9）
 - v0.1.11 内容：项目设置、任务右栏与助理详情可选思考强度；个人助理「助理与模型」页可一键统一所有 DSH 助理的模型与强度，外部执行器跳过，可选清进行中任务自己的模型；修正旧配置换模型、外部执行器旧模型阻塞保存、失效强度无法清除、任务无法清回跟随执行者等问题，并让配置在每个 `agent/pre-step` 从下一步生效
 - v0.1.10 内容：项目设置「高级」可改工作副本与 GitLab（只影响之后新开的任务，按任务固定工作副本计划；合并只认本任务的 MR，关闭 GitLab 后验收不再合并）；执行者提示、浮动看板与 Mira 验收说明同步
 - v0.1.9 内容：侧栏折叠不活跃项目（含待处理汇总与当前项目保留）、成员/任务模型真正落到会话（会话内手动选择不被改回）
@@ -99,7 +100,7 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 
 问题：项目设置里给执行者选了模型，派单后任务会话仍跑 DSH 默认模型。
 
-原因：旧实现依赖 `installModelSelection(ctx, source)` 的第二个参数（`source.current`）。当前 DSH（0.2.3-alpha.3）的 `@deepseek-ai/dsh-agent` 只保留了一个参数，用它安装“模型切换提示”的 pre-step 监听，**不再读取任何来源对象**；会话真正使用的模型来自 Session 自身的 `modelSelection` 投影（`model/selection` 与 `request/header` 事件），没有记录时落到 `AgentOptions` 或 DSH 默认。于是成员选择只影响展示，不影响执行。
+原因：旧实现依赖 `installModelSelection(ctx, source)` 的第二个参数（`source.current`）。当前 DSH（0.2.3-alpha.4）的 `@deepseek-ai/dsh-agent` 只保留了一个参数，用它安装“模型切换提示”的 pre-step 监听，**不再读取任何来源对象**；会话真正使用的模型来自 Session 自身的 `modelSelection` 投影（`model/selection` 与 `request/header` 事件），没有记录时落到 `AgentOptions` 或 DSH 默认。于是成员选择只影响展示，不影响执行。
 
 现在：
 
@@ -110,7 +111,7 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 
 边界：**在会话里手动换的模型归你，之后每一轮都不会被改回**（包括重启 DSH 之后）：插件在项目日志里记着自己最后写到会话上的模型，读回来发现会话跑的已经不是它，就认为是你在这里选的，不再覆盖。只有「设置变了」才会重新下发——改执行者的模型、或改这个任务右栏的模型（`thread.modelSelection`，优先级最高）；设置一直没变时，不会每轮重写。
 
-如果保存的模型后来从网关下线，会话会按 DSH 的“模型不可用”报错停下，而不是悄悄退回默认；在设置里换一个即可恢复。
+如果保存的模型后来从网关下线，会话会按 DSH 的“模型不可用”报错停下，而不是悄悄退回默认；设置页不会被这个旧模型卡住，换成新模型或清回跟随默认即可恢复。失效模型的「思考强度」下拉会禁用，任务右栏和助理详情会提示先换模型。
 
 升级说明：这次修复之前建立的会话没有“插件写过什么”的记录，第一次升级后会按项目设置补写一次模型；如果那个会话曾经被手动改过模型，这一次会被覆盖，之后不会再发生。
 
@@ -138,7 +139,7 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 
 - `modelSelection = { provider, model, reasoningEffort? }`。`reasoningEffort` 是模型目录 `reasoning.efforts[].id`；显式 `null` 表示「模型默认」，和旧配置里没有这个字段不同：旧配置继续沿用会话当前强度（`driver.js` 的 `applyConfiguredModel`），显式 null 会真正把会话切回模型默认。空字符串 `''` 在成员归一化和动作入口都按 `null` 存，页面上清空下拉不会留下第三种写法。
 - 强度必须属于所选模型；不在列表里会报「没有…这一档思考强度；可选：…」。项目设置保存、任务选择、单助理设置、一键统一都走同一套 `pickModel` 校验。旧配置换模型时，如果目录已经加载，会话原来继承的强度只在新模型也提供同 id 时才带过去；否则用新模型的默认，避免下一步被 DSH 拒绝。
-- 界面：项目设置的成员行、任务右栏「执行」、助理详情各有一个「思考强度」下拉，第一项「模型默认」；换模型会把强度重置为模型默认，避免把旧模型的强度带过去。模型目录里已经没有的旧强度仍会显示为「…（已不在列表）」，并且下拉保持可用，可以选回「模型默认」——否则项目设置会永远保存不了。
+- 界面：项目设置的成员行、任务右栏「执行」、助理详情各有一个「思考强度」下拉，第一项「模型默认」；换模型会把强度重置为模型默认，避免把旧模型的强度带过去。模型目录里已经没有的旧强度仍会显示为「…（已不在列表）」；模型本身还在目录里时下拉保持可用，可以选回「模型默认」。模型本身已下线时，强度下拉禁用并提示先换模型，模型下拉仍可改选或清回默认；项目设置保存只校验本次改动过的选择，旧模型不会卡住保存（见 2.9）。
 - 外部执行器（Claude Code / Codex）的模型归它自己：项目设置、助理详情禁用模型与强度控件并说明；`personal.setModel` / `hub_set_model` 直接拒绝；`configureProject` 不校验外部执行器留下的旧模型（否则一个已经失效的旧模型会阻塞整个项目设置）；一键统一跳过并计数。
 - 任务自己的模型选择可以清掉：任务右栏模型下拉在任务有自己选择时提供「跟随执行者」，服务端写 `thread.modelSelection: null`。任务自己的选择优先于成员；清掉后回到成员。
 - 一键统一：`personal.setAllModels` / `hub_set_all_models` / 页面 `setAllModels`。覆盖个人助理 + 每个项目所有启用的助理；跳过外部执行器并在结果里列出；可选 `includeTasks` 把进行中任务自己的模型清回跟随执行者（已完成/已归档不动）。结果含更新、未变、跳过、失败；部分项目日志写失败时继续改其它项目并回报失败，`ok` 为 false。页面确认只统计 DSH 助理（外部执行器另计并说明会跳过）；结果有失败时显示「部分完成」。
@@ -147,6 +148,31 @@ DSH 会把完成回合里的工具调用折叠起来。原来的任务执行者�
 - 服务端不改 `project.configRevision`，所以已开的会话不被重建；`agent/inbox/inserted`、`agent/created` 和每个 `agent/pre-step` 都会在需要时把配置写到 Session，因此改动从下一步生效（同一轮的工具后续步骤也算），不必等下一次唤醒。旧的 `model.applied` 记录如果带着当时继承的强度，按 provider/model 路由识别，不会被误当成新指令去覆盖用户在会话里改的模型。
 
 代码位置：`members.js` 的 `normalizeMembers`/`pickModel`/`sameModelSelection`/`selectionLabel`；`actions.js` 的 `setTaskModel`/`configureProject`/`executorOf`；`driver.js` 的 `applyConfiguredModel`/`watchModel`；`index.js` 的 `agent/pre-step` 应用；`personal.js` 的 `models`/`setModel`/`setAllModels`；`http.js` 的 `setTaskModel`/`setModel`/`setAllModels` 路由与 `taskModel`；`hub-tools.js` 的 `hub_set_model`/`hub_set_all_models`；`client.js` 的 `ProjectSettings`、`TaskRunner`、`AgentDetail`、`AgentModels` 与 `modelEfforts`/`effortTag`/`samePick`。
+
+### 2.9 DSH 0.2.3-alpha.4 兼容与失效模型恢复
+
+DSH 0.2.3 把模型目录从 SessionController 移到 `modelController`，把工具执行器换成了根注册表。插件同步了两条调用链，并保留旧 API 回退：
+
+- `driver.modelCatalog` 优先 `ctx.get("modelController").catalog()`；旧 `controller.modelCatalog` 作为回退，新服务抛错时也会落到旧接口。设置页、任务右栏、个人助理「助理与模型」的模型列表不再返回 503。
+- 运行时用 `ctx.tools.setRoot(new NativeToolRegistry())` 安装原生根；工具清单用 `getAll(agent)`，注册表用 `registrations.getAll(agent)`，不再调用已移除的 `ctx.tools.schemas()` / `setExecutor()` / `presentAs()`。旧分支只给老宿主留着。
+- 容器与 Postgres 运行时在创建 Agent 之前 `await warmNativeTools()`，避免快照创建时根注册表还没加载。
+- 原生根没装上时运行时不再继续投递：Postgres 与容器都会报「原生工具根未安装」或「只有 PTC 的 run_code 根」，不会把 `run_code` 误报成预设越权。`setRoot` 失败时仍会尝试旧 `presentAs`/`setExecutor`；宿主对失败唤醒仍按原有 5 秒退避重试。
+- 容器在 `hello.nativeExecution` 为真时保留 `read/read_image/write/edit/bash/grep/glob`，只拒绝预设之外继承来的工具；此前 `deniedNativeTools` 会把它们一起拒绝。
+- 两处 `package.json` 的 `@deepseek-ai/cordis` peer 对齐到 `~4.2.0-alpha.3`。
+
+宿主侧改动要重启 DSH 才生效；浏览器热更新只替换前端页面。
+
+已知边界：会话里手动选过的模型优先；设置值没变时不会强行把会话拉回配置值（要恢复可先选另一个再选回）。设置页仍以整张成员表提交，另一页同时新增/移除成员时可能被旧快照覆盖；风险低于模型回滚，暂未单独加成员修订号。模型目录每次设置页刷新都会重建，尚未做服务端缓存。
+
+已下线模型的恢复规则：
+
+- 项目设置保存时只校验**这次改动过的** `modelSelection`。某个成员保留了已经下线、但这次没有改动的旧模型时，保存项目名、职责或别人的模型仍会成功；只有用户真的改这个旧选择时才报「模型不可用」。
+- 失效模型的「思考强度」下拉禁用，并提示重新选择模型或选「跟随默认」；模型下拉仍保留「当前配置」一项，用户可以改选新模型，也可以清回跟随默认。清空是允许的变更。
+- 任务右栏和助理详情用同一套判断：失效模型不能改强度，但仍能换模型或清回默认；项目设置不再因为另一个成员的旧模型而永远保存不了。
+- `setTaskModel`、`personal.setModel`、`personal.setAllModels` 仍然按新选择走 `pickModel` 完整校验；一键统一可以直接把全部 DSH 助理从失效模型换成可用模型。
+- 新执行者只继承**目录里仍然存在**的协调员模型（启动时会预热目录）；目录里没有或目录还没读到时留空，跟随 DSH 默认，不会把已下线的模型带进新任务。
+- 项目设置保存时，页面把没改过的成员 `modelSelection` **省略**（`client.js` 的 `baseline`/`sameStoredSelection`），服务端 `normalizeMembers` 对省略的既有成员保留当前值；另一页刚改的模型不会被设置页的旧快照回滚。
+- 模型目录返回 503 或 `groups: []` 时按“目录暂不可用”处理，不再把仍然有效的模型标成已下线；思考强度在目录不可用时仍禁用，等目录恢复后再判断。
 
 ## 3. 关键数据流
 
@@ -239,6 +265,7 @@ artifact_publish / project_files_write
 - `mira`、`agent-profile`、`task-banner`、`delivery-order`、`tool-masks`、`wake-view`：58/58 通过
 - `package.json` 与 `plugin/package.json` 版本一致
 - `npm pack --dry-run` 包含 `plugin/lib` 下的相关文件
+- 2026-12-11（DSH 兼容与失效模型，两遍审计后）：`task-model`/`members`/`model-effort`/`native-tools`/`v4-native` 合计 **65/65** 通过；新增用例覆盖模型目录新服务与旧接口回退（含新服务抛错）、未改动失效模型不阻塞保存、改动失效模型仍拒绝、外部执行器切回 DSH 时校验旧模型、设置页并发保存不回滚别处刚改的模型、新执行者不继承已下线模型、原生根注册与旧 presentation 回退、容器原生工具白名单、按 Agent 读工具清单。核心 14 个测试文件回归 **130/130**；`package-root` 1/1。联合跑 `personal` 时 6 例失败为本机既有 `EPERM` 临时目录清理与 symlink 限制，与本次改动无关。
 
 2026-12-07（设置页可改工作副本与 GitLab）：
 
@@ -285,6 +312,9 @@ artifact_publish / project_files_write
 
 8. 设置里的工作副本/GitLab 改动不追溯已开的任务。
     要换已经在跑的任务的目录只能新开任务；已经提的 MR 不会因为关闭 GitLab 而被关闭，需要到 GitLab 里自己处理。
+
+9. 已下线的模型不会自动清掉。
+    设置页允许保留未改动的旧选择，避免阻塞其它修改；正在按该模型跑的会话仍会报「模型不可用」。要让该助理恢复，换一个目录里的模型或清回跟随默认，改完从下一步生效。
 
 ## 7. 下次发布步骤
 

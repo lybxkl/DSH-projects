@@ -1,7 +1,7 @@
 /** DSH host for the Postgres lab. Only project platform tools are executable. */
 import { createHash, randomUUID } from 'node:crypto'
 import { createTools, visibleTo } from '../tools.js'
-import { presentNativeTools } from '../native-tools.js'
+import { deniedNativeTools, nativeToolNames, presentNativeTools } from '../native-tools.js'
 import { rolePrompt, wakeText, continuityNotice, NUDGE, UNANSWERED } from '../protocol.js'
 
 export class PostgresSessionHost {
@@ -23,9 +23,12 @@ export class PostgresSessionHost {
     const allowed = new Set(defs.map(t => t.definition.name))
     // Native tools could bypass the event log and fences. Until execution is
     // containerized, both their model visibility and actual dispatch are denied.
-    const native = this.ctx.tools.schemas().map(t => t.name).filter(name => name !== 'run_code')
+    const mounted = presentNativeTools(agent)
+    const nativeNames = nativeToolNames(agent)
+    if (!mounted && nativeNames.length === 0) throw new Error('原生工具根未安装，运行时无法保证工具边界')
+    if (!mounted && nativeNames.every(name => name === 'run_code')) throw new Error('DSH 环境只有 PTC 的 run_code 根，运行时需要原生工具根')
+    const native = deniedNativeTools(agent)
     if (native.length) agent.ctx.tools.restrict({ deny: native })
-    presentNativeTools(agent)
     agent.ctx.tools.guard(exec => {
       const current = this.slots.get(agent.id)
       return current !== slot || slot.lost || this.stopped || !allowed.has(exec.name) ? '运行时会话只允许当前认领的项目平台工具' : undefined
@@ -95,7 +98,7 @@ export class PostgresSessionHost {
       agent = slot.agent = resolved.agent
       this.register(agent)
       if (slot.allowed) {
-        const unexpected = agent.ctx.tools.schemas().map(t => t.name).filter(name => !slot.allowed.has(name))
+        const unexpected = nativeToolNames(agent).filter(name => !slot.allowed.has(name))
         if (unexpected.length) throw new Error('DSH preset exposes tools outside the project platform: ' + unexpected.join(', '))
       }
       if (slot.lost || this.stopped) throw new Error('Host stopped before delivery')

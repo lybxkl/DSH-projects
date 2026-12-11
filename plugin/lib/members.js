@@ -23,23 +23,29 @@ export function normalizeMembers(input, previous) {
     if (RESERVED.has(normalized) || names.has(normalized)) throw new Error('成员名不能重复或使用用户名称')
     if (id === 'mira' && name !== existing.name) throw new Error('记忆助理的名称不能改')
     if (typeof raw.persona !== 'string' || raw.persona.length > 4000) throw new Error('成员职责说明最多 4000 字')
-    let modelSelection = null
-    if (raw.modelSelection !== null && raw.modelSelection !== undefined) {
-      const value = raw.modelSelection
-      if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'model', 'reasoningEffort'].includes(k))) throw new Error('模型配置只接受 provider、model 和 reasoningEffort')
-      for (const key of ['provider', 'model']) if (typeof value[key] !== 'string' || !MODEL_ID.test(value[key])) throw new Error('模型配置需要有效的 provider 和 model')
-      // An effort is a catalog id or null: null says "the model's own default" out loud, which is different from an
-      // old selection that never named one (that one keeps whatever effort the conversation already runs with).
-      let effort
-      const hasEffort = Object.prototype.hasOwnProperty.call(value, 'reasoningEffort')
-      if (hasEffort) {
-        const named = value.reasoningEffort
-        // '' is accepted as the model default too: the action paths already read it that way, and a page that
-        // clears a select can send it. It is stored as null so every reader sees one spelling.
-        if (named !== null && named !== '' && (typeof named !== 'string' || !MODEL_ID.test(named))) throw new Error('思考强度需要是模型目录里的 id，或 null（模型默认）')
-        effort = named === '' ? null : named
+    // An omitted modelSelection means "leave this member's stored pick alone": a settings page can send only what its
+    // owner changed without rolling back a model picked meanwhile on the assistant page. New members start with null;
+    // an explicit null is still a request to clear the pick.
+    let modelSelection = existing?.modelSelection ?? null
+    if (raw.modelSelection !== undefined) {
+      if (raw.modelSelection === null) modelSelection = null
+      else {
+        const value = raw.modelSelection
+        if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'model', 'reasoningEffort'].includes(k))) throw new Error('模型配置只接受 provider、model 和 reasoningEffort')
+        for (const key of ['provider', 'model']) if (typeof value[key] !== 'string' || !MODEL_ID.test(value[key])) throw new Error('模型配置需要有效的 provider 和 model')
+        // An effort is a catalog id or null: null says "the model's own default" out loud, which is different from an
+        // old selection that never named one (that one keeps whatever effort the conversation already runs with).
+        let effort
+        const hasEffort = Object.prototype.hasOwnProperty.call(value, 'reasoningEffort')
+        if (hasEffort) {
+          const named = value.reasoningEffort
+          // '' is accepted as the model default too: the action paths already read it that way, and a page that
+          // clears a select can send it. It is stored as null so every reader sees one spelling.
+          if (named !== null && named !== '' && (typeof named !== 'string' || !MODEL_ID.test(named))) throw new Error('思考强度需要是模型目录里的 id，或 null（模型默认）')
+          effort = named === '' ? null : named
+        }
+        modelSelection = { provider: value.provider, model: value.model, ...(hasEffort ? { reasoningEffort: effort } : {}) }
       }
-      modelSelection = { provider: value.provider, model: value.model, ...(hasEffort ? { reasoningEffort: effort } : {}) }
     }
     let runtimeSelection = null
     if (raw.runtimeSelection !== null && raw.runtimeSelection !== undefined) {
