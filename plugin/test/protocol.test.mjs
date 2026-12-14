@@ -20,11 +20,13 @@ class FakeAgent {
     this.session = { id }
     this.prompt = ''
     this.received = []
+    this.contents = []
     this.idle = Promise.resolve()
     this.ctx = { systemPrompt: { section: (spec) => { this.prompt = spec.text } } }
   }
   followup(message) {
     this.received.push(message.content[0].text)
+    this.contents.push(message.content)
     this.idle = this.idle.then(() => this.harness.brain(this, message.content[0].text))
   }
   whenIdle() { return this.idle }
@@ -350,6 +352,50 @@ test('delivering with unticked 怎么算完成 items is answered with the count;
   assert.deepEqual(env.warnings, [])
 })
 
+test('a task wake attaches the opening pictures when the route can see them', async () => {
+  const env = setup(async () => {}, {
+    llm: { async resolveModelInfo() { return { inputModalities: ['image'] } } },
+  })
+  const { projectId } = env.actions.createProject({ name: '图' })
+  const project = env.store.get(projectId)
+  const { threadId } = env.actions.openThread(project, { title: '看图', brief: '照着做', cite_message_ids: [] })
+  await settle(env.driver)
+  const thread = project.threads.get(threadId)
+  thread.materials = [{ id: 'mat_1', kind: 'image', name: 'shot.png', source: 'attachment', attachmentId: 'a', mime: 'image/png', bytes: 4, width: 2, height: 2 }]
+  const ref = { attachmentId: 'a', mediaType: 'image/png', bytes: 4, width: 2, height: 2, name: 'shot.png' }
+  env.driver.materials = { async image() { return ref } }
+  const agent = { session: { requestHeader: () => ({ config: { provider: 'p', model: 'm' } }) }, options: {} }
+  const opened = { type: 'thread.opened', threadId, materials: thread.materials }
+  assert.deepEqual(await env.driver.wakeImages(project, thread, agent, [opened]), [{ type: 'image', attachment: ref }])
+  assert.deepEqual(await env.driver.wakeImages(project, thread, agent, [{ type: 'message.posted' }]), [], 'a later ordinary message does not resend every picture')
+  thread.materials.push({ id: 'mat_shared', kind: 'image', name: 'shared.png', source: 'shared', fileId: 'f_1', revision: 2, mime: 'image/png', bytes: 4 })
+  assert.deepEqual(await env.driver.wakeImages(project, thread, agent, [{ type: 'message.posted', attachments: [{ fileId: 'f_1', revision: 2 }] }]), [{ type: 'image', attachment: ref }], 'a shared image file sent to the task is attached too')
+  const ctxGet = env.driver.ctx.get
+  env.driver.ctx.get = name => name === 'llm' ? { resolveModelInfo: async () => ({ inputModalities: ['text'] }) } : ctxGet(name)
+  assert.deepEqual(await env.driver.wakeImages(project, thread, agent, [opened]), [], 'text-only routes get the tool, not a rejected block')
+  env.driver.ctx.get = ctxGet
+  await settle(env.driver)
+})
+
+test('a task wake delivers a picture through the real Driver path', async () => {
+  const env = setup(async () => {}, { llm: { async resolveModelInfo() { return { inputModalities: ['image'] } } } })
+  const { projectId } = env.actions.createProject({ name: '真实唤醒' })
+  const project = env.store.get(projectId)
+  const { threadId } = env.actions.openThread(project, { title: '看图', brief: '照着做', cite_message_ids: [] })
+  await settle(env.driver)
+  const binding = project.sessions.get(workerKey(threadId))
+  const worker = env.agents.get(binding.sessionId)
+  worker.session.requestHeader = () => ({ config: { provider: 'p', model: 'm' } })
+  const ref = { attachmentId: 'a', mediaType: 'image/png', bytes: 4, width: 2, height: 2, name: 'shot.png' }
+  env.driver.materials = { async image() { return ref } }
+  env.actions.ownerPost({ projectId, threadId, text: '看这张图',
+    media: [{ id: 'mat_wake', source: 'attachment', kind: 'image', name: 'shot.png', mime: 'image/png', bytes: 4, attachmentId: 'a', width: 2, height: 2 }] })
+  await settle(env.driver)
+  const contents = worker.contents.flat()
+  assert.ok(contents.some(block => block.type === 'image' && block.attachment?.attachmentId === 'a'), 'the image rides the task wake, not only the material list')
+  assert.ok(contents.some(block => block.type === 'text' && /看这张图|本轮带了/.test(block.text)))
+})
+
 test('the personal assistant is told its chat shows every word, so a background turn ends on a tool with no text, ids or inside words', async () => {
   const { hubRolePrompt, hubWakeText } = await import('../lib/hub.js')
   const prompt = hubRolePrompt({ nonce: 'n' })
@@ -407,6 +453,15 @@ test('a task executor repeats its delivered words as the visible reply, while th
   assert.match(wakeText(project, undefined, [], 'owner'), /本轮必须以一次平台工具调用收尾/)
   assert.match(wakeText(project, taskKey, [], 'message'), /再把同一段话作为这一轮的文字回复写出来/)
   assert.match(wakeText(project, taskKey, [], 'message'), /有成品要交的，先 artifact_publish 再带 file_paths 发/)
+  const opened = { type: 'thread.opened', threadId, title: project.threads.get(threadId).title, materials: [
+    { id: 'mat_img', kind: 'image', name: 'shot.png' },
+    { id: 'mat_file', kind: 'file', name: 'brief.md' },
+  ] }
+  const materialWake = wakeText(project, taskKey, [opened], 'spawn')
+  assert.match(materialWake, /本轮带了 2 份用户材料（图片 1、文件 1：shot\.png、brief\.md）/)
+  assert.match(materialWake, /开工前先调用 project_materials 看清单，再用 project_material_read 读取图片和文件/)
+  assert.match(rolePrompt(project, taskKey), /第一轮先读材料再动手/)
+  assert.doesNotThrow(() => wakeText(project, taskKey, [null, { type: 'message.posted', media: {} }, { type: 'thread.opened', threadId, materials: [null] }], 'message'))
   assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.description, /还要把同一段话作为文字回复写出来/)
   assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.parameters.file_paths.description, /必须是已发布过的路径/)
   assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.parameters.file_paths.description, /不要因为超过16份就不发布/)

@@ -13,6 +13,7 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
+import { sharedMaterial } from './materials.js'
 
 export const COORDINATOR = 'coordinator'
 /** At most this many input paths are kept per task. */
@@ -393,13 +394,22 @@ export class ProjectStore {
         else project.threads.get(message.threadId)?.messageIds.push(message.id)
         // Pictures and files sent to a task are that task's materials, whether it reads them from the inbox item or
         // asks project_materials: a message addressed to a worker is part of the task even when posted in the chat.
-        if (message.media?.length) for (const key of event.to ?? []) {
+        // Shared project files arrive as attachments, native pictures/files as media; both are frozen by id/version.
+        const carried = [...(Array.isArray(message.media) ? message.media : [])]
+        for (const item of Array.isArray(message.attachments) ? message.attachments : []) {
+          if (!item || typeof item !== 'object') continue
+          const file = [...(project.files?.values() ?? [])].find(entry => entry.id === item.fileId)
+          const version = file?.versions?.find(entry => entry.revision === item.revision) ?? file?.versions?.at(-1)
+          const material = sharedMaterial({ fileId: item.fileId, path: item.path, revision: item.revision, mime: version?.mime, size: version?.size }, message.id)
+          if (material !== null) carried.push(material)
+        }
+        if (carried.length) for (const key of event.to ?? []) {
           if (typeof key !== 'string' || !key.startsWith('w:')) continue
           const thread = project.threads.get(key.slice(2))
           if (thread === undefined) continue
           if (!Array.isArray(thread.materials)) thread.materials = []
           const known = new Set(thread.materials.map(item => item.id))
-          for (const item of message.media) if (!known.has(item.id)) { known.add(item.id); thread.materials.push(item) }
+          for (const item of carried) if (!known.has(item.id)) { known.add(item.id); thread.materials.push(item) }
         }
         if (message.author?.kind === 'human' && message.mentions.includes(MIRA)) project.miraAskSeq = message.seq
         if (message.author?.id === MIRA) project.miraReplySeq = message.seq

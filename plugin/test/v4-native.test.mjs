@@ -29,7 +29,7 @@ function fixture(t) {
   const deliver = () => actions.updateCard(project, workerKey(threadId), { state: 'review_ready', summary: '写好了' })
   const say = (text, kind = 'human') => hubStore.append(HUB_ID, { type: 'message.posted', messageId: hubStore.newMessageId(), threadId: null,
     author: kind === 'human' ? { kind: 'human', id: 'owner' } : { kind: 'assistant', id: MIRA }, trust: kind === 'human' ? 'principal' : 'relay', text, mentions: [], to: [] }).messageId
-  return { root, store, hubStore, actions, personal, projectId, project, threadId, deliver, say }
+  return { root, store, hubStore, actions, personal, driver, projectId, project, threadId, deliver, say }
 }
 
 test('words typed in a task session are recorded as the owner\'s own words in that thread, without waking anyone', t => {
@@ -364,6 +364,17 @@ test('the project conversation is the project assistant\'s own DSH session: made
   await driver.run(f.projectId, COORDINATOR, { running: false, again: false, reason: 'message', wokenThrough: 0 })
   assert.equal(followups[0].session, next)
   assert.doesNotMatch(followups[0].text, /\[接续\]/)
+})
+
+test('a coordinator citation resolves the native user message to its project record and carries its picture', t => {
+  const f = fixture(t)
+  const IMAGE = { type: 'image', attachment: { attachmentId: 'sha-image-1', mediaType: 'image/png', bytes: 2048, width: 64, height: 32, name: 'shot.png' } }
+  f.driver.currentOwnerMessage = () => ({ projectId: f.projectId, messageId: 'native-user-1' })
+  const { messageId } = f.actions.mirrorNativeChat({ projectId: f.projectId, text: '按这张图改', nativeId: 'native-user-1', media: [{ id: 'mat_image', source: 'attachment', kind: 'image', name: 'shot.png', mime: 'image/png', bytes: 2048, attachmentId: 'sha-image-1', width: 64, height: 32 }] })
+  const { threadId } = f.actions.openThread(f.project, { title: '按图修改', brief: '按图改', assignee: '工程师', cite_message_ids: ['latest'] }, { agentId: 's1' })
+  const thread = f.project.threads.get(threadId)
+  assert.deepEqual(thread.cited.map(item => item.id), [messageId])
+  assert.deepEqual(thread.materials.map(item => [item.kind, item.attachmentId]), [['image', 'sha-image-1']])
 })
 
 test('words the owner types in the project conversation are recorded as the owner\'s, wake nobody, and the assistant cites them with "latest"', t => {

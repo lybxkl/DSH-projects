@@ -132,3 +132,24 @@ test('a project row menu exposes settings, automations, files, memory, archiving
   assert.match(source, /className: "mp4-context-menu"/)
   assert.match(source, /shell\.workspace\.openSession\(sessionId\)/)
 })
+
+test('right-panel scroll columns keep their rows whole: no compressed details, wrapped memory actions or clipped queue rows', () => {
+  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(source, /\.mp4-tabpane>\*,\.mp4-panel-body>\*\{flex:0 0 auto\}/)
+  assert.match(source, /\.mp4-setfold-body\{[^}]*box-sizing:border-box[^}]*max-width:100%\}/)
+  assert.match(source, /\.mp4-mem-link\{[^}]*flex:none;white-space:nowrap/)
+  assert.match(source, /\.mp4-queue-list>\*\{flex:none\}/)
+})
+
+test('both navs share one footer switch that measures the real gap instead of covering the version pill', () => {
+  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(source, /button\[aria-label="账号菜单"\]/)
+  assert.match(source, /button\[aria-label="新版本"\]/)
+  assert.match(source, /const full = hidden \? "项目视图" : "官方会话页"/)
+  assert.match(source, /const target = hidden \? \(\) => shell\.showNav\?\.\(\) : \(\) => shell\.showNative\?\.\(\)/)
+  assert.match(source, /name: hidden \? "back" : "panel"/)
+  assert.match(source, /hover && label !== full/)
+  assert.doesNotMatch(source, /className: "mp-native-sessions"/)
+  assert.doesNotMatch(source, /title: "回到项目视图"/)
+  assert.match(source, /background: "#20242b"/)
+})

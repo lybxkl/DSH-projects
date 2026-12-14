@@ -13,7 +13,7 @@ import { ownerIcon } from './project-icons.js'
 import { RUNTIME_LABELS } from './external-runtime.js'
 import { normalizeGitlab } from './gitlab.js'
 import { normalizeMembers, pickModel, sameModelSelection } from './members.js'
-import { attachmentMaterial, dedupeMaterials, sharedMaterial } from './materials.js'
+import { dedupeMaterials, sharedMaterial } from './materials.js'
 
 const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
@@ -193,7 +193,14 @@ export class Actions {
     const latest = () => {
       if (agentId !== undefined) {
         const current = this.driver.currentOwnerMessage?.(agentId)
-        return current?.projectId === project.id ? current.messageId : undefined
+        if (current?.projectId !== project.id || typeof current.messageId !== 'string') return undefined
+        // DSH names the native user message by its own id; the project record has a separate m_ id and keeps the
+        // native one as nativeId. Resolve that pair before looking the citation up, or a picture sent with the turn
+        // is silently dropped as an unknown citation.
+        if (project.messages.has(current.messageId)) return current.messageId
+        const mirrored = this.nativeMessage(project, null, current.messageId)
+        if (mirrored !== null) return mirrored.id
+        return [...project.messages.values()].find(message => message.nativeId === current.messageId)?.id
       }
       return project.events.findLast(e => e.type === 'message.posted' && e.native === true && e.threadId === null && e.author?.kind === 'human')?.messageId
     }

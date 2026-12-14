@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ProjectStore, COORDINATOR, MIRA, workerKey } from '../lib/store.js'
 import { Actions } from '../lib/actions.js'
-import { Materials, attachmentMaterial, dedupeMaterials, findMaterial, materialId, projectMaterials } from '../lib/materials.js'
+import { Materials, attachmentMaterial, dedupeMaterials, findMaterial, materialId, messageMedia, projectMaterials } from '../lib/materials.js'
 import { createTools } from '../lib/tools.js'
 import { renderItem } from '../lib/protocol.js'
 import { registerRoutes, MATERIAL_PATH } from '../lib/http.js'
@@ -68,6 +68,33 @@ test('a native picture and file are recorded with the owner\'s words and ride in
   assert.equal(thread.cited[0].text, '按这张图和这份说明改')
   assert.deepEqual(thread.materials.map(item => item.name), ['shot.png', 'brief.md'])
   assert.match(renderItem(f.project, f.project.events.findLast(e => e.type === 'thread.opened' && e.threadId === threadId)), /<materials>/ )
+})
+
+test('native user content yields the picture and file attachments in message order', () => {
+  const media = messageMedia({ content: [{ type: 'text', text: '看图' }, IMAGE, FILE, { type: 'text', text: '完' }] })
+  assert.deepEqual(media.map(item => [item.kind, item.name, item.bytes]), [['image', 'shot.png', 2048], ['file', 'brief.md', 5]])
+  assert.equal(messageMedia({ content: [{ type: 'text', text: '只有字' }] }).length, 0)
+  assert.equal(messageMedia({ content: [IMAGE] })[0].attachmentId, sha('a'))
+})
+
+test('an image record without a known image MIME never becomes an image block', async t => {
+  const f = fixture(t)
+  const materials = materialService(f)
+  const image = { id: 'mat_unknown', source: 'attachment', kind: 'image', name: 'x.bin', mime: 'application/octet-stream', bytes: 4, attachmentId: sha('x'), width: 2, height: 2 }
+  assert.equal(await materials.image(f.projectId, image), null)
+})
+
+test('a picture from the project session is mirrored and carried by a coordinator "latest" citation', t => {
+  const f = fixture(t)
+  const nativeId = 'native-picture-1'
+  const media = messageMedia({ content: [IMAGE] })
+  const { messageId } = f.actions.mirrorNativeChat({ projectId: f.projectId, text: '', nativeId, media })
+  f.claimed.set('s1', { projectId: f.projectId, messageId: nativeId })
+  const { threadId, cited, materials } = f.actions.openThread(f.project, { title: '按图改', brief: '按图改' }, { agentId: 's1' })
+  assert.deepEqual([cited, materials], [1, 1])
+  const thread = f.project.threads.get(threadId)
+  assert.deepEqual(thread.cited.map(item => item.id), [messageId])
+  assert.deepEqual(thread.materials.map(item => [item.kind, item.name]), [['image', 'shot.png']])
 })
 
 test('a picture sent without words is still a message, and its media survive', t => {
@@ -268,6 +295,14 @@ test('a file material keeps the attachment\'s own stored name, the one its file 
   const read = await tools.find(tool => tool.definition.name === 'project_material_read').definition.execute({ material_id: material.id }, { agent: { id: 'w1' } })
   assert.match(read.text, /周报/)
   assert.deepEqual([seen.attachmentId, seen.name, seen.bytes], [sha('d'), '周报 (v2).md', 6], 'DSH resolves the file by digest and its own name')
+})
+
+test('a shared file sent to a running task is that task\'s material too', t => {
+  const f = fixture(t)
+  f.store.append(f.projectId, { type: 'file.published', fileId: 'f_task', path: 'docs/task.md', revision: 1, sha256: 'a'.repeat(64), size: 8, mime: 'text/markdown', by: { kind: 'human', id: 'owner' } })
+  f.say({ to: [workerKey(f.threadId)], text: '这份也看', attachments: [{ fileId: 'f_task', path: 'docs/task.md', revision: 1 }] })
+  const thread = f.project.threads.get(f.threadId)
+  assert.deepEqual(thread.materials.map(item => [item.source, item.fileId, item.revision]), [['shared', 'f_task', 1]])
 })
 
 test('a picture the owner sends to a running task is that task\'s material, even without words', async t => {

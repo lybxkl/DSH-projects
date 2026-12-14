@@ -671,14 +671,14 @@ window.__ModuleLoader__.load({
 			const author = group.author;
 			const member = project.members.find((m) => m.id === author.id);
 			return h(React.Fragment, null, group.messages.map((m, i) => i === 0
-				? h("div", { key: m.id, className: "mp-msg" },
+				? h("div", { key: m.id, className: "mp-msg" + (author.kind === "human" ? " mp-msg-owner" : "") },
 					h("div", { className: "mp-msg-main" },
 						h("div", { className: "mp-msg-head" },
 							h("b", null, author.kind === "human" ? author.name : shownName(member, author.name)),
 							author.kind === "human" ? h("span", { className: "mp-model" }, "你") : member && member.role === "worker" ? null : h(ModelTag, { member }),
 							h("time", { className: "mp-mono" }, clock(m.at))),
 						h(MessageBody, { message: m, project, ...rest })))
-				: h("div", { key: m.id, className: "mp-msg mp-msg-compact", title: clock(m.at) },
+				: h("div", { key: m.id, className: "mp-msg mp-msg-compact" + (author.kind === "human" ? " mp-msg-owner" : ""), title: clock(m.at) },
 					h("div", { className: "mp-msg-main" }, h(MessageBody, { message: m, project, ...rest })))));
 		}
 
@@ -803,7 +803,7 @@ window.__ModuleLoader__.load({
 						onMouseDown: (e) => { e.preventDefault(); pickMention(m); },
 					}, h(Avatar, { author: m, project, size: "xs" }), h("b", null, m.name), h(ModelTag, { member: m }), h("span", null, m.persona)))) : null,
 				h("textarea", {
-					ref, rows: 1, value: text, placeholder, autoFocus,
+					ref, rows: 1, value: text, placeholder, autoFocus, "aria-label": placeholder || "输入消息",
 					onChange: (e) => {
 						prefilled.current = null;
 						try { if (draftKey) window.sessionStorage.removeItem(`mira-projects:prefilled:${draftKey}`); } catch (_) { /* storage unavailable */ }
@@ -844,7 +844,7 @@ window.__ModuleLoader__.load({
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
 			};
-			return h("form", { className: "mp-create", onSubmit: submit, style: { maxHeight: "78vh", overflowY: "auto" } },
+			return h("form", { className: "mp-create mp4-form-card", onSubmit: submit, style: { maxHeight: "78vh", overflowY: "auto" } },
 				h("label", null, "项目名", h("input", { value: name, autoFocus: true, maxLength: 80, onChange: (e) => setName(e.target.value), placeholder: "例如：官网改版" })),
 				h("label", null, "项目说明（可选）", h("textarea", { value: instructions, rows: 3, onChange: (e) => setInstructions(e.target.value), placeholder: "所有助理都会读到：目标、约束、代码在哪" })),
 				h("label", null, "项目目录（可选）", h("input", { value: cwd, onChange: (e) => setCwd(e.target.value), placeholder: "执行者在这个文件夹里干活，例如 ~/Projects/官网", spellCheck: false })),
@@ -860,7 +860,7 @@ window.__ModuleLoader__.load({
 				error ? h("div", { className: "mp-error" }, error) : null,
 				h("div", { className: "mp-create-bar" },
 					onCancel ? h(Btn, { quiet: true, onClick: onCancel }, "取消") : null,
-					h("button", { type: "submit", className: "mp-btn mp-btn-primary", disabled: busy || !name.trim() }, busy ? "创建中" : "创建项目")));
+					h("button", { type: "submit", className: "mp4-btn mp4-btn-strong", disabled: busy || !name.trim() }, busy ? "创建中" : "创建项目")));
 		}
 
 		function ProjectSettings({ project, onClose }) {
@@ -907,12 +907,15 @@ window.__ModuleLoader__.load({
 			return h("form", { className: "mp-create mp-project-settings", onSubmit: save, "aria-label": "项目设置" },
 				h("h2", null, "项目设置"),
 				h("p", { className: "mp-create-note" }, "改动在下一次唤醒时生效。"),
-				h(ProjectIconPicker, { project }),
-				h("label", null, "项目名", h("input", { "aria-label": "项目名", value: name, maxLength: 80, required: true, onChange: e => setName(e.target.value) })),
-				h("label", null, "项目说明", h("textarea", { "aria-label": "项目说明", value: instructions, rows: 8, maxLength: 20000, onChange: e => setInstructions(e.target.value) })),
+				h(SettingsNav, { items: [{ id: "mp4-set-basic", label: "基本信息" }, { id: "mp4-set-members", label: "助理" }, { id: "mp4-set-advanced", label: "高级" }], label: "项目设置分区" }),
+				h("section", { id: "mp4-set-basic", className: "mp4-set-card" },
+					h("h4", null, "基本信息"),
+					h(ProjectIconPicker, { project }),
+					h("label", null, "项目名", h("input", { "aria-label": "项目名", value: name, maxLength: 80, required: true, onChange: e => setName(e.target.value) })),
+					h("label", null, "项目说明", h("textarea", { "aria-label": "项目说明", value: instructions, rows: 8, maxLength: 20000, onChange: e => setInstructions(e.target.value) }))),
 				// The project assistant is kept in what is saved but not listed: it is not a member the owner manages. The
 				// per-task roles the project assistant wrote sit under a fold: the owner sees tasks and models, not roles.
-				...(() => { const field = (member, index) => {
+				h("section", { id: "mp4-set-members", className: "mp4-set-card" }, h("h4", null, "助理"), ...(() => { const field = (member, index) => {
 					const selected = member.modelSelection || null;
 					const value = modelKey(selected);
 					const runner = member.runtimeSelection?.provider || "dsh";
@@ -953,8 +956,8 @@ window.__ModuleLoader__.load({
 						h("summary", null, `做事说明 ${workers}`),
 						members.map((member, index) => member.role === "worker" && !isProjectExecutor(member) ? field(member, index) : null),
 						h(Btn, { quiet: true, disabled: busy || members.length >= 12, onClick: () => setMembers(list => [...list, { name: `新说明${list.length - 1}`, role: "worker", persona: "", modelSelection: null }]) }, "+ 添加做事说明"))];
-				})(),
-				h("details", { className: "mp-workers-fold mp-project-advanced" },
+				})()),
+				h("details", { id: "mp4-set-advanced", className: "mp-workers-fold mp-project-advanced" },
 					h("summary", null, "高级：工作副本与 GitLab"),
 					h("p", { className: "mp-create-note" }, "只影响之后新开的任务。已经在进行的任务保留它们现在的工作目录；已经提的合并请求不会被关闭，取消 GitLab 后验收只标记完成、不再合并。改地址、项目或目标分支只影响之后的提交与验收，已经提的 MR 仍在原来的 GitLab 上处理。"),
 					h("label", null, "新任务的工作目录", h("select", { "aria-label": "新任务的工作目录", value: workspaceMode, onChange: e => setWorkspaceMode(e.target.value) },
@@ -1149,74 +1152,6 @@ window.__ModuleLoader__.load({
 								? h(Btn, { strong: true, disabled: acting || (project.gitlab && thread.gitlab && !["ready", "merge_error"].includes(thread.gitlab.status)), onClick: () => run("updateThread", { projectId: project.id, threadId: thread.id, resolved: true, state: "done", expectedSha: project.gitlab ? thread.gitlab?.sha : undefined }) }, h(Icon, { name: "check", size: 14 }), project.gitlab && thread.gitlab ? (thread.gitlab.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过")
 								: null,
 						thread.resolved ? null : h(Btn, { quiet: true, disabled: acting, onClick: () => run("updateThread", { projectId: project.id, threadId: thread.id, resolved: true }) }, "归档")), actionError ? h("div", { className: "mp-error" }, actionError) : null) : null);
-		}
-
-		function TaskSummary({ project, thread, onOpenRelated }) {
-			const [open, setOpen] = useState(true);
-			const info = thread.experience;
-			if (!info) return null;
-			const rows = [["目标", info.summary.goal], ["约束", info.summary.constraints], ["进展", info.summary.progress || "尚未发布进展摘要"], ["交付", thread.attachments?.length ? thread.attachments.map(a => `${a.path}，v${a.revision}`).join("、") : thread.gitlab?.url ? "已发布 MR，可在任务详情查看" : "尚未发布交付"], ["下一步", info.summary.next]];
-			return h("section", { className: "mp-task-summary", "aria-label": "任务摘要" },
-				h("button", { type: "button", className: "mp-summary-toggle", "aria-expanded": open, onClick: () => setOpen(v => !v) }, h("strong", null, "任务摘要"), h("span", { className: "mp-task-reason" }, info.reason), h(Icon, { name: "chevron", size: 12 })),
-				open ? h("dl", null, rows.filter(([, value]) => value).map(([label, value]) => h(React.Fragment, { key: label }, h("dt", null, label), h("dd", null, value)))) : null,
-				thread.relatedThreadId ? h("button", { type: "button", className: "mp-context-toggle", onClick: () => onOpenRelated(thread.relatedThreadId) }, "来源任务：", project.threads.find(t => t.id === thread.relatedThreadId)?.title || "查看原任务") : null);
-		}
-
-		function ExecutionOverview({ project, thread, openSession }) {
-			const [open, setOpen] = useState(false);
-			const execution = thread.experience?.execution;
-			const sessions = thread.sessions || [], children = thread.children || [];
-			return h("section", { className: "mp-execution", "aria-label": "任务执行" },
-				h("div", { className: "mp-execution-head" }, h("strong", null, execution?.label || "当前无执行"), h("button", { type: "button", className: "mp-context-toggle", "aria-expanded": open, onClick: () => setOpen(v => !v) }, open ? "收起执行详情" : "执行详情")),
-				thread.activity ? h("div", { className: "mp-hint" }, `最近操作：${ACTIVITY[thread.activity.tool] || thread.activity.tool}，${ago(thread.activity.at)}`) : h("div", { className: "mp-hint" }, "执行动态会显示在这里"),
-				children.length ? h("div", { className: "mp-hint" }, `${children.length} 个子执行者，${execution?.activeChildren || 0} 个运行中`) : null,
-				execution?.held ? h("p", { className: "mp-hint", role: "status" }, "设备停止尚未确认，系统不会重跑原操作。") : null,
-				open ? h("div", { className: "mp-execution-body" },
-					(execution?.devices || []).map(d => h("div", { key: d.requestId, className: "mp-execution-row" }, h("b", null, project.devices?.devices.find(item => item.id === d.deviceId)?.name || "设备操作"), h("span", { className: "mp-hint" }, d.stopped && d.outcome === "unknown" ? "已确认停止，结果待确认" : ({ queued: "排队中", waiting_device: "等待连接", starting: "准备执行", running: "正在执行", stopping: "正在停止，等待回执", unconfirmed: "等待停止确认" })[d.phase] || "等待确认"))),
-					sessions.length ? sessions.map(s => h("div", { key: s.id, className: "mp-execution-row" }, h("div", null, h("b", null, s.current ? "当前会话" : "历史会话"), h("div", { className: "mp-hint" }, `第 ${s.generation} 代，${s.node}，${ago(s.boundAt)}`)), h(Btn, { quiet: true, onClick: () => openSession(s.id) }, "查看会话记录"))) : h("p", { className: "mp-hint" }, "还没有执行会话"),
-					children.map(c => h("div", { key: c.id, className: "mp-execution-row" }, h("div", null, h("b", null, c.label || "子执行者"), h("div", { className: "mp-hint" }, `${c.status === "stopping" ? "正在停止" : c.running ? "正在执行" : c.status === "not_loaded" ? "当前未加载" : "当前空闲"}，${sessions.find(s => s.id === (c.rootSessionId || c.parentId))?.current === false ? "历史主会话下的执行者" : "当前任务的子执行者"}`)), h(Btn, { quiet: true, onClick: () => openSession({ parentSessionId: c.parentId, childSessionId: c.id, mode: c.mode }) }, "查看子执行记录"))),
-					h("p", { className: "mp-hint" }, "在会话记录中查看已记录的输入、工具操作和结果。子执行结果由主会话汇总到本线程。")) : null);
-		}
-
-		/** Raft thread panel: "线程" with the place and reply count; the original message, "回复从这里开始", the replies, the composer. No tabs. */
-		function ThreadPanel({ project, thread, onClose, onFollowUp, onOpenRelated, onAnswer, openSession, prefill, narrow, navigationToggle, projectExpanded, onToggleProject, projectToggleRef, hidden }) {
-			const reading = useReadingPosition(!hidden, thread.id, thread.timeline.length, false);
-			const replies = thread.timeline.filter((r) => (r.kind || "message") === "message");
-			const original = project.chat.find((m) => m.card && m.card.kind === "thread" && m.card.threadId === thread.id);
-			const followers = [];
-			for (const r of replies) if (!followers.some((f) => f.id === r.author.id && f.kind === r.author.kind)) followers.push(r.author);
-			return h("aside", { className: "mp-thread", "aria-label": `线程：${thread.title}`, hidden },
-				h("header", { className: "mp-head mp-thread-head" },
-					navigationToggle,
-					narrow ? h(IconButton, { name: "back", label: "返回群聊", onClick: onClose }) : null,
-					h("div", { className: "mp-head-text" },
-						h("div", { className: "mp-head-title", title: thread.title }, thread.title),
-						h("div", { className: "mp-head-meta" }, h("button", { type: "button", className: "mp-thread-project-link", "aria-label": `返回项目群聊：${project.name}`, onClick: onClose }, project.name), `，${replies.length} 条回复`)),
-					h("button", { type: "button", className: "mp-context-toggle", ref: projectToggleRef, "aria-label": projectExpanded ? "收起主项目" : "展开主项目", "aria-expanded": projectExpanded, "aria-controls": "mp-project-context", onClick: onToggleProject }, h(Icon, { name: "menu", size: 14 }), projectExpanded ? "收起项目" : "展开项目"),
-					h("div", { className: "mp-head-actions" },
-						followers.length ? h("span", { className: "mp-followers", title: `${followers.length} 位在这个线程里` }, h(Faces, { people: followers, project }), h("b", { className: "mp-mono" }, followers.length)) : null,
-						thread.sessionId ? h(IconButton, { name: "session", label: "查看执行记录（DSH）", onClick: () => openSession(thread.sessionId) }) : null,
-						narrow ? null : h(IconButton, { name: "close", label: "关闭线程", onClick: onClose }))),
-				h("div", { className: "mp-thread-scroll", ...reading },
-					h("div", { className: "mp-thread-content" },
-					h(TaskSummary, { project, thread, onOpenRelated }),
-					h(ExecutionOverview, { project, thread, openSession }),
-					h("div", { className: "mp-thread-original" },
-						original
-							? h(MessageGroup, { group: { author: original.author, at: original.at, messages: [{ ...original, card: null }] }, project, onOpenThread: () => {}, onAnswer })
-							: null,
-						h("div", { className: "mp-thread-original-chip" }, h(TaskChip, { thread, project, onOpen: () => {} })),
-						h(TaskDetails, { project, thread })),
-					h(SystemLine, null, "回复从这里开始"),
-					h(Timeline, { rows: thread.timeline, project, onOpenThread: () => {}, onAnswer, showThreadLabel: false }))),
-				thread.state === "done" || thread.resolved ? h("div", { className: "mp-composer-wrap mp-thread-closed" }, h("span", null, thread.state === "done" ? "这件事已验收，任务记录会保留。" : "这件事已归档，尚未标记为解决。"), h(Btn, { onClick: onFollowUp }, "到项目讨论后续")) : h("div", { className: "mp-composer-wrap" }, h(TaskQueueCard, { project, thread }), h(Composer, {
-					members: project.members, project,
-					placeholder: "继续这件事，补充要求或反馈…",
-					draftKey: `${project.id}:${thread.id}`,
-					onSend: (text, opts) => act("post", { projectId: project.id, threadId: thread.id, text, typed: opts?.prefilled ? undefined : text, interrupt: opts?.interrupt === true }),
-					interruptible: thread.status === "running" && !thread.held && (thread.runtime?.provider || "dsh") === "dsh",
-					prefill: prefill && prefill.target === thread.id ? prefill : null,
-				})));
 		}
 
 		// ------------------------------------------------------------------ chat
@@ -2025,17 +1960,20 @@ window.__ModuleLoader__.load({
 
 		/** Host services captured at apply time; null until the DSH shell provides them. */
 		const shell = { workspace: null, sidebar: null, sessions: null, showNav: null, showNative: null };
+		// When the owner asks for DSH's own session list the plugin nav is unregistered; this store leaves one
+		// floating way back, so the native list is never a one-way door.
+		const navBus = { hidden: false, subs: new Set(), set(hidden) { this.hidden = hidden; this.subs.forEach(f => f()); } };
 		const TASK_TAB_ID = "mira-projects.task", TASK_TAB_KIND = "mira-projects-task";
 		const CHANGES_TAB_ID = "mira-projects.changes", CHANGES_TAB_KIND = "mira-projects-changes";
 		const AGENTS_TAB_ID = "mira-projects.agents", AGENTS_TAB_KIND = "mira-projects-agents";
 		// Inside a project conversation (the project assistant's Session).
 		const PROJECT_TASKS_KIND = "mira-projects-project-tasks";
 		const PROJECT_TABS = [
-			{ id: "mira-projects.project-tasks", kind: PROJECT_TASKS_KIND, title: "项目任务", order: 4, desc: "这个项目的任务：等你的、在跑的、做完的" },
-			{ id: "mira-projects.project-memory", kind: "mira-projects-project-memory", title: "项目记忆", order: 8, desc: "记忆助理记下的现状、决定和没收尾的事", quiet: true },
-			{ id: "mira-projects.project-files", kind: "mira-projects-project-files", title: "共享文件", order: 9, desc: "项目里共享的文件和版本" },
-			{ id: "mira-projects.project-settings", kind: "mira-projects-project-settings", title: "项目设置", order: 10, desc: "项目名、说明和模型" },
-			{ id: "mira-projects.project-automations", kind: "mira-projects-project-automations", title: "自动任务", order: 11, desc: "定时让项目做的事" },
+			{ id: "mira-projects.project-tasks", kind: PROJECT_TASKS_KIND, title: "任务", order: 4, desc: "这个项目的任务：等你的、在跑的、做完的" },
+			{ id: "mira-projects.project-memory", kind: "mira-projects-project-memory", title: "资料", order: 8, desc: "记忆助理记下的现状、决定和没收尾的事", quiet: true },
+			{ id: "mira-projects.project-files", kind: "mira-projects-project-files", title: "文件", order: 9, desc: "项目里共享的文件和版本" },
+			{ id: "mira-projects.project-settings", kind: "mira-projects-project-settings", title: "设置", order: 10, desc: "项目名、说明和模型" },
+			{ id: "mira-projects.project-automations", kind: "mira-projects-project-automations", title: "自动", order: 11, desc: "定时让项目做的事" },
 		];
 
 		const isIndexRoute = () => window.location.hash === "#mira-projects";
@@ -2256,11 +2194,15 @@ window.__ModuleLoader__.load({
 		 */
 		async function openProject(projectId, kinds = [PROJECT_TASKS_KIND]) {
 			writePref("project", projectId);
+			shell.showNav?.();
 			if (shell.workspace) {
 				try {
 					const { sessionId } = await act("openChat", { projectId });
 					shell.workspace.openSession(sessionId);
 					revealTabs(sessionId, kinds);
+					// A successful open means the "new project" form is no longer the page: keeping that hash would
+					// bring the empty form back on refresh or when the owner clicks 项目 again.
+					if (window.location.hash === "#mira-projects-new") window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
 					return sessionId;
 				} catch (_e) { /* fall through to the project page */ }
 			}
@@ -2371,8 +2313,8 @@ window.__ModuleLoader__.load({
 			navigateProject(projectId, thread && thread.id);
 		}
 
-		/** Whether a right panel can stand beside the conversation; below 900px it is laid over it (see .mp4-panel). */
-		function panelFits() { return !(window.matchMedia && window.matchMedia("(max-width:900px)").matches); }
+		/** Whether a right panel can stand beside the conversation; below 1200px it is laid over it (see .mp4-panel). */
+		function panelFits() { return !(window.matchMedia && window.matchMedia("(max-width:1199px)").matches); }
 		/**
 		 * Once the Session is on screen, open the given tabs (the last one ends up in front) and expand the panel.
 		 * The right panel acts on the on-screen Session and throws until its store exists (a render later), so retry.
@@ -2410,8 +2352,8 @@ window.__ModuleLoader__.load({
 		}
 
 		/** Header, conversation, composer — the DSH session layout — plus the right panel when it is open. */
-		function SessionFrame({ crumb, title, pill, where, menu, scroll, body, composer, panel, panelOpen, onShowPanel }) {
-			return h("div", { className: "mp4-frame" },
+		function SessionFrame({ crumb, title, pill, where, menu, scroll, body, composer, panel, panelOpen, onShowPanel, onHidePanel }) {
+			return h("div", { className: "mp4-frame", "data-panel": panelOpen ? "open" : "closed" },
 				h("section", { className: "mp4-main", "aria-label": title },
 					h("header", { className: "mp4-head" },
 						h("div", { className: "mp4-head-text" },
@@ -2422,13 +2364,25 @@ window.__ModuleLoader__.load({
 						panelOpen ? null : h("button", { type: "button", className: "mp4-icon", "aria-label": "展开右侧面板", onClick: onShowPanel }, h(Icon, { name: "panel", size: 16 }))),
 					h("div", { className: "mp4-scroll", ...(scroll || {}) }, h("div", { className: "mp4-column" }, body)),
 					h("div", { className: "mp4-composer" }, composer)),
-				panelOpen ? panel : null);
+				panelOpen ? h(React.Fragment, null,
+					h("button", { type: "button", className: "mp4-panel-scrim", "aria-label": "关闭右侧面板", onClick: onHidePanel || onShowPanel }),
+					panel) : null);
 		}
 
 		/** Tabs that open from the 「+」 start page, close with ×, and are remembered per place. */
-		function usePanelTabs(place, defaults) {
+		function usePanelTabs(place, defaults, known = defaults) {
 			const key = "panel:" + place;
-			const [state, setState] = useState(() => { try { const saved = JSON.parse(readPref(key) || "null"); if (saved && Array.isArray(saved.tabs) && saved.tabs.length) return saved; } catch (_) {} return { tabs: defaults, active: defaults[0] }; });
+			const [state, setState] = useState(() => {
+				try {
+					const saved = JSON.parse(readPref(key) || "null");
+					if (saved && Array.isArray(saved.tabs)) {
+						// Only restore tabs this build still renders: an old id would leave a titled, empty panel with no way back.
+						const tabs = saved.tabs.filter(id => known.includes(id));
+						if (tabs.length) return { tabs, active: tabs.includes(saved.active) ? saved.active : tabs[0] };
+					}
+				} catch (_) { /* fall through to defaults */ }
+				return { tabs: defaults, active: defaults[0] };
+			});
 			useEffect(() => { writePref(key, JSON.stringify(state)); }, [key, state]);
 			return {
 				tabs: state.tabs, active: state.active,
@@ -2437,26 +2391,45 @@ window.__ModuleLoader__.load({
 				close: id => setState(s => { const tabs = s.tabs.filter(t => t !== id); return { tabs, active: s.active === id ? (tabs.at(-1) || "start") : s.active }; }),
 			};
 		}
-		function SidePanel({ tabs, info, guides, onHide, children, wide, onWide }) {
+		function SidePanel({ tabs, info, guides, onHide, children, nav, onBack, eyebrow, "aria-label": ariaLabel }) {
 			const list = useRef(null);
-			useEffect(() => { list.current?.querySelector(".mp4-tab-on")?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [tabs.active, tabs.tabs.length]);
-			return h("aside", { className: "mp4-panel" + (wide ? " mp4-panel-wide" : ""), "aria-label": "右侧面板" },
-				h("div", { className: "mp4-tabs" },
-					h("div", { className: "mp4-tabs-list", ref: list }, tabs.tabs.map(id => h("span", { key: id, className: "mp4-tab" + (tabs.active === id ? " mp4-tab-on" : "") },
-						h("button", { type: "button", onClick: () => tabs.select(id) }, info[id]?.icon ? h(Icon, { name: info[id].icon, size: 14 }) : null, info[id]?.label || id),
-						h("button", { type: "button", className: "mp4-tab-x", "aria-label": `关闭${info[id]?.label || ""}`, onClick: () => tabs.close(id) }, "×")))),
-					h("button", { type: "button", className: "mp4-icon", "aria-label": "打开工具", onClick: () => tabs.select("start") }, h(Icon, { name: "plus", size: 15 })),
-					h("span", { className: "mp4-tabs-end" },
-						h("button", { type: "button", className: "mp4-icon", "aria-label": wide ? "恢复宽度" : "加宽面板", onClick: onWide }, h(Icon, { name: "widen", size: 15 })),
-						h("button", { type: "button", className: "mp4-icon", "aria-label": "收起右侧面板", onClick: onHide }, h(Icon, { name: "panel", size: 15 })))),
-				// The three core views share DESIGN.md's components here too (the fallback page when her Session is not open).
-				h("div", { className: "mp4-panel-body" + (["inbox", "time", "tree"].includes(tabs.active) ? " mp4-core" : "") }, tabs.active === "start" || !tabs.tabs.includes(tabs.active)
-					? h("div", { className: "mp4-start" }, guides.map(g => h("button", { key: g.id, type: "button", className: "mp4-guide", onClick: () => tabs.open(g.id) },
+			useEffect(() => { list.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [tabs.active, tabs.tabs.length]);
+			const items = nav || (guides || []).filter(Boolean).map(({ id, icon, label }) => ({ id, icon, label }));
+			// A task's detail is a child of the task section, never a sibling tab.
+			const selected = tabs.active === "peek" ? "ptasks" : tabs.active;
+			const title = tabs.active === "peek" ? (info.peek?.label || "任务") : (info[tabs.active]?.label || (tabs.active === "start" ? "工具" : "面板"));
+			const kicker = tabs.active === "peek" ? "任务详情" : (eyebrow || (tabs.active === "start" ? "项目" : ""));
+			return h("aside", { className: "mp4-panel", "aria-label": ariaLabel || "右侧面板" },
+				h("header", { className: "mp4-panel-head" },
+					h("div", { className: "mp4-panel-title" },
+						tabs.active === "peek" && onBack ? h("button", { type: "button", className: "mp4-panel-back", onClick: onBack }, "‹ 任务") : (kicker ? h("span", { className: "mp4-panel-eyebrow" }, kicker) : null),
+						h("h2", null, title)),
+					h("button", { type: "button", className: "mp4-icon", "aria-label": "收起右侧面板", onClick: onHide }, h(Icon, { name: "panel", size: 16 }))),
+				items.length ? h("nav", { className: "mp4-panel-nav", ref: list, role: "tablist", "aria-label": "项目面板分区" },
+					items.map(item => h("button", { key: item.id, type: "button", role: "tab", "aria-selected": selected === item.id, className: selected === item.id ? "mp4-panel-tab mp4-panel-tab-on" : "mp4-panel-tab", onClick: () => tabs.open(item.id) },
+						item.icon ? h(Icon, { name: item.icon, size: 16 }) : null, h("span", null, item.label)))) : null,
+				h("div", { className: "mp4-panel-body" + (["inbox", "time", "tree"].includes(tabs.active) ? " mp4-core" : "") }, tabs.active === "start"
+					? h("div", { className: "mp4-start" }, (guides || []).filter(Boolean).map(g => h("button", { key: g.id, type: "button", className: "mp4-guide", onClick: () => tabs.open(g.id) },
 						h("span", { className: "mp4-guide-icon" }, h(Icon, { name: g.icon, size: 16 })), h("span", null, h("b", null, g.label)))))
 					: children));
 		}
 		function Section({ label, tone, children }) {
 			return h("section", { className: "mp4-sec" }, label ? h("p", { className: "mp4-k" + (tone ? " mp4-k-" + tone : "") }, label) : null, children);
+		}
+		/** A short in-page index for long forms: it jumps to a section instead of adding another screen. */
+		function SettingsNav({ items, label = "设置分区" }) {
+			const [active, setActive] = useState(items[0]?.id);
+			const jump = id => {
+				setActive(id);
+				const node = document.getElementById(id);
+				if (!node) return;
+				// A setting can live under a folded section (项目设置 → 高级): open every fold on the way, or the
+				// owner lands on a collapsed summary and cannot see what the nav just selected.
+				for (let box = node.closest("details"); box; box = box.parentElement?.closest("details")) box.open = true;
+				node.scrollIntoView({ block: "start" });
+			};
+			return h("nav", { className: "mp4-setnav", role: "tablist", "aria-label": label },
+				items.map(item => h("button", { key: item.id, type: "button", role: "tab", "aria-current": active === item.id, "aria-selected": active === item.id, onClick: () => jump(item.id) }, item.label)));
 		}
 
 		// ---------------------------------------------------------------- left column (every screen)
@@ -2601,7 +2574,7 @@ window.__ModuleLoader__.load({
 			const snap = useSnapshot(), hash = useRoute(), onScreen = useOnScreenSession(), here = useRootSession(onScreen);
 			const [menu, setMenu] = useState(null), [deleting, setDeleting] = useState(null), [history, setHistory] = useState(null), [notice, setNotice] = useState(null);
 			const [now, setNow] = useState(Date.now);
-			const nav = useRef(null), more = useRef(null), focused = useRef(null);
+			const nav = useRef(null), more = useRef(null), moreBox = useRef(null), focused = useRef(null);
 			const location = useMemo(() => sidebarProjectLocation(snap.projects, here || onScreen, readRoute()), [snap.projects, here, onScreen, hash]);
 			const currentId = location?.id;
 			const { shown, tucked, tuckedWaiting } = useMemo(() => sidebarProjects(snap.projects, now, currentId), [snap.projects, now, currentId]);
@@ -2625,7 +2598,7 @@ window.__ModuleLoader__.load({
 					// Only a real close counts: minimising the window or locking the screen also stops intersecting,
 					// and coming back from that is not the owner putting the sidebar away.
 					if (!entries.some(entry => entry.isIntersecting)) { if (!document.hidden) away = true; return; }
-					if (away && more.current) more.current.open = false;
+					if (away && moreBox.current) moreBox.current.open = false;
 					if (away) away = false;
 				});
 				io.observe(node);
@@ -2676,19 +2649,18 @@ window.__ModuleLoader__.load({
 			};
 			// 最近 holds conversations only (tasks); a project's own chat is reached from its row above.
 			const recent = recentTasks(snap)
-				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), selected: Boolean(onScreen && here === t.sessionId), open: () => openTask(p.id, t) }));
+				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), selected: Boolean(onScreen && ownsSession(t, onScreen)), open: () => openTask(p.id, t) }));
 			return h(React.Fragment, null,
 				h("nav", { ref: nav, className: "mp-workspaces", "aria-label": "个人助理与项目",
 					onFocusCapture: e => { const projectId = e.target.dataset?.projectId; focused.current = projectId ? { node: e.target, projectId } : null; },
 					onBlurCapture: e => { if (e.relatedTarget && !e.target.closest("[hidden]")) focused.current = null; } },
-					h("div", { className: "mp-native-sessions" },
-						h("button", { type: "button", className: "mp-native-sessions-head", title: "打开官方会话页", onClick: () => shell.showNative?.() },
-							h(Icon, { name: "panel", size: 14 }), h("span", null, "官方会话页"))),
+					h("button", { type: "button", className: "mp-side-home", onClick: () => openMira() },
+						h(MiraLineIcon, { size: 18 }), h("span", null, "个人助理")),
 					h("div", { className: "mp-workspaces-head" }, h("span", null, "项目"), h("button", { type: "button", "aria-label": "新建项目", onClick: () => window.dispatchEvent(new CustomEvent("mira-projects:create")) }, "+")),
 					shown.map(projectRow),
 					// Keep the same disclosure mounted during live updates, even when the folded group is briefly empty.
 					// The narrow rail / closed sidebar removes it, so reopening starts folded without a stored preference.
-					h("details", { className: "mp-workspace-more", hidden: tucked.length === 0 },
+					h("details", { ref: moreBox, className: "mp-workspace-more", hidden: tucked.length === 0 },
 						h("summary", { ref: more }, h(Icon, { name: "chevron", size: 16 }),
 							h("span", { className: "mp-workspace-more-expand" }, `查看更多（${tucked.length}）`),
 							h("span", { className: "mp-workspace-more-collapse" }, "收起旧项目"),
@@ -2704,6 +2676,45 @@ window.__ModuleLoader__.load({
 				menu ? h(ProjectContextMenu, { project: menu.project, x: menu.x, y: menu.y, onClose: () => setMenu(null), onOpen: id => id === "open" ? openProject(menu.project.id) : openPanel(menu.project, id), onHistory: () => setHistory(menu.project), onArchive: () => archiveDone(menu.project), onDelete: () => setDeleting(menu.project) }) : null,
 				history ? h(ProjectHistoryDialog, { project: history, onClose: () => setHistory(null) }) : null,
 				deleting ? h(ProjectDeleteDialog, { project: deleting, onClose: () => setDeleting(null), onDeleted: () => { setNotice(`「${deleting.name}」已移进回收站`);setDeleting(null); } }) : null);
+		}
+
+		/** One footer switch for both navs: 官方会话页 from our project list, 项目视图 from DSH's list. */
+		function NavSwitch() {
+			const hidden = useSyncExternalStore(f => { navBus.subs.add(f); return () => navBus.subs.delete(f); }, () => navBus.hidden, () => false);
+			const [hover, setHover] = useState(false), [spot, setSpot] = useState(null);
+			// Place the switch in the real gap between the account button and the host update pill instead
+			// of guessing a viewport offset. The footer is 232px wide at its narrowest, so the label shrinks
+			// rather than ever covering either native control.
+			useEffect(() => {
+				const measure = () => {
+					const account = document.querySelector('button[aria-label="账号菜单"]');
+					const row = account?.closest('[data-slot="settings.launcher"]')?.parentElement || account?.parentElement?.parentElement?.parentElement?.parentElement;
+					if (!account || !row) { setSpot(null); return; }
+					const update = document.querySelector('button[aria-label="新版本"]');
+					const name = account.lastElementChild && account.lastElementChild !== account ? account.lastElementChild : account;
+					const a = name.getBoundingClientRect(), r = row.getBoundingClientRect();
+					const right = update ? update.getBoundingClientRect().left - 10 : r.right - 10;
+					const left = Math.round((a.width > 2 ? a.right : account.getBoundingClientRect().right) + 10);
+					setSpot({ left, top: Math.round(r.top + (r.height - 22) / 2), room: Math.max(0, Math.round(right - left)) });
+				};
+				measure();
+				const timer = setTimeout(measure, 300);
+				window.addEventListener("resize", measure);
+				let ro = null;
+				try { ro = new ResizeObserver(measure); document.querySelectorAll('button[aria-label="账号菜单"], button[aria-label="新版本"]').forEach(el => ro.observe(el)); } catch (_e) { /* no ResizeObserver: the 300ms pass still places it */ }
+				return () => { clearTimeout(timer); window.removeEventListener("resize", measure); ro?.disconnect(); };
+			}, [hidden]);
+			const full = hidden ? "项目视图" : "官方会话页";
+			const short = hidden ? "项目" : "官方";
+			const room = spot ? spot.room : 0;
+			const label = spot ? (room >= (hidden ? 64 : 78) ? full : room >= 42 ? short : "") : "";
+			const target = hidden ? () => shell.showNav?.() : () => shell.showNative?.();
+			// Inline: the overlay may live outside the document that carries the plugin stylesheet. Opaque brand
+			// colours keep the switch visible on hover in both themes; no backdrop-filter/mix-blend.
+			const style = { position: "fixed", left: spot ? spot.left : 115, top: spot ? spot.top : undefined, bottom: spot ? undefined : 8, zIndex: 2147483000, isolation: "isolate", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4, width: label ? "auto" : 26, height: 22, padding: label ? "0 8px" : 0, border: 0, borderRadius: 999, background: hover ? "#1f4fa8" : "#2d6cdf", color: "#fff", boxShadow: "0 1px 2px rgba(0,0,0,.12)", font: "inherit", fontSize: 11, fontWeight: 500, lineHeight: "1", whiteSpace: "nowrap", cursor: "pointer", opacity: 1, pointerEvents: "auto", filter: "none", mixBlendMode: "normal", backdropFilter: "none" };
+			return h("button", { type: "button", className: "mp4-navrestore", style, "aria-label": full, onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false), onFocus: () => setHover(true), onBlur: () => setHover(false), onClick: target },
+				label ? null : h(Icon, { name: hidden ? "back" : "panel", size: 15 }), label || null,
+				hover && label !== full ? h("span", { style: { position: "absolute", left: "50%", bottom: "calc(100% + 6px)", transform: "translateX(-50%)", zIndex: 1, padding: "4px 8px", border: ".5px solid rgba(255,255,255,.16)", borderRadius: 6, background: "#20242b", color: "#fff", fontSize: 11, fontWeight: 500, lineHeight: 1.4, whiteSpace: "nowrap", boxShadow: "0 2px 8px rgba(0,0,0,.24)", pointerEvents: "none" } }, full) : null);
 		}
 
 		/**
@@ -2760,7 +2771,7 @@ window.__ModuleLoader__.load({
 			});
 			return h("div", { className: "mp4-index" }, h("div", { className: "mp4-index-col" },
 				h("div", { className: "mp4-index-head" }, h("h1", null, "项目"),
-					h("button", { type: "button", className: "mp4-btn", onClick: onCreate }, h(Icon, { name: "plus", size: 14 }), "新项目")),
+					h("button", { type: "button", className: "mp4-btn mp4-btn-strong", onClick: onCreate }, h(Icon, { name: "plus", size: 14 }), "新项目")),
 				rows.length === 0 ? h("p", { className: "mp4-muted" }, "还没有项目。") : h("div", { className: "mp4-plist" }, rows.map(r => h("button", { key: r.p.id, type: "button", className: "mp4-prow", title: r.p.desc ? r.p.desc.replace(/^目标[:：]\s*/, "") : undefined, onClick: () => openProject(r.p.id) },
 					h(ProjectMark, { p: r.p, size: 16, plain: true }),
 					h("span", { className: "mp4-prow-main" }, h("span", { className: "mp4-prow-name" }, r.p.name),
@@ -2778,10 +2789,12 @@ window.__ModuleLoader__.load({
 				h("span", { className: "mp4-ell mp4-row-title" }, t.title),
 				h("span", { className: "mp4-time mp4-muted" }, t.updatedAt ? clock(t.updatedAt) : ""));
 			const waiting = project.threads.filter(isWaiting), running = project.threads.filter(isRunning), done = project.threads.filter(t => t.state === "done"), archived = project.threads.filter(t => t.resolved && t.state !== "done");
+			// A running project should not open on seventeen finished rows: finished work folds, active work stays in view.
 			return h(React.Fragment, null,
 				waiting.length ? h(Section, { label: `待处理 ${waiting.length}` }, waiting.map(row)) : null,
 				running.length ? h(Section, { label: `进行中 ${running.length}` }, running.map(row)) : null,
-				done.length ? h(Section, { label: `已完成 ${done.length}` }, done.map(row)) : null,
+				(!waiting.length && !running.length && done.length) ? h("p", { className: "mp4-muted mp4-tasklist-quiet" }, "现在没有进行中的任务。") : null,
+				done.length ? h("details", { className: "mp4-setfold mp4-done-fold" }, h("summary", null, h("span", { className: "mp4-setline-k" }, `已完成 ${done.length}`)), h("div", { className: "mp4-done-rows" }, done.map(row))) : null,
 				waiting.length + running.length + done.length + archived.length === 0 ? h("p", { className: "mp4-muted" }, "还没有任务") : null,
 				archived.length ? h("details", { className: "mp4-fold" }, h("summary", null, `已归档 ${archived.length}`), archived.map(row)) : null);
 		}
@@ -2817,7 +2830,7 @@ window.__ModuleLoader__.load({
 		function CardGroup({ label, children }) {
 			return h("div", { className: "mp4-setgroup" }, h("h4", null, label), h("div", { className: "mp4-setlist" }, children));
 		}
-		function TaskSummary({ project, thread, inTask }) {
+		function TaskSummary({ project, thread, inTask, showTitle = true }) {
 			const [accepting, setAccepting] = useState(false), [acceptError, setAcceptError] = useState(null);
 			const exp = thread.experience || {}, summary = exp.summary || {};
 			const checks = thread.checklist || [], done = checks.filter(c => c.done).length, files = deliveredFiles(project, thread);
@@ -2840,30 +2853,37 @@ window.__ModuleLoader__.load({
 				: h("button", { type: "button", className: "mp4-btn mp4-btn-strong", disabled: accepting || !mergeReady, onClick: accept }, merge ? (mr.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过");
 			const checkRows = checks.map((c, i) => h("div", { key: i, className: "mp4-check" + (c.done ? " mp4-check-done" : "") }, h("span", { className: "mp4-check-mark" }, c.done ? h(Icon, { name: "check", size: 14 }) : h("i", { className: "mp4-check-todo" })), h("span", null, c.text)));
 			const brief = thread.brief || summary.goal;
-			// A board of what the owner needs, in the order they read it: where it stands, why it exists, what came out, how it went.
+			const canEnter = !inTask && Boolean(thread.sessionId || thread.dshSessionId);
+			const enterAction = canEnter && !reviewAction
+				? h("button", { type: "button", className: "mp4-btn", onClick: () => openTask(project.id, thread) }, "进入任务")
+				: reviewAction;
+			const background = brief || asked.length || related || materials.length ? h(React.Fragment, null,
+				brief ? h("div", { className: "mp4-says" }, h(Clamp, { text: brief })) : null,
+				asked.slice(-2).map(m => h("figure", { key: m.id, className: "mp4-quote" },
+					h("blockquote", null, h(Clamp, { text: m.text })),
+					h("figcaption", null, `原话，${dayLabel(m.at)} ${clock(m.at)}`))),
+				materials.slice(0, 8).map(item => h("a", { key: item.id, className: "mp4-setrow", href: materialURL(project.id, item.id, item.kind === "image"), target: "_blank", rel: "noreferrer" },
+					h("span", { className: "mp4-setrow-text" },
+						h("span", { className: "mp4-setrow-title" }, item.name),
+						h("span", { className: "mp4-setrow-desc" }, `${item.kind === "image" ? "图片" : "文件"}${item.source === "shared" ? ` · 共享文件 v${item.revision}` : ""}${item.bytes ? ` · ${sizeLabel(item.bytes)}` : ""}`)),
+					h(Icon, { name: "chevron", size: 14 }))),
+				materials.length > 8 ? h("p", { className: "mp4-muted" }, `另有 ${materials.length - 8} 份材料，执行者可以用 project_materials 看到。`) : null,
+				related ? h("button", { type: "button", className: "mp4-setrow", onClick: () => openTask(project.id, related) }, h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, `接续「${related.title}」`)), h(Icon, { name: "chevron", size: 14 })) : null) : null;
+			// Summary first: where it stands and what came out. Background, history and execution settings stay one click away.
 			return h(React.Fragment, null,
-				h(TaskBanner, { project, thread, action: reviewAction }),
+				showTitle && !inTask ? h("div", { className: "mp4-detail-head" }, h("span", { className: "mp4-k" }, project.name), h("h2", null, thread.title || "任务")) : null,
+				h(TaskBanner, { project, thread, action: enterAction }),
 				acceptError ? h("p", { className: "mp-error", role: "alert" }, acceptError) : null,
-				brief || asked.length || related || materials.length ? h(CardGroup, { label: "背景" },
-					brief ? h("div", { className: "mp4-says" }, h(Clamp, { text: brief })) : null,
-					asked.slice(-2).map(m => h("figure", { key: m.id, className: "mp4-quote" },
-						h("blockquote", null, h(Clamp, { text: m.text })),
-						h("figcaption", null, `原话，${dayLabel(m.at)} ${clock(m.at)}`))),
-					materials.slice(0, 12).map(item => h("a", { key: item.id, className: "mp4-setrow", href: materialURL(project.id, item.id, item.kind === "image"), target: "_blank", rel: "noreferrer" },
-						h("span", { className: "mp4-setrow-text" },
-							h("span", { className: "mp4-setrow-title" }, item.name),
-							h("span", { className: "mp4-setrow-desc" }, `${item.kind === "image" ? "图片" : "文件"}${item.source === "shared" ? ` · 共享文件 v${item.revision}` : ""}${item.bytes ? ` · ${sizeLabel(item.bytes)}` : ""}`)),
-						h(Icon, { name: "chevron", size: 14 }))),
-					materials.length > 12 ? h("p", { className: "mp4-muted" }, `另有 ${materials.length - 12} 份材料，执行者可以用 project_materials 看到。`) : null,
-					related ? h("button", { type: "button", className: "mp4-setrow", onClick: () => openTask(project.id, related) }, h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, `接续「${related.title}」`)), h(Icon, { name: "chevron", size: 14 })) : null) : null,
-				!delivered && checks.length ? h(CardGroup, { label: `怎么算完成 ${done}/${checks.length}` }, h("div", { className: "mp4-checks" }, checkRows)) : null,
 				files.length ? h(CardGroup, { label: `产出 ${files.length}` }, files.map(file => h(DeliveredFile, { key: file.id, project, file }))) : null,
-				(thread.inputs || []).length ? h(TaskInputs, { paths: thread.inputs }) : null,
-				h(CardGroup, { label: "进展" },
-					!delivered && summary.progress ? h("p", { className: "mp4-now" }, summary.progress) : null,
-					h(TaskTimeline, { thread, project }),
-					delivered && checks.length ? h("details", { className: "mp4-setfold" }, h("summary", null, h("span", { className: "mp4-setline-k" }, "怎么算完成"), h("span", { className: "mp4-setline-v" }, `${done}/${checks.length}${done === checks.length ? "，都已完成" : ""}`)), h("div", { className: "mp4-checks" }, checkRows)) : null),
-				h(TaskRunner, { project, thread }),
+				!delivered && checks.length ? h(CardGroup, { label: `怎么算完成 ${done}/${checks.length}` }, h("div", { className: "mp4-checks" }, checkRows)) : null,
+				background ? h("details", { className: "mp4-setfold" }, h("summary", null, h("span", { className: "mp4-setline-k" }, "背景"), h("span", { className: "mp4-setline-v" }, `${[brief, asked.length, materials.length, related].filter(Boolean).length} 项`)), h("div", { className: "mp4-setfold-body" }, background)) : null,
+				h("details", { className: "mp4-setfold" }, h("summary", null, h("span", { className: "mp4-setline-k" }, "进展"), h("span", { className: "mp4-setline-v" }, delivered ? "已完成" : (summary.next || "看历史"))),
+					h("div", { className: "mp4-setfold-body" },
+						!delivered && summary.progress ? h("p", { className: "mp4-now" }, summary.progress) : null,
+						h(TaskTimeline, { thread, project }),
+						delivered && checks.length ? h("div", { className: "mp4-setfold-checks" }, h("h4", null, `怎么算完成 ${done}/${checks.length}`), h("div", { className: "mp4-checks" }, checkRows)) : null,
+						(thread.inputs || []).length ? h(TaskInputs, { paths: thread.inputs }) : null)),
+				h("details", { className: "mp4-setfold" }, h("summary", null, h("span", { className: "mp4-setline-k" }, "执行"), h("span", { className: "mp4-setline-v" }, "模型与接手")), h("div", { className: "mp4-setfold-body" }, h(TaskRunner, { project, thread }))),
 				thread.note ? h("details", { className: "mp4-fold" }, h("summary", null, "交代给执行者的要求"), h("p", { className: "mp4-says mp4-fold-body" }, thread.note)) : null);
 		}
 
@@ -3225,6 +3245,7 @@ window.__ModuleLoader__.load({
 				models ? row("model", "模型", models) : null,
 				effortControl ? row("effort", "思考强度", effortControl) : null,
 				stale && next === "dsh" ? h("p", { className: "mp4-muted mp4-note" }, "当前模型已不在 DSH 的列表里；请先重新选择模型" + (thread.modelSelection ? "，或选「跟随执行者」" : "；改执行者的模型或一键统一会在下一次运行生效") + "。") : null,
+				thread.sessionId && next === "dsh" ? h("p", { className: "mp4-muted mp4-note" }, "上下文很长的会话切模型时，DSH 会先用上一次真正回答的模型压缩；那个服务商已删除时切换会失败。先新开一个任务，或把旧服务商加回来。") : null,
 				h("div", { className: "mp4-setline" },
 					h("span", { className: "mp4-setline-k mp4-setline-plain mp4-muted mp4-ell" }, status),
 					held
@@ -3283,13 +3304,21 @@ window.__ModuleLoader__.load({
 		}
 
 		function ProjectSession({ project, projects, threadId, onCreate }) {
-			const tabs = usePanelTabs("project", ["ptasks"]);
-			const [panelOpen, setPanelOpen] = useState(panelFits), [wide, setWide] = useState(false), [peek, setPeek] = useState(threadId || null);
+			// The tab set belongs to this project: switching projects must not reuse the previous project's selection.
+			const tabs = usePanelTabs("project:" + project.id, ["ptasks"], ["ptasks", "pmem", "peek", "files", "devices", "settings", "automations"]);
+			const [panelOpen, setPanelOpen] = useState(panelFits), [peek, setPeek] = useState(threadId || null);
 			useEffect(() => { if (threadId) { setPeek(threadId); tabs.open("peek"); setPanelOpen(true); } }, [threadId]);
+			// Below 1200 the panel is an overlay. Coming back to a wide window restores the fixed third column.
+			useEffect(() => {
+				const mq = window.matchMedia && window.matchMedia("(min-width:1200px)");
+				if (!mq || !mq.addEventListener) return;
+				const onChange = () => { if (mq.matches) setPanelOpen(true); };
+				mq.addEventListener("change", onChange);
+				return () => mq.removeEventListener("change", onChange);
+			}, []);
 			const reading = useReadingPosition(true, project.id, project.chat.length);
+			// A row opens the task in the right panel; the detail has its own 「进入任务」 action for the full Session.
 			const openThread = id => {
-				const t = project.threads.find(x => x.id === id);
-				if (t?.sessionId && !isOutside(t) && shell.workspace) { openTask(project.id, t); return; }
 				setPeek(id); tabs.open("peek"); setPanelOpen(true);
 			};
 			const answer = (decisionId, chosen) => act("answerDecision", { projectId: project.id, decisionId, chosen });
@@ -3307,7 +3336,7 @@ window.__ModuleLoader__.load({
 			const active = tabs.active;
 			const panelBody = active === "ptasks" ? h(ProjectTasks, { project, onOpen: openThread, activeId: peek })
 				: active === "pmem" ? h(ProjectMemory, { project })
-				: active === "peek" ? (peekThread ? h(React.Fragment, null, h(TaskSummary, { project, thread: peekThread }), showsOutside(project, peekThread) ? h(OutsideTask, { key: peekThread.id, project, thread: peekThread }) : h("p", { className: "mp4-muted mp4-note" }, peekThread.sessionId ? "" : "还没开始执行；开始后点它会进入这个任务的对话。")) : h("p", { className: "mp4-muted" }, "从任务列表里选一个任务。"))
+				: active === "peek" ? (peekThread ? h(React.Fragment, null, h(TaskSummary, { project, thread: peekThread, showTitle: false }), showsOutside(project, peekThread) ? h(OutsideTask, { key: peekThread.id, project, thread: peekThread }) : (!peekThread.sessionId ? h("p", { className: "mp4-muted mp4-note" }, "还没开始执行") : null)) : h("p", { className: "mp4-muted" }, "从任务列表里选一个任务。"))
 				: active === "files" ? h(SharedFiles, { key: project.id, project })
 				: active === "devices" && project.devices ? h(DeviceAccess, { key: project.id, project })
 				: active === "settings" ? h(ProjectSettings, { key: project.id, project, onClose: () => tabs.close("settings") })
@@ -3318,7 +3347,7 @@ window.__ModuleLoader__.load({
 				crumb: { label: "项目", onClick: navigateIndex }, title: project.name,
 				where: [waiting ? `${waiting} 待处理` : null, running ? `${running} 进行中` : null].filter(Boolean).join("，") || "项目对话",
 				menu: [["项目设置", () => { tabs.open("settings"); setPanelOpen(true); }], ["自动任务", () => { tabs.open("automations"); setPanelOpen(true); }], Array.isArray(project.files) ? ["共享文件", () => { tabs.open("files"); setPanelOpen(true); }] : null, ["新建项目", onCreate]],
-				scroll: reading, panelOpen, onShowPanel: () => setPanelOpen(true),
+				scroll: reading, panelOpen, onShowPanel: () => setPanelOpen(true), onHidePanel: () => setPanelOpen(false),
 				body: h(React.Fragment, null,
 					project.workspace?.reason ? h("div", { className: "mp-notice" }, `本项目使用共享目录：${project.workspace.reason}`) : null,
 					project.chat.length === 0 ? h("div", { className: "mp4-empty" }, h("b", null, project.name), h("p", null, "在这里说需求、问进展。需要动手的事会开成任务，之后在任务里继续聊。")) : null,
@@ -3329,7 +3358,7 @@ window.__ModuleLoader__.load({
 					h(WorkingLine, { project, onOpenThread: openThread }),
 					h(ChatQueueCard, { project }),
 					h(Composer, { members: project.members, project, placeholder: "发消息或交代一件事", draftKey: `${project.id}:chat`, interruptible: project.coordinator?.status === "running" && (project.coordinator?.runtime?.provider || "dsh") === "dsh", onSend: (text, opts) => act("post", { projectId: project.id, text, typed: opts?.prefilled ? undefined : text, interrupt: opts?.interrupt === true }) })),
-				panel: h(SidePanel, { tabs, info, guides, wide, onWide: () => setWide(v => !v), onHide: () => setPanelOpen(false) }, panelBody),
+				panel: h(SidePanel, { tabs, info, guides, nav: guides.map(({ id, icon, label }) => ({ id, icon, label })), eyebrow: "项目", onBack: () => { setPeek(null); tabs.select("ptasks"); }, onHide: () => setPanelOpen(false) }, panelBody),
 			});
 		}
 
@@ -3371,7 +3400,9 @@ window.__ModuleLoader__.load({
 			}
 			if (!selected) return h(ProjectsIndex, { snap, onCreate: create });
 			const project = snap.project && snap.project.id === selected ? snap.project : null;
-			if (!project) return snap.projects.some(p => p.id === selected) ? h("div", { className: "mp-page mp-center" }, h(P.TextShimmer, { active: true }, "正在载入")) : h(ProjectsIndex, { snap, onCreate: create });
+			if (!project) return snap.projects.some(p => p.id === selected) ? h("div", { className: "mp-page mp-center" }, snap.error
+				? h(React.Fragment, null, h("p", { className: "mp4-muted" }, `载入项目失败：${snap.error}`), h("button", { type: "button", className: "mp4-btn", onClick: () => window.location.reload() }, "重新加载"))
+				: h(P.TextShimmer, { active: true }, "正在载入")) : h(ProjectsIndex, { snap, onCreate: create });
 			return h(ProjectSession, { key: project.id, project, projects: snap.projects, threadId: route.threadId, onCreate: create });
 		}
 
@@ -4054,6 +4085,7 @@ window.__ModuleLoader__.load({
 			if (openingMira) return;
 			openingMira = true;
 			try {
+				shell.showNav?.();
 				if (shell.workspace) {
 					const { sessionId } = await act("openMiraChat", {});
 					shell.workspace.openSession(sessionId);
@@ -4181,26 +4213,43 @@ window.__ModuleLoader__.load({
 			const row = (label, desc, onClick, icon = "chevron") => h("button", { key: label, type: "button", className: "mp4-setrow", onClick },
 				h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, label), desc ? h("span", { className: "mp4-setrow-desc" }, desc) : null), h(Icon, { name: icon, size: 14 }));
 			const openTab = kind => { try { shell.sidebar?.openTab(kind, { revealIfOpened: true }); } catch (_e) { /* the panel is not ready */ } };
+			const sections = [
+				{ id: "mira-set-assistant", label: "助理" },
+				{ id: "mira-set-sources", label: "来源" },
+				{ id: "mira-set-data", label: "数据" },
+				{ id: "mira-set-advanced", label: "高级" },
+			];
+			const group = (id, title, rows) => h("section", { id, className: "mp4-set-card" },
+				h("h4", null, title),
+				h("div", { className: "mp4-setlist" }, rows));
 			return h(React.Fragment, null,
-				sourceRef ? null : h("div", { className: "mp4-page-head" }, h("h3", { className: "mp4-tab-title" }, "助理设置")),
-				sourceRef ? h(React.Fragment, null, h(SourcePanel, { key: sourceRef, sourceRef }), h("button", { type: "button", className: "mp4-link-btn", onClick: () => setSourceRef(null) }, "‹ 返回")) : h(React.Fragment, null, h("div", { className: "mp4-setlist" },
-					row("形象与快捷键", snap.look ? `${snap.look.name}，${hotkeyLabel(snap.look.hotkey)}${snap.look.hotkey ? " 呼出" : ""}` : "捏一个你的助理", () => openStudio()),
-					Array.isArray(snap.observationDevices) ? row("活动与设备", "电脑端采集的活动和设备", () => setDialog("observations")) : null,
-					row("邮件与飞书来源", "个人助理能读的外部资料", () => setDialog("connectors")),
-					row("飞书实时读取", "读取飞书消息和文档，只读", () => setDialog(dialog === "feishuLive" ? null : "feishuLive")),
-					dialog === "feishuLive" ? h("div", { className: "mp4-setup" }, h(FeishuLiveSetup, null), h(AskMira, { text: "帮我设置飞书实时读取：" })) : null,
-					row("电脑文件", "暂停、指定文件夹或全部文件，只读", () => setDialog(dialog === "macFiles" ? null : "macFiles")),
-					dialog === "macFiles" ? h("div", { className: "mp4-setup" }, h(MacFilesSetup, null), h(AskMira, { text: "帮我管理个人助理能读的电脑文件夹：" })) : null,
-					attention ? row("飞书主动提醒", ATTENTION_MODES[attention.mode] || attention.mode, () => setDialog(dialog === "attention" ? null : "attention")) : null,
-					dialog === "attention" && attention ? h("div", { className: "mp4-setup" }, h(AttentionSwitch, { attention }), h(AskMira, { text: "把飞书主动提醒改成：" })) : null,
-					snap.retention ? row("资料保留", retentionLine(snap.retention.policy), () => setDialog("retention")) : null,
-					row("今日看板", "", () => setDialog("today"), "popout"),
-					), h("p", { className: "mp4-k mp4-adv-k" }, "高级"), h("div", { className: "mp4-setlist" },
-					row("记忆", "关于你和工作的记录", () => openTab("mira-projects-mira-memory")),
-					row("助理与模型", "每个助理什么时候醒、读到什么、用什么模型", () => openTab("mira-projects-mira-agents")),
-					row("我的技能", skills.some(s => s.proposal) ? `${skills.filter(s => s.proposal).length} 份做事说明的修改等你看` : `${skills.length} 个执行者的做事说明，会从你的反馈里改进`, () => setDialog(dialog === "skills" ? null : "skills")),
-					dialog === "skills" ? h(SkillsPanel, { skills }) : null,
-					row("开发者视图", "查看各环节的输入与输出", () => setDialog("workers"), "popout"))),
+				sourceRef ? h(React.Fragment, null, h(SourcePanel, { key: sourceRef, sourceRef }), h("button", { type: "button", className: "mp4-link-btn", onClick: () => setSourceRef(null) }, "‹ 返回"))
+					: h(React.Fragment, null,
+						h("div", { className: "mp4-page-head" }, h("h3", { className: "mp4-tab-title" }, "助理设置"), h(SettingsNav, { items: sections, label: "助理设置分区" })),
+						group("mira-set-assistant", "助理", [
+							row("形象与快捷键", snap.look ? `${snap.look.name}，${hotkeyLabel(snap.look.hotkey)}${snap.look.hotkey ? " 呼出" : ""}` : "捏一个你的助理", () => openStudio()),
+							row("记忆", "关于你和工作的记录", () => openTab("mira-projects-mira-memory")),
+							row("助理与模型", "每个助理什么时候醒、读到什么、用什么模型", () => openTab("mira-projects-mira-agents")),
+							row("我的技能", skills.some(s => s.proposal) ? `${skills.filter(s => s.proposal).length} 份做事说明的修改等你看` : `${skills.length} 个执行者的做事说明，会从你的反馈里改进`, () => setDialog(dialog === "skills" ? null : "skills")),
+							dialog === "skills" ? h(SkillsPanel, { skills }) : null,
+						]),
+						group("mira-set-sources", "来源", [
+							row("邮件与飞书来源", "个人助理能读的外部资料", () => setDialog("connectors")),
+							row("飞书实时读取", "读取飞书消息和文档，只读", () => setDialog(dialog === "feishuLive" ? null : "feishuLive")),
+							dialog === "feishuLive" ? h("div", { className: "mp4-setup" }, h(FeishuLiveSetup, null), h(AskMira, { text: "帮我设置飞书实时读取：" })) : null,
+							row("电脑文件", "暂停、指定文件夹或全部文件，只读", () => setDialog(dialog === "macFiles" ? null : "macFiles")),
+							dialog === "macFiles" ? h("div", { className: "mp4-setup" }, h(MacFilesSetup, null), h(AskMira, { text: "帮我管理个人助理能读的电脑文件夹：" })) : null,
+							attention ? row("飞书主动提醒", ATTENTION_MODES[attention.mode] || attention.mode, () => setDialog(dialog === "attention" ? null : "attention")) : null,
+							dialog === "attention" && attention ? h("div", { className: "mp4-setup" }, h(AttentionSwitch, { attention }), h(AskMira, { text: "把飞书主动提醒改成：" })) : null,
+						]),
+						group("mira-set-data", "数据", [
+							Array.isArray(snap.observationDevices) ? row("活动与设备", "电脑端采集的活动和设备", () => setDialog("observations")) : null,
+							snap.retention ? row("资料保留", retentionLine(snap.retention.policy), () => setDialog("retention")) : null,
+							row("今日看板", "", () => setDialog("today"), "popout"),
+						]),
+						group("mira-set-advanced", "高级", [
+							row("开发者视图", "查看各环节的输入与输出", () => setDialog("workers"), "popout"),
+						])),
 				PAGE_VIEWS[dialog] ? h(EmbeddedPageDialog, { page: dialog, onClose: () => setDialog(null) }) : null,
 				dialog === "retention" && snap.retention ? h(RetentionDialog, { data: snap.retention, onClose: () => setDialog(null) }) : null,
 				dialog === "connectors" ? h(ConnectorsWorkspace, { data: snap.connectors, onClose: () => setDialog(null), onSource: openSource }) : null,
@@ -4327,8 +4376,8 @@ window.__ModuleLoader__.load({
 			const [older, setOlder] = useState({ messages: [], hasMore: undefined }), [loadingOlder, setLoadingOlder] = useState(false);
 			const [retrying, setRetrying] = useState(false), [retryError, setRetryError] = useState(null);
 			const [dialog, setDialog] = useState(null), [sourceRef, setSourceRef] = useState(() => new URLSearchParams(window.location.hash.split("?")[1] || "").get("source"));
-			const [panelOpen, setPanelOpen] = useState(panelFits), [wide, setWide] = useState(false);
-			const tabs = usePanelTabs("home", ["inbox", "time"]);
+			const [panelOpen, setPanelOpen] = useState(panelFits);
+			const tabs = usePanelTabs("home", ["inbox", "time"], ["inbox", "time", "source", "start"]);
 			useEffect(() => { if (sourceRef) tabs.open("source"); }, [sourceRef]);
 			const messages = [...new Map([...older.messages, ...(snap.messages || [])].map(m => [m.id, m])).values()].sort((a, b) => a.seq - b.seq);
 			const reading = useReadingPosition(true, "personal", (messages.at(-1)?.seq || 0) + (snap.actions || []).length);
@@ -4365,7 +4414,7 @@ window.__ModuleLoader__.load({
 			];
 			if (snap.loaded && snap.enabled === false) return h("div", { className: "mp-page mp-center" }, "当前环境未开启个人助理");
 			return h(React.Fragment, null, h(SessionFrame, {
-				title: "个人助理", where: "全局", menu, scroll: reading, panelOpen, onShowPanel: () => setPanelOpen(true),
+				title: "个人助理", where: "全局", menu, scroll: reading, panelOpen, onShowPanel: () => setPanelOpen(true), onHidePanel: () => setPanelOpen(false),
 				body: h(React.Fragment, null,
 					shell.workspace ? h("div", { className: "mp4-fallback", role: "status" }, "这是备用页面，回复要写完才显示。", h("button", { type: "button", className: "mp4-link-btn", onClick: () => openMira() }, "回到正常对话")) : null,
 					(older.hasMore ?? snap.hasMore) ? h("button", { type: "button", className: "mp4-link-btn", disabled: loadingOlder, onClick: loadOlder }, loadingOlder ? "正在读取…" : "加载更早对话") : null,
@@ -4382,7 +4431,7 @@ window.__ModuleLoader__.load({
 				composer: h(React.Fragment, null,
 					suggestions.length ? h("div", { className: "mp4-sugs" }, suggestions.map(s => h("button", { key: s, type: "button", className: "mp4-sug", onClick: () => { if (s === "今天做了什么") { tabs.open("time"); setPanelOpen(true); } send(s); } }, s))) : null,
 					h(Composer, { members: [{ kind: "human", id: "owner", name: "我" }, { kind: "assistant", id: "mira", name: "个人助理", role: "memory" }], project: { members: [] }, placeholder: "发消息或交代一件事", draftKey: "personal:chat", onSend: (text, opts) => send(text, opts?.prefilled !== true) })),
-				panel: h(SidePanel, { tabs, info, guides, wide, onWide: () => setWide(v => !v), onHide: () => setPanelOpen(false) }, panelBody),
+				panel: h(SidePanel, { tabs, info, guides, nav: [{ id: "inbox", icon: "inbox", label: "待你决定" }, { id: "time", icon: "clock", label: "时间线" }, { id: "tree", icon: "tree", label: "项目与任务" }, { id: "agents", icon: "agents", label: "模型" }], eyebrow: "个人助理", onHide: () => setPanelOpen(false) }, panelBody),
 			}),
 				PAGE_VIEWS[dialog] ? h(EmbeddedPageDialog, { page: dialog, onClose: () => setDialog(null) }) : null,
 				dialog === "retention" && snap.retention ? h(RetentionDialog, { data: snap.retention, onClose: () => setDialog(null) }) : null,
@@ -4476,8 +4525,8 @@ window.__ModuleLoader__.load({
 			if (!thread) return h("div", { className: "mp4-tabpane" }, h("p", { className: "mp4-muted" }, "正在读取任务…"));
 			return h("div", { className: "mp4-tabpane" },
 				h("h3", { className: "mp4-tab-title" }, thread.title),
-				h(TaskSummary, { project, thread, inTask: owner.t.sessionId === sessionId }),
-				owner.t.sessionId !== sessionId ? h("button", { type: "button", className: "mp4-link-btn", onClick: () => openTask(project.id, thread) }, "回到这个任务的对话 ›") : null,
+				h(TaskSummary, { project, thread, inTask: ownsSession(owner.t, sessionId), showTitle: false }),
+				!ownsSession(owner.t, sessionId) ? h("button", { type: "button", className: "mp4-link-btn", onClick: () => openTask(project.id, thread) }, "回到这个任务的对话 ›") : null,
 				h("button", { type: "button", className: "mp4-link-btn", onClick: () => openProject(project.id) }, `回到「${project.name}」的对话 ›`));
 		}
 
@@ -4508,11 +4557,12 @@ window.__ModuleLoader__.load({
 			const cameFrom = from ? project.threads.find(t => t.sessionId === from)?.id : undefined;
 			useEffect(() => { if (cameFrom) box.current?.querySelector(".mp4-row-on")?.scrollIntoView({ block: "nearest" }); }, [cameFrom]);
 			const thread = peek ? project.threads.find(t => t.id === peek) : null;
-			const open = id => { const t = project.threads.find(x => x.id === id); if (t?.sessionId && !isOutside(t) && shell.workspace) openTask(project.id, t); else setPeek(id); };
+			// The list and the detail share this tab: selecting a task never leaves the project conversation.
+			const open = id => setPeek(id);
 			if (thread) return h(React.Fragment, null,
+				h("button", { type: "button", className: "mp4-back-link", onClick: () => setPeek(null) }, "‹ 全部任务"),
 				h(TaskSummary, { project, thread }),
-				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : h("p", { className: "mp4-muted" }, "还没开始执行"),
-				h("button", { type: "button", className: "mp4-link-btn", onClick: () => setPeek(null) }, "‹ 全部任务"));
+				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : (!thread.sessionId ? h("p", { className: "mp4-muted" }, "还没开始执行") : null));
 			return h("div", { ref: box, style: { display: "contents" } }, h(ProjectTasks, { project, onOpen: open, activeId: cameFrom }));
 		}
 		const ProjectTasksTab = projectTab(project => h(TaskList, { key: project.id, project }));
@@ -4520,7 +4570,7 @@ window.__ModuleLoader__.load({
 		const ProjectFilesTab = projectTab(project => h(SharedFiles, { key: project.id, project }));
 		const ProjectSettingsTab = projectTab((project, sessionId) => h(React.Fragment, null,
 			h(ProjectSettings, { key: project.id, project, onClose: () => revealTabs(sessionId, [PROJECT_TASKS_KIND]) }),
-			h("button", { type: "button", className: "mp4-link-btn", onClick: () => revealTabs(sessionId, ["mira-projects-project-memory"]) }, "项目记忆 ›")));
+			h("button", { type: "button", className: "mp4-link-btn", onClick: () => revealTabs(sessionId, ["mira-projects-project-memory"]) }, "资料 ›")));
 		const ProjectAutomationsTab = projectTab((project, sessionId) => h(AutomationPanel, { key: project.id, project, onClose: () => revealTabs(sessionId, [PROJECT_TASKS_KIND]) }));
 		const PROJECT_TAB_BODIES = { "mira-projects.project-tasks": ProjectTasksTab, "mira-projects.project-memory": ProjectMemoryTab, "mira-projects.project-files": ProjectFilesTab, "mira-projects.project-settings": ProjectSettingsTab, "mira-projects.project-automations": ProjectAutomationsTab };
 
@@ -4553,9 +4603,11 @@ window.__ModuleLoader__.load({
 			const openFiles = () => { try { shell.sidebar?.openTab("files", { revealIfOpened: true }); } catch (_e) { /* the panel is not ready */ } };
 			const workspace = h("div", { className: "mp4-meta-row" }, h("span", { className: "mp4-k" }, "工作区"), h("span", { className: "mp4-mono mp4-ell" }, thread.workspace?.branch || project.cwd || "共享目录"),
 				h("button", { type: "button", className: "mp4-link-btn mp4-files-link", onClick: openFiles }, "查看文件", h(Icon, { name: "chevron", size: 12 })));
-			if (!delivered) return h("div", { className: "mp4-tabpane" }, h(TaskBanner, { project, thread }),
+			const head = h("div", { className: "mp4-detail-head" }, h("span", { className: "mp4-k" }, project.name), h("h2", null, thread.title || "任务"));
+			if (!delivered) return h("div", { className: "mp4-tabpane" }, head, h(TaskBanner, { project, thread }),
 				h("p", { className: "mp4-muted mp4-note" }, "交付后，交付的文件、执行者的说明和检查结果都在这里。每一轮的逐文件改动，在对话里那一轮结尾的「改动文件」卡里打开。"), workspace);
 			return h("div", { className: "mp4-tabpane" },
+				head,
 				h(TaskBanner, { project, thread,
 					title: merge ? `MR ${MR[mr.status] || mr.status || ""}${mr.sha ? "，" + String(mr.sha).slice(0, 8) : ""}` : thread.state === "done" ? LANDED[landed?.status] || "已验收" : undefined,
 					action: canAccept ? h("button", { type: "button", className: "mp4-btn mp4-btn-strong", disabled: busy || !ready, onClick: accept }, h(Icon, { name: "check", size: 14 }), busy ? "正在验收…" : acceptLabel) : null }),
@@ -4584,8 +4636,9 @@ window.__ModuleLoader__.load({
 			const tone = c => c.running ? "run" : c.status === "idle" || c.status === "not_loaded" ? "done" : "idle";
 			// The same list in the task and in each of its sub-agents: the row on screen is marked, the others switch to it
 			// and keep this list in front.
-			const main = owner.t.sessionId;
-			const go = id => { try { shell.workspace?.openSession(id); revealTabs(id, [AGENTS_TAB_KIND]); } catch (_e) {} };
+			// A task run outside DSH still has a DSH conversation (dshSessionId) to show beside its children.
+			const main = owner.t.sessionId || owner.t.dshSessionId || null;
+			const go = id => { if (!id) return; try { shell.workspace?.openSession(id); revealTabs(id, [AGENTS_TAB_KIND]); } catch (_e) {} };
 			const mainRow = [h(Dot, { key: "dot", tone: exec.active ? "run" : "idle" }), h("span", { key: "body", className: "mp4-row-body" }, h("span", { className: "mp4-row-top" }, h("b", null, "主会话"), h("span", { className: "mp4-muted" }, exec.active ? "运行中" : "本回合结束")), h("span", { className: "mp4-muted" }, exec.label || ""))];
 			return h("div", { className: "mp4-tabpane" },
 				sessionId === main ? h("div", { className: "mp4-row mp4-row-static mp4-row-on", "aria-current": "true" }, mainRow) : h("button", { type: "button", className: "mp4-row", onClick: () => go(main) }, mainRow),
@@ -5233,7 +5286,7 @@ window.__ModuleLoader__.load({
 			const opt = (on, label, look, onClick, key, big) => h("button", { key, type: "button", className: "mp4-pick" + (big ? " mp4-pick-big" : "") + (on ? " mp4-pick-on" : ""), "aria-pressed": on, "aria-label": label, title: label, onClick }, h(MiraPortrait, { size: big ? 44 : 32, look }));
 			const group = (label, body) => h("div", { className: "mp4-studio-grp" }, h("p", { className: "mp4-studio-q" }, label), body);
 			const chip = (on, label, onClick, key) => h("button", { key: key || label, type: "button", className: "mp4-chip" + (on ? " mp4-chip-on" : ""), "aria-pressed": on, onClick }, label);
-			const steps = [
+			const allSteps = [
 				h("div", { key: 0, className: "mp4-studio-body" },
 					group("样子", h("div", { className: "mp4-picks" }, LOOK_TEMPLATES.map(t => opt(isTemplate(draft, t), t.name, { ...t, template: null }, () => setLook({ template: t.id, color: t.color, shape: t.shape, eyes: t.eyes, accessory: t.accessory, name: draft.name === (LOOK_TEMPLATES.find(x => isTemplate(draft, x))?.name ?? "") ? t.name : draft.name }), t.id, true)))),
 					group("颜色", h("div", { className: "mp4-swatches", role: "radiogroup", "aria-label": "颜色" }, Object.keys(LOOK_FILLS).map(c => h("button", { key: c, type: "button", role: "radio", "aria-checked": draft.color === c, "aria-label": LOOK_LABELS.color[c], title: LOOK_LABELS.color[c],
@@ -5254,12 +5307,14 @@ window.__ModuleLoader__.load({
 							h("button", { type: "button", className: "mp4-key" + (recording ? " mp4-key-on" : ""), onClick: () => setRecording(true) }, recording ? "按下新的组合键…" : hotkeyLabel(draft.hotkey)),
 							draft.hotkey ? h("button", { type: "button", className: "mp4-mem-link", onClick: () => setDraft(d => ({ ...d, hotkey: null })) }, "不用") : h("button", { type: "button", className: "mp4-mem-link", onClick: () => setDraft(d => ({ ...d, hotkey: { ...DEFAULT_HOTKEY } })) }, "用默认")))),
 			];
-			const titles = ["形象", "性格与呼出"];
+			// First run is one step: name and look are the only things that need a decision now.
+			const steps = first ? [allSteps[0]] : allSteps;
+			const titles = first ? ["开始"] : ["形象", "性格与呼出"];
 			return h("div", { className: "mp4-studio-veil", onClick: e => { if (e.target === e.currentTarget && !busy) onClose(); } },
 				h("div", { className: "mp4-studio", role: "dialog", "aria-modal": true, "aria-label": "捏一个你的助理" },
 					h("div", { className: "mp4-studio-head" },
-						h("b", null, first ? "捏一个你的助理" : "形象与快捷键"),
-						h("div", { className: "mp4-studio-steps" }, titles.map((t, i) => h("button", { key: t, type: "button", className: "mp4-studio-step" + (i === step ? " mp4-studio-step-on" : ""), onClick: () => setStep(i) }, t))),
+						h("b", null, first ? "给你的助理起个名字" : "形象与快捷键"),
+						titles.length > 1 ? h("div", { className: "mp4-studio-steps" }, titles.map((t, i) => h("button", { key: t, type: "button", className: "mp4-studio-step" + (i === step ? " mp4-studio-step-on" : ""), onClick: () => setStep(i) }, t))) : h("span", { style: { flex: 1 } }),
 						h("button", { type: "button", className: "mp4-dock-x", "aria-label": "关闭", onClick: onClose, disabled: !!busy }, h(Icon, { name: "close", size: 14 }))),
 					h("div", { className: "mp4-studio-main" },
 						h("div", { className: "mp4-studio-stage" },
@@ -5273,7 +5328,7 @@ window.__ModuleLoader__.load({
 						h("span", { className: "mp4-studio-acts" },
 							step > 0 ? h("button", { type: "button", className: "mp4-sug", disabled: !!busy, onClick: () => setStep(step - 1) }, "上一步") : null,
 							step < steps.length - 1 ? h("button", { type: "button", className: "mp4-sug mp4-sug-strong", disabled: !!busy, onClick: () => setStep(step + 1) }, "下一步")
-								: h("button", { type: "button", className: "mp4-sug mp4-sug-strong", disabled: !!busy || !draft.name.trim(), onClick: () => save({ ...draft, name: draft.name.trim() }) }, busy === "save" ? "正在保存…" : "完成")))));
+								: h("button", { type: "button", className: "mp4-sug mp4-sug-strong", disabled: !!busy || !draft.name.trim(), onClick: () => save({ ...draft, name: draft.name.trim() }) }, busy === "save" ? "正在保存…" : (first ? "开始使用" : "完成"))))));
 		}
 		/** Shows the studio when asked, and once on first run when the assistant has no look yet. */
 		/**
@@ -5832,7 +5887,7 @@ html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-g
 .mp4-menu{position:absolute;right:0;top:32px;z-index:20;min-width:180px;padding:4px;background:var(--mp4-bg);border-radius:8px;box-shadow:0 0 0 .5px var(--mp4-hair2),0 12px 32px -12px rgba(0,0,0,.3);display:flex;flex-direction:column}
 .mp4-menu button{all:unset;cursor:pointer;padding:8px 12px;border-radius:8px;font-size:14px;line-height:24px}.mp4-menu button:hover{background:var(--mp4-hover)}
 .mp4-context-menu{position:fixed;z-index:80;width:232px;max-height:calc(100vh - 16px);overflow:auto;padding:4px;background:var(--mp4-bg,#fff);border-radius:8px;box-shadow:0 0 0 .5px var(--mp4-hair2),0 12px 32px -12px rgba(0,0,0,.3);display:flex;flex-direction:column}
-.mp4-context-menu button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;font-size:14px;line-height:24px;color:var(--mp4-fg);white-space:nowrap}
+.mp4-context-menu>*{flex:none}.mp4-context-menu button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;font-size:14px;line-height:24px;color:var(--mp4-fg);white-space:nowrap}
 .mp4-context-menu button:hover,.mp4-context-menu button:focus-visible{background:var(--mp4-hover);outline:none}
 .mp4-context-menu button svg{flex:none;color:var(--mp4-fg3)}
 .mp4-context-menu .mp4-context-danger{color:var(--danger-strong,rgb(217,45,32))}.mp4-context-menu .mp4-context-danger svg{color:currentColor}
@@ -5937,7 +5992,7 @@ html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-g
 .mp4-mem-sec{margin:8px 0 0;font-size:14px;font-weight:500;color:var(--mp4-fg2);line-height:24px}
 .mp4-mem-foot{display:flex;justify-content:space-between;gap:12px;align-items:baseline;font-size:14px;min-width:0;line-height:24px}.mp4-mem-foot>span:first-child{min-width:0;overflow-wrap:anywhere}
 .mp4-mem-acts{display:flex;gap:12px;flex:none}
-.mp4-mem-link{all:unset;cursor:pointer;font-size:14px;color:var(--mp4-fg2);line-height:24px}.mp4-mem-link:hover{color:var(--mp4-fg);text-decoration:underline;text-underline-offset:2px}.mp4-mem-link:disabled{opacity:.5;cursor:default}.mp4-mem-link:focus-visible{outline:2px solid var(--mp4-fg3);outline-offset:2px}
+.mp4-mem-link{all:unset;cursor:pointer;flex:none;white-space:nowrap;font-size:14px;color:var(--mp4-fg2);line-height:24px}.mp4-mem-link:hover{color:var(--mp4-fg);text-decoration:underline;text-underline-offset:2px}.mp4-mem-link:disabled{opacity:.5;cursor:default}.mp4-mem-link:focus-visible{outline:2px solid var(--mp4-fg3);outline-offset:2px}
 .mp4-judge{margin:0;line-height:1.7}
 /* 时间线: ChatGPT Computer History's rail — time | 1px rail with a dot | title, description, chips; dashed rail across a break */
 .mp4-tl-top{display:flex;flex-direction:column;gap:12px;margin:0 0 20px}
@@ -6032,11 +6087,11 @@ button.mp4-dock-note-text{all:unset;box-sizing:border-box;cursor:pointer;min-wid
 .mp4-banner-line{margin:0;display:flex;align-items:center;gap:8px;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-banner-line>svg{flex:none}.mp4-banner-line>.mp4-muted{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp4-banner-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}.mp4-banner-text b{font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg)}.mp4-banner-text span{font-size:14px;line-height:24px;color:var(--mp4-fg3);overflow-wrap:anywhere}
 .mp4-banner .mp4-btn{flex:none;height:32px;padding:0 12px;border-radius:8px;font-weight:500}.mp4-btn.mp4-btn-strong{background:var(--rx-gray-12);color:var(--rx-gray-1);border-color:var(--rx-gray-12)}.mp4-btn.mp4-btn-strong:hover{background:var(--rx-gray-11);border-color:var(--rx-gray-11)}.mp4-btn[disabled]{opacity:.5;cursor:default}
-.mp4-quote{margin:8px 0 0;display:flex;flex-direction:column;gap:4px}.mp4-quote blockquote{margin:0;padding:0 0 0 12px;border-left:2px solid var(--mp4-hair2);font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-quote figcaption{padding-left:12px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}
+.mp4-quote{margin:8px 0 0;display:flex;flex-direction:column;gap:4px;min-width:0}.mp4-quote blockquote{min-width:0;overflow-wrap:anywhere;margin:0;padding:0 0 0 12px;border-left:2px solid var(--mp4-hair2);font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-quote .mp4-clampbox{width:100%}.mp4-quote figcaption{padding-left:12px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}
 .mp4-now{margin:0 0 8px;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-fold-body{margin:4px 0 0}
 .mp4-agents-top{display:flex;justify-content:flex-end}.mp4-btn.mp4-askmira,.mp4-link-btn.mp4-askmira{align-self:flex-start;display:inline-flex;align-items:center;gap:4px}.mp4-strategy-k{display:inline-flex;gap:8px}.mp4-strategy-links{display:inline-flex;align-items:center;gap:16px}
 .mp4-tabpane{--hair:var(--mp4-hair2);--card:var(--mp4-bg);--canvas:var(--mp4-bg);--fill-medium:var(--mp4-hover);--fill-muted:var(--mp4-fill);--fg:var(--mp4-fg);--fg-muted:var(--mp4-fg2);--fg-hint:var(--mp4-fg3);--strong:var(--mp4-fg3);--accent:var(--mp4-fg2);--accent-soft:var(--mp4-hover);--on-accent:var(--mp4-bg)}
-.mp4-tabpane .mp-create>h2{display:none}.mp4-tabpane .mp-create label{font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg2)}
+.mp4-tabpane .mp-create>h2{display:block}.mp4-tabpane .mp-create label{font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg2)}
 .mp4-tabpane .mp-create input,.mp4-tabpane .mp-create textarea,.mp4-tabpane .mp-create select{border:.5px solid var(--rx-gray-7);border-radius:8px;font-size:14px;line-height:24px;background:var(--rx-gray-1,#fff)}
 .mp4-tabpane .mp-btn,.mp-handoff-dialog .mp-btn{height:28px;padding:0 12px;border:.5px solid var(--rx-gray-7);border-radius:8px;font-size:14px;font-weight:500;background:transparent;color:var(--mp4-fg,var(--fg))}
 .mp4-tabpane .mp-btn.mp-btn-primary,.mp4-tabpane .mp-btn.mp-btn-strong,.mp-handoff-dialog .mp-btn.mp-btn-strong{background:var(--rx-gray-12);color:var(--rx-gray-1);border-color:var(--rx-gray-12)}
@@ -6063,7 +6118,7 @@ button.mp4-dock-note-text{all:unset;box-sizing:border-box;cursor:pointer;min-wid
 .mp4-tline-queue{display:inline-flex;align-items:center;gap:8px;margin-left:8px;font-size:14px;color:var(--mp4-fg3);vertical-align:middle}.mp4-tline-queue em{font-style:normal;padding:0 8px;border-radius:999px;background:var(--fill-medium);line-height:24px}.mp4-tline-queue-note{color:var(--mp4-fg3)}
 .mp4-queue-card{display:flex;flex-direction:column;gap:8px;margin:0 0 8px;padding:12px;border:.5px solid var(--mp4-hair2);border-radius:12px;background:var(--mp4-bg);font-size:14px;line-height:24px;color:var(--mp4-fg2)}
 .mp4-queue-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}.mp4-queue-title{display:inline-flex;align-items:baseline;gap:8px;min-width:0;color:var(--mp4-fg);font-weight:500}.mp4-queue-title small{font-weight:400;font-size:14px;color:var(--mp4-fg3)}.mp4-queue-head-actions{display:inline-flex;align-items:center;gap:8px;flex:none}
-.mp4-queue-list{display:flex;flex-direction:column;gap:8px;max-height:180px;overflow-y:auto}.mp4-queue-row{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;min-width:0;padding-top:8px;border-top:.5px solid var(--mp4-hair)}.mp4-queue-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mp4-fg2)}.mp4-queue-row-actions{display:inline-flex;align-items:center;gap:8px;flex:none}
+.mp4-queue-list{display:flex;flex-direction:column;gap:8px;max-height:180px;overflow-y:auto}.mp4-queue-list>*{flex:none}.mp4-queue-row{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;min-width:0;padding-top:8px;border-top:.5px solid var(--mp4-hair)}.mp4-queue-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mp4-fg2)}.mp4-queue-row-actions{display:inline-flex;align-items:center;gap:8px;flex:none}
 .mp4-queue-edit{display:flex;flex-direction:column;gap:8px;width:100%}.mp4-queue-input{box-sizing:border-box;width:100%;max-height:160px;resize:vertical;padding:8px 12px;border:.5px solid var(--mp4-hair2);border-radius:8px;background:var(--mp4-bg);color:var(--mp4-fg);font:inherit;line-height:1.6}.mp4-queue-actions{display:flex;align-items:center;gap:8px}.mp4-queue-danger{color:var(--danger-strong)}
 .mp4-clampbox{display:flex;flex-direction:column;align-items:flex-start;min-width:0}.mp4-clamp{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}.mp4-clamp-more{margin-top:4px;font-size:14px;line-height:24px}
 .mp4-dfile{border:.5px solid var(--mp4-hair2);border-radius:8px;overflow:hidden}.mp4-dfile+.mp4-dfile{margin-top:8px}.mp4-dfile-row{display:flex;align-items:center}
@@ -6358,6 +6413,231 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-sec>.mp4-dfile+.mp4-dfile{margin-top:-4px}.mp4-filepane .mp4-sec>.mp4-dfile+.mp4-dfile{margin-top:-8px}
 .mp4-page-dialog{box-sizing:border-box;width:min(1440px,calc(100vw - 32px));height:min(960px,calc(100dvh - 32px));max-width:none;max-height:calc(100dvh - 32px);padding:0;border:.5px solid var(--mp4-t-border);border-radius:12px;background:var(--mp4-bg,#fff);color:var(--mp4-fg,#111);overflow:hidden}.mp4-page-dialog[open]{display:flex;flex-direction:column}.mp4-page-dialog::backdrop{background:#0005}.mp4-page-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex:none;min-height:44px;padding:8px 12px 8px 16px;border-bottom:.5px solid var(--mp4-t-border);font-size:14px;line-height:24px}.mp4-page-dialog-frame{display:block;flex:1;min-width:0;min-height:0;width:100%;border:0;background:var(--mp4-bg,#fff)}
 @media(max-width:900px){.mp4-page-dialog{width:100vw;height:100dvh;max-height:100dvh;border:0;border-radius:0}}
+
+/* ============================================================================
+   v2 redesign: one shell, fixed three columns on wide screens, calm type scale.
+   Kept as an override layer so the legacy mp-*/mp4-* dialogs and fallbacks keep working.
+   ============================================================================ */
+.mp4-frame,.mp4-index,.mp4-tabpane,.mp4-panel,.mp4-filepane,.mp4-doc,.mp-page,.mp-workspaces,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog{
+  --mp4-font-sans:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif);
+  --mp4-font-mono:var(--ds-font-family-code,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace);
+  --mp4-text-xs:12px;--mp4-leading-xs:18px;--mp4-text-sm:13px;--mp4-leading-sm:20px;
+  --mp4-text-md:14px;--mp4-leading-md:24px;--mp4-text-lg:16px;--mp4-leading-lg:24px;
+  --mp4-text-xl:20px;--mp4-leading-xl:24px;--mp4-text-2xl:24px;--mp4-leading-2xl:32px;
+  --mp4-bg:var(--dsw-alias-bg-base,#fff);--mp4-bg-layer:var(--dsw-alias-bg-layer-1,#fff);
+  --mp4-fg:var(--dsw-alias-label-primary,#202020);--mp4-fg2:var(--dsw-alias-label-secondary,#646464);--mp4-fg3:var(--dsw-alias-label-tertiary,#8d8d8d);
+  --mp4-line:var(--dsw-alias-border-l2,rgba(0,0,0,.10));--mp4-line-strong:var(--dsw-alias-border-l3,rgba(0,0,0,.14));
+  --mp4-hover:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.04));--mp4-active:var(--dsw-alias-interactive-bg-active,rgba(0,0,0,.08));
+  --mp4-accent:var(--dsw-alias-state-business-primary,#4176e6);--mp4-accent-soft:var(--dsw-alias-state-business-tertiary,#e4edfd);--mp4-on-accent:#fff;
+  --mp4-wait:var(--dsw-alias-state-warn-primary,#f59e0b);--mp4-wait-soft:var(--dsw-alias-state-warn-tertiary,#fef5e7);
+  --mp4-run:var(--mp4-accent);--mp4-run-soft:var(--mp4-accent-soft);
+  --mp4-done:var(--dsw-alias-state-success-primary,#22c55e);--mp4-done-soft:var(--dsw-alias-state-success-tertiary,#e6faed);
+  --mp4-fail:var(--dsw-alias-state-error-primary,#ec1313);--mp4-fail-soft:color-mix(in srgb,var(--mp4-fail) 10%,transparent);
+  --mp4-radius-mark:4px;--mp4-radius-ctl:8px;--mp4-radius-card:12px;--mp4-radius-dialog:16px;
+  --mp4-space-1:4px;--mp4-space-2:8px;--mp4-space-3:12px;--mp4-space-4:16px;--mp4-space-5:20px;--mp4-space-6:24px;--mp4-space-8:32px;
+  --mp4-row:40px;--mp4-row-compact:32px;--mp4-header:64px;--mp4-panel:360px;--mp4-nav:240px;
+  --mp4-motion-fast:120ms;--mp4-motion:160ms;--mp4-ease:cubic-bezier(.2,.8,.2,1);
+  --mp4-t-line:color-mix(in srgb,var(--mp4-fg) 8%,transparent);--mp4-t-border:color-mix(in srgb,var(--mp4-fg) 14%,transparent);--mp4-t-hover:color-mix(in srgb,var(--mp4-fg) 4%,transparent);
+  --mp4-r-card:var(--mp4-radius-card);--mp4-r-ctl:var(--mp4-radius-ctl);--mp4-r-mark:var(--mp4-radius-mark);
+  font-family:var(--mp4-font-sans);color:var(--mp4-fg);
+}
+.mp4-frame{display:grid;grid-template-columns:minmax(0,1fr) var(--mp4-panel);gap:0;width:100%;height:100%;min-height:0;background:var(--mp4-bg);position:relative}
+.mp4-frame[data-panel="closed"]{grid-template-columns:minmax(0,1fr)}
+.mp4-main{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--mp4-bg)}
+.mp4-frame .mp4-head{height:var(--mp4-header);flex:none;display:flex;align-items:center;gap:16px;padding:0 var(--mp4-space-6);border-bottom:.5px solid var(--mp4-line);background:var(--mp4-bg)}
+.mp4-frame .mp4-head-text{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:2px}
+.mp4-frame .mp4-crumb{display:flex;align-items:center;gap:6px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+.mp4-frame .mp4-crumb button{all:unset;box-sizing:border-box;cursor:pointer;border-radius:4px;padding:0 2px;color:var(--mp4-fg2);font:inherit}
+.mp4-frame .mp4-crumb button:hover{color:var(--mp4-fg);background:var(--mp4-hover)}.mp4-frame .mp4-crumb button:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp4-frame .mp4-head h1{margin:0;font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-frame .mp4-where{display:inline-flex;align-items:center;gap:6px;flex:none;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);max-width:32%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-frame .mp4-head .mp4-icon{width:32px;height:32px;border-radius:var(--mp4-radius-ctl);color:var(--mp4-fg2)}
+.mp4-frame .mp4-icon{all:unset;box-sizing:border-box;display:inline-grid;place-items:center;width:32px;height:32px;border-radius:var(--mp4-radius-ctl);color:var(--mp4-fg2);cursor:pointer;flex:none;transition:background var(--mp4-motion-fast) var(--mp4-ease),color var(--mp4-motion-fast) var(--mp4-ease)}
+.mp4-frame .mp4-icon:hover{background:var(--mp4-hover);color:var(--mp4-fg)}.mp4-frame .mp4-icon:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp4-frame .mp4-scroll{flex:1;min-height:0;overflow:auto;overflow-anchor:none;padding:0}
+.mp4-frame .mp4-column{width:100%;max-width:820px;margin:0 auto;padding:var(--mp4-space-6) var(--mp4-space-6) var(--mp4-space-8);display:flex;flex-direction:column;gap:var(--mp4-space-5);font-size:var(--mp4-text-md);line-height:1.7}
+.mp4-frame .mp4-column>.mp4-empty,.mp4-frame .mp4-column>.mp4-page-head{margin-top:0}
+.mp4-frame .mp4-composer{flex:none;width:min(100%,820px);margin:0 auto;padding:0 var(--mp4-space-6) var(--mp4-space-5);display:flex;flex-direction:column;gap:var(--mp4-space-2)}
+.mp4-frame .mp-composer{position:relative;display:flex;flex-direction:column;gap:6px;border:.5px solid var(--mp4-line-strong);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer);padding:14px 16px 10px;box-shadow:none;transition:border-color var(--mp4-motion-fast) var(--mp4-ease),box-shadow var(--mp4-motion-fast) var(--mp4-ease)}
+.mp4-frame .mp-composer:focus-within{border-color:var(--mp4-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--mp4-accent) 14%,transparent)}
+.mp4-frame .mp-composer textarea{all:unset;box-sizing:border-box;width:100%;resize:none;font-family:var(--mp4-font-sans);font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);min-height:28px;max-height:128px;overflow:auto;white-space:pre-wrap;color:var(--mp4-fg);padding:0 2px}
+.mp4-frame .mp-composer textarea::placeholder{color:var(--mp4-fg3)}
+.mp4-frame .mp-composer-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-right:0}
+.mp4-frame .mp-composer-hint{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-frame .mp-send{all:unset;box-sizing:border-box;display:inline-grid;place-items:center;width:32px;height:32px;border-radius:999px;background:var(--mp4-accent);color:var(--mp4-on-accent);cursor:pointer;flex:none;transition:background var(--mp4-motion-fast) var(--mp4-ease),opacity var(--mp4-motion-fast) var(--mp4-ease)}
+.mp4-frame .mp-send:hover{background:color-mix(in srgb,var(--mp4-accent) 88%,#000)}.mp4-frame .mp-send:disabled{background:color-mix(in srgb,var(--mp4-accent) 32%,var(--mp4-bg));color:var(--mp4-on-accent);cursor:default}
+.mp4-frame .mp-send:focus-visible,.mp4-frame .mp-send-alt:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp4-frame .mp-send-alt{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;height:28px;padding:0 10px;border-radius:var(--mp4-radius-ctl);font:inherit;font-size:var(--mp4-text-xs);color:var(--mp4-fg2);cursor:pointer;flex:none}
+.mp4-frame .mp-send-alt:hover{background:var(--mp4-hover);color:var(--mp4-fg)}.mp4-frame .mp-send-alt:disabled{opacity:.5;cursor:default}
+.mp4-frame .mp-menu{position:absolute;left:8px;bottom:calc(100% + 6px);min-width:280px;max-width:420px;background:var(--dsw-alias-bg-layer-3,var(--mp4-bg-layer));border-radius:var(--mp4-radius-ctl);padding:4px;box-shadow:0 0 0 .5px var(--mp4-line-strong),0 12px 32px -12px rgba(0,0,0,.24);display:flex;flex-direction:column;z-index:5}
+.mp4-frame .mp-menu-label{padding:8px 8px 4px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);font-weight:500;color:var(--mp4-fg3)}
+.mp4-frame .mp-menu-item{all:unset;box-sizing:border-box;display:grid;grid-template-columns:20px auto auto minmax(0,1fr);gap:8px;align-items:center;padding:8px;border-radius:var(--mp4-radius-ctl);cursor:pointer;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}.mp4-frame .mp-menu-item:hover{background:var(--mp4-hover)}
+
+/* messages: the assistant is a document, the owner gets one soft bubble */
+.mp4-frame .mp-timeline{display:flex;flex-direction:column;gap:2px}
+.mp4-frame .mp-turn{margin-top:var(--mp4-space-4)}
+.mp4-frame .mp-msg{display:flex;gap:12px;padding:6px 0;border-radius:var(--mp4-radius-ctl);position:relative;transition:background var(--mp4-motion-fast) var(--mp4-ease)}
+.mp4-frame .mp-msg:hover{background:color-mix(in srgb,var(--mp4-fg) 2.5%,transparent)}
+.mp4-frame .mp-msg-main{min-width:0;flex:1}
+.mp4-frame .mp-msg-head{display:flex;align-items:baseline;gap:8px;min-width:0;margin-bottom:2px;overflow:hidden}
+.mp4-frame .mp-msg-head b{font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);font-weight:500;color:var(--mp4-fg)}
+.mp4-frame .mp-msg-head time{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);font-family:var(--mp4-font-mono);font-variant-numeric:tabular-nums;white-space:nowrap;flex:none}
+.mp4-frame .mp-model{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+.mp4-frame .mp-msg-text{white-space:pre-wrap;word-break:break-word;font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg)}
+.mp4-frame .mp-msg-owner{justify-content:flex-end;margin-top:var(--mp4-space-5)}
+.mp4-frame .mp-msg-owner .mp-msg-main{flex:0 1 auto;max-width:86%;margin-left:auto;background:var(--mp4-accent-soft);border-radius:var(--mp4-radius-card);padding:10px 14px}
+.mp4-frame .mp-msg-owner .mp-msg-head{justify-content:flex-end}.mp4-frame .mp-msg-owner .mp-msg-head b{font-weight:500}
+.mp4-frame .mp-msg-owner .mp-msg-text{color:var(--mp4-fg)}
+.mp4-frame .mp-msg-owner .mp-msg-head time{display:none}
+
+/* command bar, buttons, cards, forms */
+.mp4-frame .mp4-btn,.mp4-panel .mp4-btn,.mp4-index .mp4-btn{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border-radius:var(--mp4-radius-ctl);border:.5px solid var(--mp4-line-strong);background:var(--mp4-bg-layer);color:var(--mp4-fg);font-family:var(--mp4-font-sans);font-size:var(--mp4-text-md);font-weight:500;line-height:1;cursor:pointer;white-space:nowrap;transition:background var(--mp4-motion-fast) var(--mp4-ease),border-color var(--mp4-motion-fast) var(--mp4-ease)}
+.mp4-frame .mp4-btn:hover,.mp4-panel .mp4-btn:hover,.mp4-index .mp4-btn:hover{background:var(--mp4-hover)}
+.mp4-frame .mp4-btn:focus-visible,.mp4-panel .mp4-btn:focus-visible,.mp4-index .mp4-btn:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp4-frame .mp4-btn:disabled,.mp4-panel .mp4-btn:disabled,.mp4-index .mp4-btn:disabled{opacity:.5;cursor:default}
+.mp4-frame .mp4-btn-strong,.mp4-panel .mp4-btn-strong{background:var(--mp4-accent);border-color:var(--mp4-accent);color:var(--mp4-on-accent)}
+.mp4-frame .mp4-btn-strong:hover,.mp4-panel .mp4-btn-strong:hover{background:color-mix(in srgb,var(--mp4-accent) 88%,#000)}
+.mp4-frame .mp4-link-btn,.mp4-panel .mp4-link-btn{all:unset;box-sizing:border-box;cursor:pointer;color:var(--mp4-accent);font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);border-radius:4px}
+.mp4-frame .mp4-link-btn:hover,.mp4-panel .mp4-link-btn:hover{text-decoration:underline;text-underline-offset:2px}
+.mp4-frame .mp4-link-btn:focus-visible,.mp4-panel .mp4-link-btn:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp4-frame .mp4-banner{display:flex;align-items:flex-start;gap:12px;padding:16px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer)}
+.mp4-frame .mp4-banner-icon{flex:none;display:inline-grid;place-items:center;width:24px;height:24px}
+.mp4-frame .mp4-banner-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}.mp4-frame .mp4-banner-text b{font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg);font-weight:600}.mp4-frame .mp4-banner-text>span{font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg2)}
+.mp4-frame .mp4-banner-line{display:flex;align-items:center;gap:8px;margin:0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg2)}
+.mp4-frame .mp4-setgroup{display:flex;flex-direction:column;gap:8px;min-width:0}.mp4-frame .mp4-setgroup>h4{margin:0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);font-weight:600;color:var(--mp4-fg);display:flex;align-items:baseline;gap:8px}.mp4-frame .mp4-setgroup>h4 .mp4-setgroup-n{font-weight:400;color:var(--mp4-fg3);font-variant-numeric:tabular-nums}
+.mp4-frame .mp4-setlist{display:flex;flex-direction:column;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);overflow:hidden;background:var(--mp4-bg-layer)}
+.mp4-frame .mp4-setlist>*+*{border-top:.5px solid var(--mp4-line)}
+.mp4-frame .mp4-setrow{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:12px;padding:10px 12px;min-height:44px;color:var(--mp4-fg);font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}.mp4-frame .mp4-setrow:hover{background:var(--mp4-hover)}.mp4-frame .mp4-setrow:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:-2px}
+.mp4-frame .mp4-setrow-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}.mp4-frame .mp4-setrow-title{font-weight:500}.mp4-frame .mp4-setrow-desc{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-frame .mp4-setfold,.mp4-panel .mp4-setfold{border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer);overflow:hidden}
+.mp4-frame .mp4-setfold>summary,.mp4-panel .mp4-setfold>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;box-sizing:border-box;padding:8px 12px;cursor:pointer;list-style:none;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}
+.mp4-frame .mp4-setfold>summary::-webkit-details-marker,.mp4-panel .mp4-setfold>summary::-webkit-details-marker{display:none}
+.mp4-frame .mp4-setfold>summary::before,.mp4-panel .mp4-setfold>summary::before{content:"";flex:none;width:12px;height:12px;background:currentColor;opacity:.45;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E") center/12px no-repeat;transition:transform var(--mp4-motion-fast) var(--mp4-ease)}
+.mp4-frame .mp4-setfold[open]>summary::before,.mp4-panel .mp4-setfold[open]>summary::before{transform:rotate(90deg)}
+.mp4-frame .mp4-setfold>summary .mp4-setline-k,.mp4-panel .mp4-setfold>summary .mp4-setline-k{flex:1;margin-left:4px}
+.mp4-frame .mp4-setfold-body,.mp4-panel .mp4-setfold-body{display:flex;flex-direction:column;gap:12px;padding:0 12px 12px;box-sizing:border-box;min-width:0;max-width:100%}
+.mp4-frame .mp4-setfold-body>.mp4-now{margin:0}
+.mp4-frame .mp4-checks{display:flex;flex-direction:column;gap:6px;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}
+.mp4-frame .mp4-check{display:flex;align-items:flex-start;gap:8px}.mp4-frame .mp4-check-mark{flex:none;width:16px;height:24px;display:grid;place-items:center}.mp4-frame .mp4-check-done{color:var(--mp4-fg3)}
+.mp4-frame .mp4-check-todo{width:8px;height:8px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--mp4-fg3)}
+.mp4-frame .mp4-now{margin:0;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);color:var(--mp4-fg2)}
+.mp4-frame .mp4-quote{margin:0;padding:10px 12px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-ctl);background:var(--mp4-bg)}.mp4-frame .mp4-quote blockquote{margin:0;font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg)}.mp4-frame .mp4-quote figcaption{margin-top:6px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+.mp4-frame .mp4-says{font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg2)}
+.mp4-frame .mp4-user{display:flex;flex-direction:column;align-items:flex-end;gap:4px;margin-top:20px}.mp4-frame .mp4-bubble{max-width:86%;background:var(--mp4-accent-soft);border-radius:var(--mp4-radius-card);padding:10px 14px;font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg);white-space:pre-wrap;overflow-wrap:anywhere}.mp4-frame .mp4-user>.mp4-muted{font-family:var(--mp4-font-mono);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-frame .mp4-assistant{font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg);max-width:100%}.mp4-frame .mp4-srcs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.mp4-frame .mp4-src{all:unset;box-sizing:border-box;cursor:pointer;padding:2px 8px;border-radius:var(--mp4-radius-mark);background:var(--mp4-hover);color:var(--mp4-fg2);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs)}.mp4-frame .mp4-src:hover{color:var(--mp4-fg)}.mp4-frame .mp4-live{display:flex;align-items:center;gap:8px;margin:16px 0;color:var(--mp4-fg2);font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm)}.mp4-frame .mp4-sugs{display:flex;flex-wrap:wrap;gap:6px}.mp4-frame .mp4-sug{all:unset;box-sizing:border-box;cursor:pointer;padding:4px 10px;border:.5px solid var(--mp4-line-strong);border-radius:999px;color:var(--mp4-fg2);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs)}.mp4-frame .mp4-sug:hover{background:var(--mp4-hover);color:var(--mp4-fg)}.mp4-frame .mp4-empty{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:32px 0;color:var(--mp4-fg2)}.mp4-frame .mp4-empty>b{font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600;color:var(--mp4-fg)}.mp4-frame .mp4-empty>p{margin:0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3);max-width:560px}
+
+/* right panel: fixed third column on wide screens, overlay drawer below 1200 */
+.mp4-panel{width:auto;max-width:none;min-width:0;border-left:.5px solid var(--mp4-line);display:flex;flex-direction:column;min-height:0;background:var(--mp4-bg-layer);position:relative;z-index:5}
+.mp4-panel-head{flex:none;min-height:var(--mp4-header);display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px 10px 20px;border-bottom:.5px solid var(--mp4-line)}
+.mp4-panel-title{min-width:0;display:flex;flex-direction:column;gap:2px}.mp4-panel-title h2{margin:0;font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-panel-eyebrow{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+.mp4-panel-back{all:unset;box-sizing:border-box;cursor:pointer;width:fit-content;padding:0 2px;border-radius:4px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg2)}.mp4-panel-back:hover{color:var(--mp4-fg);background:var(--mp4-hover)}.mp4-panel-back:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp4-panel-nav{flex:none;height:44px;display:flex;align-items:stretch;gap:2px;padding:0 12px;border-bottom:.5px solid var(--mp4-line);overflow-x:auto;scrollbar-width:none}.mp4-panel-nav::-webkit-scrollbar{display:none}
+.mp4-panel-tab{all:unset;box-sizing:border-box;position:relative;display:inline-flex;align-items:center;gap:6px;padding:0 10px;color:var(--mp4-fg2);font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);font-weight:500;cursor:pointer;white-space:nowrap;border-radius:var(--mp4-radius-ctl) var(--mp4-radius-ctl) 0 0}
+.mp4-panel-tab:hover{background:var(--mp4-hover);color:var(--mp4-fg)}.mp4-panel-tab:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:-2px}
+.mp4-panel-tab-on,.mp4-panel-tab-on:hover{color:var(--mp4-accent)}.mp4-panel-tab-on::after{content:"";position:absolute;left:10px;right:10px;bottom:0;height:2px;border-radius:2px 2px 0 0;background:var(--mp4-accent)}
+.mp4-panel-body{flex:1;min-height:0;overflow:auto;padding:20px 24px 32px;display:flex;flex-direction:column;gap:20px;font-size:var(--mp4-text-md);line-height:1.65;background:var(--mp4-bg-layer)}
+.mp4-panel-body.mp4-core{gap:20px;font-size:var(--mp4-text-md);line-height:1.65}
+.mp4-panel-scrim{display:none}
+.mp4-panel .mp4-row{min-height:44px;padding:0 10px;border-radius:var(--mp4-radius-ctl);font-size:var(--mp4-text-md)}.mp4-panel .mp4-row:hover{background:var(--mp4-hover)}.mp4-panel .mp4-row-on{background:var(--mp4-accent-soft)}
+.mp4-panel .mp4-sec{gap:6px}.mp4-panel .mp4-sec>.mp4-k{margin:0;padding:8px 4px 2px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);font-weight:500;color:var(--mp4-fg3)}
+.mp4-panel .mp4-time{font-family:var(--mp4-font-mono);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);font-variant-numeric:tabular-nums}
+.mp4-panel .mp4-banner{padding:12px;border-radius:var(--mp4-radius-card)}.mp4-panel .mp4-banner-text b{font-size:var(--mp4-text-lg)}
+.mp4-panel .mp4-dfile{border-radius:var(--mp4-radius-card)}
+.mp4-panel .mp4-dfile-main{padding:8px 12px}.mp4-panel .mp4-dfile-name{font-size:var(--mp4-text-md);font-weight:500}
+.mp4-panel .mp4-setgroup>h4{font-size:var(--mp4-text-sm)}.mp4-panel .mp4-setlist{border-radius:var(--mp4-radius-card)}
+.mp4-panel .mp4-setlist>.mp4-setrow,.mp4-panel .mp4-setline{min-height:44px}
+.mp4-panel .mp4-input{min-height:36px;font-size:var(--mp4-text-md)}
+
+/* project index and index rows */
+.mp4-index{width:100%;height:100%;overflow:auto;background:var(--mp4-bg)}
+.mp4-index .mp4-index-col{max-width:880px;margin:0 auto;padding:40px 32px;display:flex;flex-direction:column;gap:20px}
+.mp4-index .mp4-index-head{align-items:center;margin-bottom:4px}.mp4-index .mp4-index-head h1{font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600}.mp4-index .mp4-index-head p{font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3)}
+.mp4-index .mp4-plist{display:flex;flex-direction:column;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);overflow:hidden;background:var(--mp4-bg-layer)}
+.mp4-index .mp4-prow{all:unset;box-sizing:border-box;cursor:pointer;display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:12px;align-items:start;padding:14px 16px;border-bottom:.5px solid var(--mp4-line);color:var(--mp4-fg)}.mp4-index .mp4-prow:last-child{border-bottom:0}.mp4-index .mp4-prow:hover{background:var(--mp4-hover)}.mp4-index .mp4-prow:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:-2px}
+.mp4-index .mp4-prow-name{font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);font-weight:500}.mp4-index .mp4-prow-desc{display:flex;align-items:center;gap:6px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);min-width:0}.mp4-index .mp4-prow-meta{gap:10px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-index .mp-welcome{max-width:640px;width:100%;padding:0;margin:0 auto}.mp4-index .mp-welcome h1{margin:0 0 8px;font-size:var(--mp4-text-2xl);line-height:var(--mp4-leading-2xl);font-weight:600}.mp4-index .mp-welcome>p{margin:0 0 20px;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3)}.mp4-index .mp4-form-card{display:flex;flex-direction:column;gap:16px;padding:20px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer)}.mp4-index .mp4-form-card label{display:flex;flex-direction:column;gap:6px;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);font-weight:500;color:var(--mp4-fg2)}.mp4-index .mp4-form-card input,.mp4-index .mp4-form-card textarea,.mp4-index .mp4-form-card select{box-sizing:border-box;width:100%;min-width:0;font:inherit;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);color:var(--mp4-fg);background:var(--mp4-bg);border:.5px solid var(--mp4-line-strong);border-radius:var(--mp4-radius-ctl);padding:7px 12px;outline:none}.mp4-index .mp4-form-card input:focus,.mp4-index .mp4-form-card textarea:focus{border-color:var(--mp4-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--mp4-accent) 14%,transparent)}.mp4-index .mp4-form-card .mp-create-check{flex-direction:row;align-items:center;gap:8px;font-weight:400}.mp4-index .mp4-form-card .mp-create-check input{width:auto;flex:none}.mp4-index .mp4-form-card .mp-create-note{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-index .mp4-form-card .mp-create-bar{display:flex;justify-content:flex-end;gap:8px;padding-top:4px}
+
+/* settings and long forms */
+.mp4-frame .mp4-setnav,.mp4-setnav{display:flex;gap:4px;overflow-x:auto;padding-bottom:2px;border-bottom:.5px solid var(--mp4-line);scrollbar-width:none}.mp4-frame .mp4-setnav::-webkit-scrollbar,.mp4-setnav::-webkit-scrollbar{display:none}
+.mp4-frame .mp4-setnav button,.mp4-setnav button{all:unset;box-sizing:border-box;cursor:pointer;padding:8px 10px;border-radius:var(--mp4-radius-ctl) var(--mp4-radius-ctl) 0 0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);font-weight:500;color:var(--mp4-fg2);white-space:nowrap}
+.mp4-frame .mp4-setnav button:hover,.mp4-setnav button:hover{background:var(--mp4-hover);color:var(--mp4-fg)}.mp4-frame .mp4-setnav button[aria-current=true],.mp4-setnav button[aria-current=true]{color:var(--mp4-accent);box-shadow:inset 0 -2px 0 var(--mp4-accent)}
+.mp4-frame .mp4-setnav button:focus-visible,.mp4-setnav button:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp4-tabpane .mp4-setnav{position:sticky;top:0;z-index:2;background:var(--mp4-bg)}
+.mp4-tabpane [id^="mp4-set-"]{scroll-margin-top:44px}
+.mp4-frame .mp4-field{display:flex;flex-direction:column;gap:6px;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg2)}
+.mp4-frame .mp4-input,.mp4-frame .mp-create input,.mp4-frame .mp-create textarea,.mp4-frame .mp-create select,.mp4-frame .mp4-form input,.mp4-frame .mp4-form textarea,.mp4-frame .mp4-form select{box-sizing:border-box;width:100%;min-width:0;font:inherit;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);font-weight:400;color:var(--mp4-fg);background:var(--mp4-bg-layer);border:.5px solid var(--mp4-line-strong);border-radius:var(--mp4-radius-ctl);padding:7px 12px;outline:none}
+.mp4-frame .mp4-input:focus,.mp4-frame .mp-create input:focus,.mp4-frame .mp-create textarea:focus,.mp4-frame .mp4-form input:focus,.mp4-frame .mp4-form textarea:focus{border-color:var(--mp4-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--mp4-accent) 14%,transparent)}
+.mp4-frame .mp-create>h2,.mp4-tabpane .mp-create>h2{margin:0;font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600}.mp4-frame .mp-create{display:flex;flex-direction:column;gap:16px}.mp4-frame .mp-create label{display:flex;flex-direction:column;gap:6px;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);font-weight:500;color:var(--mp4-fg2)}
+.mp4-frame .mp-create label.mp-create-check{flex-direction:row;align-items:center;gap:8px;font-weight:400}.mp4-frame .mp-create label.mp-create-check input{width:auto;flex:none}
+.mp4-frame .mp-create-note{margin:0;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+.mp4-frame .mp-create-bar{display:flex;justify-content:flex-end;gap:8px;padding-top:4px}
+.mp4-frame .mp4-page-head{display:flex;flex-direction:column;gap:4px}.mp4-frame .mp4-page-head h3,.mp4-frame .mp4-tab-title{margin:0;font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600}
+
+/* one way back from the native session list */
+.mp4-navrestore{position:fixed;left:115px;bottom:8px;z-index:120;isolation:isolate;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:999px;background:#2d6cdf;color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.12);line-height:1;cursor:pointer;opacity:1;pointer-events:auto;transition:background 120ms ease}
+.mp4-navrestore:hover,.mp4-navrestore:focus-visible{background:#1f4fa8;color:#fff;opacity:1}
+
+/* dialogs share the workbench surface */
+.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog,.mp-connectors-dialog{border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-dialog);background:var(--mp4-bg-layer);color:var(--mp4-fg);box-shadow:0 24px 80px -24px rgba(0,0,0,.35)}
+.mp-trace-header{padding:16px 20px;border-bottom:.5px solid var(--mp4-line)}.mp-trace-header strong,.mp-trace-header h2{font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600}.mp-trace-header p{margin:4px 0 0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3)}
+.mp-trace-body>p,.mp-trace-events,.mp-observation-scroll{padding:16px 20px;font-size:var(--mp4-text-md);line-height:1.65}
+.mp4-page-dialog{border-radius:var(--mp4-radius-dialog)}.mp4-page-dialog-head{min-height:52px;padding:10px 16px}.mp4-page-dialog-head span{font-size:var(--mp4-text-md);font-weight:500}
+
+/* task detail keeps its name outside the task session */
+.mp4-detail-head{display:flex;flex-direction:column;gap:2px;min-width:0}.mp4-detail-head .mp4-k{margin:0;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mp4-detail-head h2{margin:0;font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600;color:var(--mp4-fg);overflow-wrap:anywhere}
+
+/* right-panel settings share the same surfaces */
+.mp4-set-card{display:flex;flex-direction:column;gap:12px;padding:16px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer)}.mp4-set-card>h4{margin:0;font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg);font-weight:600}.mp4-setgroup{display:flex;flex-direction:column;gap:8px;min-width:0}.mp4-setgroup>h4{margin:0;font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg);font-weight:600;color:var(--mp4-fg)}
+
+/* new-project form on the index page */
+.mp4-form-card{width:100%;max-width:680px;padding:20px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer);gap:16px}.mp4-form-card>h2{margin:0;font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600}.mp4-form-card label{display:flex;flex-direction:column;gap:6px;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg2)}.mp4-form-card input:not([type=checkbox]),.mp4-form-card textarea{width:100%;box-sizing:border-box;font:inherit;font-size:var(--mp4-text-md);padding:8px 10px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-ctl);background:var(--mp4-bg);color:var(--mp4-fg)}.mp4-form-card input:not([type=checkbox]):focus,.mp4-form-card textarea:focus{outline:2px solid var(--mp4-accent);outline-offset:-1px;border-color:transparent}.mp4-form-card label.mp-create-check{display:flex;flex-direction:row;align-items:center;gap:8px}.mp4-form-card .mp-create-check input{width:auto;margin:0}
+
+/* settings tabs must stay a readable row even inside the host form */
+.mp4-frame .mp4-setnav,.mp4-tabpane .mp4-setnav,.mp4-setnav{align-items:flex-start;min-height:38px;overflow-y:hidden}
+.mp4-frame .mp4-setnav button,.mp4-tabpane .mp4-setnav button,.mp4-setnav button{display:inline-flex!important;align-items:center;height:36px!important;min-height:36px;box-sizing:border-box!important;padding:0 10px!important;font-size:var(--mp4-text-sm)!important;line-height:var(--mp4-leading-sm)!important;white-space:nowrap}
+
+/* first-run studio: one welcome card */
+.mp4-studio-veil{background:rgba(0,0,0,.32);padding:24px}
+.mp4-studio{width:min(680px,100%);gap:20px;padding:24px;border-radius:16px;border:.5px solid var(--mp4-line);box-shadow:0 24px 64px -24px rgba(0,0,0,.35);background:var(--mp4-bg-layer);font-size:var(--mp4-text-md);line-height:1.65}
+.mp4-studio-head{align-items:center}.mp4-studio-head>b{font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600}.mp4-studio-steps{gap:2px}.mp4-studio-step{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);padding:4px 8px;border-radius:var(--mp4-radius-mark)}.mp4-studio-step-on{background:var(--mp4-hover);color:var(--mp4-fg)}
+.mp4-studio-main{gap:24px}.mp4-studio-stage{width:200px;padding:20px 12px 12px;gap:8px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg)}
+.mp4-studio-name{font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg);font-weight:500;padding:6px 8px}.mp4-studio-body{gap:16px}.mp4-studio-q{margin:0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3)}.mp4-studio-foot{padding-top:4px}.mp4-studio .mp4-pick{border-radius:var(--mp4-radius-ctl)}.mp4-studio .mp4-pick-on{box-shadow:0 0 0 2px var(--mp4-accent)}.mp4-studio .mp4-sug{border-radius:999px;padding:6px 14px;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm)}.mp4-studio .mp4-sug-strong{background:var(--mp4-accent);border-color:var(--mp4-accent);color:var(--mp4-on-accent)}
+
+/* host sidebar project navigation */
+.mp-workspaces{padding:12px 8px;font-family:var(--mp4-font-sans);font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);color:var(--mp4-fg)}
+.mp-workspaces .mp-side-home{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:8px;min-height:36px;padding:0 8px;border-radius:var(--mp4-radius-ctl);color:var(--mp4-fg);font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);font-weight:500}
+.mp-workspaces .mp-side-home:hover{background:var(--mp4-hover)}.mp-workspaces .mp-side-home:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}
+.mp-workspaces .mp-workspaces-head{padding:14px 8px 6px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);font-weight:500;color:var(--mp4-fg3)}
+.mp-workspaces .mp-workspaces-head button{width:24px;height:24px;border-radius:var(--mp4-radius-mark);color:var(--mp4-fg2);font-size:14px}
+.mp-workspaces .mp-workspace-row{gap:2px}.mp-workspaces .mp-workspace-project{min-height:36px;padding:0 8px;border-radius:var(--mp4-radius-ctl);color:var(--mp4-fg);font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}
+.mp-workspaces .mp-workspace-project:hover,.mp-workspaces .mp-workspace-thread:hover{background:var(--mp4-hover)}
+.mp-workspaces .mp-workspace-selected,.mp-workspaces .mp-workspace-selected:hover{background:var(--mp4-accent-soft);font-weight:500}
+.mp-workspaces .mp-workspace-within{background:var(--mp4-hover);font-weight:500}
+.mp-workspaces .mp-workspace-project:focus-visible,.mp-workspaces .mp-workspace-thread:focus-visible,.mp-workspaces .mp-native-sessions-head:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:-2px}.mp-workspaces .mp-workspace-meta{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp-workspaces .mp-workspace-meta-wait{color:var(--mp4-wait)}
+.mp-workspaces .mp-workspace-thread{min-height:40px;border-radius:var(--mp4-radius-ctl);padding:4px 8px}
+.mp-workspaces .mp-workspace-recent-title{font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);font-weight:400}.mp-workspaces .mp-workspace-recent-meta{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+.mp-workspaces .mp-workspace-more>summary{min-height:32px;padding:4px 8px;border-radius:var(--mp4-radius-ctl);font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3)}
+.mp-workspaces .mp-native-sessions{margin:16px -4px 0;padding-top:12px;border-top:.5px solid var(--mp4-line)}.mp-workspaces .mp-native-sessions-head{min-height:32px;padding:4px 8px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+.mp-workspaces .mp-workspace-empty{padding:8px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
+
+/* narrow: the right panel covers instead of squeezing the conversation */
+.mp4-frame .mp4-set-card{display:flex;flex-direction:column;gap:12px;padding:16px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer)}.mp4-frame .mp4-set-card>h4{margin:0;font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg);font-weight:600;color:var(--mp4-fg)}.mp4-frame .mp4-set-card>h4+*{margin-top:2px}.mp4-frame .mp4-set-card>.mp4-setlist{border-radius:var(--mp4-radius-ctl)}.mp4-frame .mp4-set-card+.mp4-set-card{margin-top:0}
+@media (max-width:1199px){
+  .mp4-frame{display:block;position:relative}
+  .mp4-frame .mp4-main{height:100%}
+  .mp4-panel{position:absolute;top:0;right:0;bottom:0;width:min(380px,92vw);max-width:none;z-index:30;box-shadow:-12px 0 32px -16px rgba(0,0,0,.3);animation:mp4-panel-in var(--mp4-motion) var(--mp4-ease)}
+  .mp4-panel-scrim{display:block;position:absolute;inset:0;z-index:29;border:0;padding:0;background:rgba(0,0,0,.28);cursor:pointer;animation:mp4-scrim-in var(--mp4-motion-fast) var(--mp4-ease)}
+  @keyframes mp4-panel-in{from{transform:translateX(18px);opacity:.4}to{transform:none;opacity:1}}
+  @keyframes mp4-scrim-in{from{opacity:0}to{opacity:1}}
+}
+@media (min-width:1200px){.mp4-panel-scrim{display:none}}
+@media (max-width:900px){.mp4-frame .mp4-head{height:56px;padding:0 16px;gap:10px}.mp4-frame .mp4-head h1{font-size:18px;line-height:24px}.mp4-frame .mp4-column{padding:16px 16px 24px;gap:16px}.mp4-frame .mp4-composer{padding:0 16px 12px}.mp4-panel-body{padding:16px 16px 24px}}
+@media (max-width:640px){.mp4-index .mp4-index-col{padding:24px 16px}.mp4-index .mp-welcome h1{font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl)}.mp4-tabpane{padding:16px 16px 24px}.mp4-studio-veil{padding:12px}.mp4-studio{padding:16px;border-radius:12px}.mp4-studio-main{gap:16px}}
+@media (prefers-reduced-motion:reduce){.mp4-frame *,.mp4-panel *{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+/* DSH right-panel tabs (personal overview, settings, memory, models) sit outside .mp4-frame */
+/* A scrolling flex column must not shrink its rows to fit: details then clip their own body over the next row. */
+.mp4-tabpane>*,.mp4-panel-body>*{flex:0 0 auto}
+.mp4-tabpane{padding:20px 20px 32px;display:flex;flex-direction:column;gap:20px;font-size:var(--mp4-text-md);line-height:1.65;height:100%;overflow:auto;box-sizing:border-box;background:var(--mp4-bg)}.mp4-tabpane.mp4-core{padding:20px 20px 32px;gap:20px;background:var(--mp4-bg)}.mp4-tabpane .mp4-page-head{gap:4px}.mp4-tabpane .mp4-tab-title,.mp4-tabpane .mp4-page-head h3{margin:0;font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600}.mp4-tabpane .mp4-setnav{display:flex;gap:4px;overflow-x:auto;padding-bottom:2px;border-bottom:.5px solid var(--mp4-line);scrollbar-width:none;margin:0}.mp4-tabpane .mp4-setnav::-webkit-scrollbar{display:none}.mp4-tabpane .mp4-setnav button{all:unset;box-sizing:border-box;cursor:pointer;padding:8px 10px;border-radius:var(--mp4-radius-ctl) var(--mp4-radius-ctl) 0 0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);font-weight:500;color:var(--mp4-fg2);white-space:nowrap}.mp4-tabpane .mp4-setnav button:hover{background:var(--mp4-hover);color:var(--mp4-fg)}.mp4-tabpane .mp4-setnav button[aria-current=true]{color:var(--mp4-accent);box-shadow:inset 0 -2px 0 var(--mp4-accent)}.mp4-tabpane .mp4-setnav button:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}.mp4-tabpane .mp4-set-card{display:flex;flex-direction:column;gap:12px;padding:16px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer)}.mp4-tabpane .mp4-set-card>h4{margin:0;font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg);font-weight:600}.mp4-tabpane .mp4-setlist{border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);overflow:hidden;background:var(--mp4-bg-layer)}.mp4-tabpane .mp4-setrow{padding:10px 12px;min-height:44px;font-size:var(--mp4-text-md)}.mp4-tabpane .mp4-setrow-title{font-weight:500}.mp4-tabpane .mp4-setrow-desc{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-tabpane .mp4-setgroup{gap:8px}.mp4-tabpane .mp4-setgroup>h4{font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm)}.mp4-tabpane .mp4-setgroup-desc{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-tabpane .mp4-setline{min-height:44px;padding:8px 12px}.mp4-tabpane .mp4-setline-k{font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}.mp4-tabpane .mp4-setline-v{font-size:var(--mp4-text-sm);color:var(--mp4-fg2)}.mp4-tabpane .mp4-bd-head>b{font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg)}.mp4-tabpane .mp4-bd-count{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-tabpane .mp4-muted,.mp4-tabpane .mp4-note{font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3)}.mp4-tabpane .mp4-err{font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm)}.mp4-tabpane .mp4-filepane{gap:16px}.mp4-tabpane .mp4-file-filter{height:36px;border-radius:var(--mp4-radius-ctl);font-size:var(--mp4-text-md);padding:0 12px}.mp4-tabpane .mp4-file-item{padding:10px 0;border-top:.5px solid var(--mp4-line)}.mp4-tabpane .mp4-file-item:first-child{border-top:0;padding-top:0}.mp4-tabpane .mp4-file-acts{gap:12px;padding:4px 0 0;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs)}.mp4-tabpane .mp4-file-acts .mp4-link-btn{font-size:var(--mp4-text-xs)}.mp4-tabpane .mp4-file-versions summary{font-size:var(--mp4-text-xs);color:var(--mp4-fg3)}.mp4-tabpane .mp4-mem-item{padding:10px 0;border-top:.5px solid var(--mp4-line)}.mp4-tabpane .mp4-mem-text{font-size:var(--mp4-text-md);line-height:1.65}.mp4-tabpane .mp4-mem-foot{font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm)}.mp4-tabpane .mp4-mem-link{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-tabpane .mp4-mem-link:hover{color:var(--mp4-accent)}.mp4-tabpane .mp4-setline{padding:10px 12px;min-height:44px}.mp4-tabpane .mp4-setline-k{font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}.mp4-tabpane .mp4-setline-v{font-size:var(--mp4-text-sm);color:var(--mp4-fg2)}.mp4-tabpane .mp4-agent-select{height:36px;font-size:var(--mp4-text-md);border-radius:var(--mp4-radius-ctl)}.mp4-tabpane .mp4-btn{height:32px}.mp4-tabpane .mp4-btn-strong{background:var(--mp4-accent);border-color:var(--mp4-accent);color:var(--mp4-on-accent)}.mp4-tabpane .mp4-row{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:0 10px;border-radius:var(--mp4-radius-ctl);color:var(--mp4-fg);font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}.mp4-tabpane .mp4-row:hover{background:var(--mp4-hover)}.mp4-tabpane .mp4-row:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:-2px}.mp4-tabpane .mp4-row-on{background:var(--mp4-accent-soft)}.mp4-tabpane .mp4-row-title{font-size:var(--mp4-text-md)}.mp4-tabpane .mp4-time{font-family:var(--mp4-font-mono);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3);font-variant-numeric:tabular-nums;flex:none}.mp4-tabpane .mp4-sec{gap:4px}.mp4-tabpane .mp4-tasklist-quiet{margin:0;padding:4px;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3)}.mp4-tabpane .mp4-sec>.mp4-k{margin:0;padding:8px 4px 2px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);font-weight:500;color:var(--mp4-fg3)}.mp4-tabpane .mp4-done-rows{display:flex;flex-direction:column;gap:0;padding:2px 4px 4px}.mp4-tabpane .mp4-banner{padding:12px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer)}.mp4-tabpane .mp4-banner-text b{font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg)}.mp4-tabpane .mp4-banner-text>span{font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs)}.mp4-tabpane .mp4-banner .mp4-btn{height:30px;font-size:var(--mp4-text-sm)}.mp4-tabpane .mp4-setfold{border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer);overflow:hidden}.mp4-tabpane .mp4-setfold>summary{display:flex;align-items:center;gap:8px;min-height:44px;box-sizing:border-box;padding:8px 12px;cursor:pointer;list-style:none;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}.mp4-tabpane .mp4-setfold>summary::-webkit-details-marker{display:none}.mp4-tabpane .mp4-setfold>summary::before{content:"";flex:none;width:12px;height:12px;background:currentColor;opacity:.45;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E") center/12px no-repeat;transition:transform var(--mp4-motion-fast) var(--mp4-ease)}.mp4-tabpane .mp4-setfold[open]>summary::before{transform:rotate(90deg)}.mp4-tabpane .mp4-setfold-body{display:flex;flex-direction:column;gap:12px;padding:0 12px 12px}.mp4-tabpane .mp4-setfold>summary .mp4-setline-k{flex:1}.mp4-tabpane .mp4-back-link{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;gap:4px;align-self:flex-start;padding:4px 2px;border-radius:4px;color:var(--mp4-fg2);font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm)}.mp4-tabpane .mp4-back-link:hover{color:var(--mp4-fg);background:var(--mp4-hover)}.mp4-tabpane .mp4-back-link:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}.mp4-tabpane .mp4-link-btn{all:unset;box-sizing:border-box;cursor:pointer;color:var(--mp4-accent);font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);border-radius:4px}.mp4-tabpane .mp4-link-btn:hover{text-decoration:underline;text-underline-offset:2px}.mp4-tabpane .mp4-link-btn:focus-visible{outline:2px solid var(--mp4-accent);outline-offset:2px}.mp4-tabpane .mp4-btn{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border-radius:var(--mp4-radius-ctl);border:.5px solid var(--mp4-line-strong);background:var(--mp4-bg-layer);color:var(--mp4-fg);font-size:var(--mp4-text-md);font-weight:500;line-height:1;cursor:pointer;white-space:nowrap}.mp4-tabpane .mp4-btn:hover{background:var(--mp4-hover)}.mp4-tabpane .mp4-btn-strong{background:var(--mp4-accent);border-color:var(--mp4-accent);color:var(--mp4-on-accent)}.mp4-tabpane .mp4-btn-strong:hover{background:color-mix(in srgb,var(--mp4-accent) 88%,#000)}.mp4-tabpane .mp4-checks{display:flex;flex-direction:column;gap:6px;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md)}.mp4-tabpane .mp4-check{display:flex;align-items:flex-start;gap:8px}.mp4-tabpane .mp4-check-mark{flex:none;width:16px;height:24px;display:grid;place-items:center}.mp4-tabpane .mp4-check-done{color:var(--mp4-fg3)}
+
 `;
 
 
@@ -6482,11 +6762,13 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 			// The left column answers "where": projects and the latest few things. DSH's own list is one click away.
 			ctx.effect(() => ctx.slots.inject("sidebar.workspaces", () => {
 				let dispose = null;
-				shell.showNav = () => { if (!dispose) dispose = ctx.slots.register({ name: "sidebar.workspaces", priority: -10 }, WorkspaceProjects); };
-				shell.showNative = () => { dispose?.(); dispose = null; };
+				shell.showNav = () => { navBus.set(false); if (!dispose) dispose = ctx.slots.register({ name: "sidebar.workspaces", priority: -10 }, WorkspaceProjects); };
+				shell.showNative = silent => { if (!silent) navBus.set(true); dispose?.(); dispose = null; };
 				shell.showNav();
-				return () => { shell.showNative(); shell.showNav = null; shell.showNative = null; };
+				return () => { shell.showNative(true); shell.showNav = null; shell.showNative = null; };
 			}), "mira-projects: left column");
+			// The floating way back from DSH's native session list.
+			ctx.effect(() => ctx.slots.inject("shell.overlay", () => ctx.slots.register({ name: "shell.overlay", id: "mira-nav-switch", order: 61 }, NavSwitch)), "mira-projects: nav switch");
 
 			ctx.effect(() => ctx.slots.inject("main", () => {
 				const dispose = ctx.slots.register({ name: "main", key: PANEL_ID, locale: NS }, ProjectsPage);
@@ -6497,7 +6779,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 			}), "mira-projects: page");
 			ctx.effect(() => {
 				const restore = () => {
-					if (readRoute() || isIndexRoute()) ctx.layout.selectPanel(PANEL_ID);
+					if (readRoute() || isIndexRoute()) { shell.showNav?.(); ctx.layout.selectPanel(PANEL_ID); }
 					else if (homeIsFallbackOnly()) openMira({ keep: true });
 					else if (isHomeRoute()) ctx.layout.selectPanel(HOME_ID);
 					else if (window.location.hash === "#mira-projects-new") ctx.layout.selectPanel(PANEL_ID);
@@ -6525,14 +6807,8 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 				if (ctx.layout.panelInfo.getSnapshot().activePanelId === HOME_ID && (!isHomeRoute() || homeIsFallbackOnly())) openMira();
 				return () => { off(); document.removeEventListener("click", entryClick, true); window.removeEventListener("popstate", restore); window.removeEventListener("hashchange", restore);window.removeEventListener("mira-projects:navigate", restore);window.removeEventListener("mira-personal:navigate", restore);window.removeEventListener("mira-projects:create", create); };
 			}, "mira-projects: deep links");
-			ctx.effect(() => ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
-				name: "sidebar.panellist",
-				id: PANEL_ID,
-				order: 20,
-				locale: NS,
-				label: () => t("panel"),
-			}, ProjectsIcon)), "mira-projects: panel entry");
-			ctx.effect(() => ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({ name: "sidebar.panellist", id: HOME_ID, order: 15, locale: NS, label: () => "个人助理" }, MiraEntryIcon)), "mira-projects: personal entry");
+			// One shell: personal assistant and projects live in the workspace nav (sidebar.workspaces), so the host's
+			// panel list does not repeat them as two more entries. The main panels stay registered above.
 		}
 
 		exports.apply = apply;

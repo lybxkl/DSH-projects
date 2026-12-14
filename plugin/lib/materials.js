@@ -68,6 +68,14 @@ export function attachmentMaterial(block) {
   }
 }
 
+/** The file and image attachments one DSH user message carries, in message order. */
+export function messageMedia(message, max = MATERIALS_MAX) {
+  return (Array.isArray(message?.content) ? message.content : [])
+    .map(block => (block?.type === 'image' || block?.type === 'file') ? attachmentMaterial(block) : null)
+    .filter(item => item !== null)
+    .slice(0, max)
+}
+
 /** One pinned project file (fileId + revision) as a material record. */
 export function sharedMaterial(file, messageId) {
   if (!file || typeof file.fileId !== 'string' || typeof file.path !== 'string') return null
@@ -216,9 +224,10 @@ export class Materials {
   async image(projectId, material, bytes) {
     if (!material || material.kind !== 'image') return null
     if (material.source === 'attachment') {
-      // DSH's image block requires integer dimensions and readImage validates them; a record that lost them cannot
+      // DSH's image block requires a format it can decode and integer dimensions; a record that lost either cannot
       // name a picture here, and saying so is better than emitting a block the request will reject.
-      if (!Number.isSafeInteger(material.width) || !Number.isSafeInteger(material.height) || !(material.bytes > 0)) return null
+      if (!IMAGE_MIME.has(material.mime)) return null
+      if (!Number.isSafeInteger(material.width) || !Number.isSafeInteger(material.height) || material.width <= 0 || material.height <= 0 || !(material.bytes > 0)) return null
       return { attachmentId: material.attachmentId, mediaType: material.mime, bytes: material.bytes, width: material.width, height: material.height, ...(material.name ? { name: material.name } : {}) }
     }
     const service = this.service()

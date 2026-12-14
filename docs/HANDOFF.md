@@ -1,17 +1,18 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-11
+更新时间：2026-12-14
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.12`
+- 当前版本：`0.1.13`
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.12` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.12`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.12
+- 最新提交：`v0.1.13` 的发布提交（见下面的 tag）
+- 最新 tag：`v0.1.13`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.13
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
 - 安装入口：`github:lybxkl/DSH-projects`
+- v0.1.13 内容：工作台 UI 重构（三层布局、统一页脚切换项目视图/官方会话页、自适应标签与单一提示、右栏折叠/标题/设置导航修复）；任务下发带上原生图片与材料清单，首轮唤醒可直接附图片块，模型不支持图片时回退材料工具；交付文件新增“打开所在文件夹”，按版本定位文件或目录并限制在任务工作区内（见 2.4、2.10、2.11）
 - v0.1.12 内容：DSH 0.2.3-alpha.4 兼容（模型目录、原生工具根注册表、容器/Postgres 运行时、Cordis peer）；已下线模型不再阻塞项目设置保存，新执行者只继承目录里仍存在的模型；设置页并发保存不再回滚别处刚改的模型；模型目录失败时回退旧接口，空目录不再误判模型下线；容器原生工具白名单与原生根失败降级修正（见 2.9）
 - v0.1.11 内容：项目设置、任务右栏与助理详情可选思考强度；个人助理「助理与模型」页可一键统一所有 DSH 助理的模型与强度，外部执行器跳过，可选清进行中任务自己的模型；修正旧配置换模型、外部执行器旧模型阻塞保存、失效强度无法清除、任务无法清回跟随执行者等问题，并让配置在每个 `agent/pre-step` 从下一步生效
 - v0.1.10 内容：项目设置「高级」可改工作副本与 GitLab（只影响之后新开的任务，按任务固定工作副本计划；合并只认本任务的 MR，关闭 GitLab 后验收不再合并）；执行者提示、浮动看板与 Mira 验收说明同步
@@ -174,6 +175,41 @@ DSH 0.2.3 把模型目录从 SessionController 移到 `modelController`，把工
 - 项目设置保存时，页面把没改过的成员 `modelSelection` **省略**（`client.js` 的 `baseline`/`sameStoredSelection`），服务端 `normalizeMembers` 对省略的既有成员保留当前值；另一页刚改的模型不会被设置页的旧快照回滚。
 - 模型目录返回 503 或 `groups: []` 时按“目录暂不可用”处理，不再把仍然有效的模型标成已下线；思考强度在目录不可用时仍禁用，等目录恢复后再判断。
 
+### 2.10 项目会话图片随任务
+
+原生 DSH 用户消息的 id 与项目记录的消息 id 不是同一个：镜像时项目记录生成 `m_` id，原生 id 存在 `nativeId`；`driver.currentOwnerMessage` 记录的是原生 id。`openThread` / `message_thread` 的 `latest` 只拿这个原生 id 去查 `project.messages`，查不到就把引用当不存在，协调员只能把文字写进 brief，原话里的图片自然丢失。
+
+修复：`citations` 先把原生 id 解析成项目记录（`nativeId` 映射），再冻结引用；`openThread` 默认 `latest` 现在能带上原话里的 `media`。原生消息的图片/文件提取抽成 `materials.messageMedia`，`index.js` 与测试共用，纯图片消息（无文字）也能进入任务材料。
+
+任务首轮不把图片只藏在材料清单里：
+- `protocol.wakeText` 在唤醒通知里直接写出本轮用户材料的份数、图片/文件各几份和前几个名字，并明确要求「开工前先调用 project_materials 看清单，再用 project_material_read 读取图片和文件；不要只凭 brief 或文件名猜内容」。
+- `protocol.projectLiveContext` 和 worker 角色提示都要求第一轮先读材料再动手。
+- `driver.wakeImages` 在 `thread.opened` / `relay.sent` 带材料、或任务消息带 media 时，把这次事件里的图片作为 image block 直接附在唤醒消息里（最多 4 张）；只有当前路由声明 image 输入时才附，纯文本模型退回材料工具和明确的读取要求，不会因为拒收图片块而让任务失败。图片准备或宿主拒收时会退回纯文本唤醒，任务不会因为图片增强而死掉。
+- 只按这次唤醒事件自己的 material/media id 选图，不在普通后续消息里重发任务以前带过的所有图片；`message.posted` 带的新图也会附。原生图片必须格式受支持、尺寸和大小齐全，缺字段或未知 MIME 不生成会被模型拒绝的图片块。
+- 唤醒材料统计对格式错误的 event/materials/media 做空值和类型保护；材料名截断后转义，不会把畸形记录或超长文件名带进提示。
+- 上述 image block 只走 DSH 本机会话。外部 Claude Code / Codex 执行器仍只拿文本唤起与 `project_materials` 工具，没有 image block；这是能力边界，不是静默丢失。
+
+测试：`dispatch-materials` 22/22、`v4-native` 21/21、`protocol` 12/12（含首轮图片块、真实 Driver 投递、纯文本路由不附图、畸形材料事件、未知图片 MIME、任务消息共享附件、唤醒材料指令）；任务相关回归 67/67。图片修复随 v0.1.13 发布。
+
+### 2.11 工作台 UI 重构
+
+设计定稿在 `docs/ui-redesign-design.md`，`docs/DESIGN.md` 升级到 v0.3。主要改动集中在 `plugin/lib/client.js` 的 v2 样式覆盖层：12/13 辅助、14 正文、20/24 标题；一个 DSH 蓝交互强调色和四状态色；圆角 4/8/12/16、120/160ms 动效；宽屏固定三栏，窄于 1200px 时右栏改为覆盖抽屉。
+
+- 左栏去掉重复的「个人助理 / 项目」面板入口，顶部并列个人助理与项目；项目行右键/键盘菜单保留设置、自动、文件、资料、归档、删除；不活跃项目折叠在「查看更多」。
+- 任务列表与详情同栏：点击任务先看详情，顶部「‹ 全部任务」返回；详情按「状态 → 产出 → 怎么算完成 → 背景 → 进展 → 执行」排列，背景/进展/执行默认折叠；已完成任务折起。
+- 右栏任务/资料/文件/设置/设备/自动分区；个人助理右栏为待你决定/时间线/项目与任务/模型。
+- 个人助理设置分区导航（助理/来源/数据/高级）；项目设置分区导航（基本信息/助理/高级）与卡片。分区标签必须显式给高度，否则在宿主表单里会被压成 2px；深链、项目行、个人助理入口都会重新挂回插件左栏。
+- 首次引导只留「名字 + 形象」一屏，标题「给你的助理起个名字」，完成按钮「开始使用」，跳过写入默认形象；引导卡使用统一的 16px 圆角与遮罩；只有一步时标题与关闭按钮之间补弹性占位，关闭按钮仍在右上。
+- DSH 原生会话列表与项目左栏共用一个页脚切换按钮（取代原来的左栏「官方会话页」行）：项目视图时显示「官方会话页」，走 `shell.showNative()`；原生列表时显示「项目视图」，走 `shell.showNav()`；`navBus` 记录原生列表状态，切换时挂回/卸下 `sidebar.workspaces`。
+- 按钮按宿主页脚实测空隙落位：读取 `button[aria-label="账号菜单"]` 的可见名字右缘和 `button[aria-label="新版本"]` 的左缘，算出 `left/top` 与可用宽度，两侧各留 10px；宽则完整标签（项目视图/官方会话页），窄则短标签（项目/官方），再窄退成返回箭头/面板图标，绝不覆盖原生控件或挤住版本按钮。
+- 按钮用不透明的品牌实色（`#2d6cdf`，hover `#1f4fa8`，白字），不依赖页面样式表，宿主遮罩下也不会变透明。悬停提示只保留一个自绘深色气泡，且仅在标签缩短或图标态出现；不再设置原生 `title`，避免浏览器 title 与自绘提示叠成两个框。
+- 右栏任务详情补标题；任务标签页自身已有 h3 时通过 `showTitle:false` 去重；交付标签也带任务名。项目设置不再隐藏「项目设置」h2，分区导航与标题同时可见。
+- 第二遍审计补齐的路由/状态边：新建项目成功打开会话后清掉 `#mira-projects-new`；折叠组挂在 `<details ref>` 上，重开左栏时收起；外部执行者的任务详情用 `ownsSession`（`sessionId || dshSessionId`）判断「进入任务」和「回到这个任务的对话」，最近任务选中态同样识别外部会话；AgentsTab 主会话按 `dshSessionId` 回退；右栏 TaskPeek 不再重复标题；设置分区导航 sticky 并展开 `<details>`、带 `aria-selected`；面板标签恢复时按 `known` 过滤，坏标签回默认；项目详情载入失败显示错误与「重新加载」；删掉旧版 TaskSummary/ThreadPanel/ExecutionOverview 死代码。
+
+- 第三遍窄屏审计（约 1013px 宽窗口、右栏 478px）：滚动 flex 列的子项不再参与收缩（`.mp4-tabpane>*`、`.mp4-panel-body>*`），否则任务详情的「背景」折叠会被压得比正文矮，正文压住「进展/执行」；折叠正文补 `box-sizing:border-box`/`max-width:100%`。`.mp4-mem-link` 补 `flex:none;white-space:nowrap`，长按钮不再一个字一行；排队列表、右键菜单项也不参与收缩。引用块长 URL 补 `overflow-wrap:anywhere`。
+
+验证：`client-navigation`（含布局与页脚返回按钮回归）、`task-banner`、`package-root` 19/19；加上 `model-effort`、`protocol` 共 41/41；`node --check` 与 `git diff --check` 通过。已在 1440 宽、浅色/深色实机确认左栏去重、项目索引、任务列表/详情、设置分区、关闭/展开右栏；原生列表→「项目视图」→ 自定义左栏、以及左栏页脚→「官方会话页」→ 原生列表已实测往返；切换按钮落在账号名与「新版本」之间且经 accessibility click 实测可点；1013px 宽窗口右栏 478px 复现用户两张截图：任务「背景」展开不压叠、「资料」的「忘掉」不再竖排。768 宽、首次引导与新建项目空状态仍待逐页确认。UI 重构随 v0.1.13 发布。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -226,6 +262,7 @@ artifact_publish / project_files_write
 - **图片和文件随原话过去。** `index.js` 从原生消息里取出 `file`/`image` 块（`attachmentMaterial`），存成 `message.media`（只有 attachmentId 等不透明引用，不存宿主路径）；只有图片没有文字的消息也会镜像，正文为空。个人助理转交（`personal.handoff`）把媒体一起带进项目消息。
 - **材料固定版本。** `materialsOf` 把共享文件钉在引用消息当时的 `fileId + revision`，结果存进 `thread.opened.materials`；`relay.sent` 的材料合并进目标任务。派单一次最多 32 份、按 id 去重；之后转达或发给任务的消息只追加，不会把任务打开时的材料挤掉。
 - **发给任务的消息也算材料。** 消息的 `to` 里有某个任务时，它的图片和文件并进那个任务的材料（`store.js` 投影），执行者不用等引用就能在 `project_materials` 里看到。
+- **首轮直接把图送到眼前。** 任务首轮唤醒（`thread.opened`）或转达带材料（`relay.sent`）时，`driver.wakeImages` 会把这次事件的图片作为 image block 附在唤醒消息里；只有当前模型路由声明 image 输入时才附（最多 4 张），否则唤醒文字明确要求先读材料。普通后续消息只在带新图时附图，不重发旧图。
 - **读材料。** 执行者用 `project_materials` 看清单、`project_material_read` 读：
   - 附件名保持 DSH 存储时的那一个：文件存储按 digest + name 解析，重新清洗过的名字会指到从未发布过的路径；
   - 文本按 `offset/limit` 分页（单份 ≤ 2MB）；
@@ -265,6 +302,8 @@ artifact_publish / project_files_write
 - `mira`、`agent-profile`、`task-banner`、`delivery-order`、`tool-masks`、`wake-view`：58/58 通过
 - `package.json` 与 `plugin/package.json` 版本一致
 - `npm pack --dry-run` 包含 `plugin/lib` 下的相关文件
+- 2026-12-14（v0.1.13）：工作台 UI 重构、任务图片/材料与交付文件定位文件夹合入发布；`client-navigation`/task-banner/package-root/model-effort/protocol 合计 41/41，`dispatch-materials` 22/22，`v4-native` 21/21，`package-root` 1/1；`node --check`、`git diff --check` 通过。
+- 2026-12-11（项目会话图片随任务）：`dispatch-materials` 22/22、`v4-native` 21/21、`protocol` 12/12；核心 14 个文件合计 **133/133**。
 - 2026-12-11（DSH 兼容与失效模型，两遍审计后）：`task-model`/`members`/`model-effort`/`native-tools`/`v4-native` 合计 **65/65** 通过；新增用例覆盖模型目录新服务与旧接口回退（含新服务抛错）、未改动失效模型不阻塞保存、改动失效模型仍拒绝、外部执行器切回 DSH 时校验旧模型、设置页并发保存不回滚别处刚改的模型、新执行者不继承已下线模型、原生根注册与旧 presentation 回退、容器原生工具白名单、按 Agent 读工具清单。核心 14 个测试文件回归 **130/130**；`package-root` 1/1。联合跑 `personal` 时 6 例失败为本机既有 `EPERM` 临时目录清理与 symlink 限制，与本次改动无关。
 
 2026-12-07（设置页可改工作副本与 GitLab）：

@@ -79,6 +79,8 @@ export class Driver {
      */
     this.ownerMessages = new Map()
     this.installModelSelection = text.installModelSelection
+    /** Materials service used to hand a task's first wake its pictures. Wired after construction (see index.js). */
+    this.materials = text.materials
     /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
     this.pendingContinuity = new Set()
   }
@@ -726,6 +728,66 @@ export class Driver {
     }
   }
 
+  /** Whether the route this session currently runs on can actually see a picture. Unknown refuses. */
+  async imageCapable(agent) {
+    try {
+      if (!agent?.session) return false
+      const routed = agent.session.requestHeader?.()?.config
+      const current = this.currentModel(agent)
+      const provider = routed?.provider ?? agent?.options?.provider ?? current?.provider
+      const model = routed?.model ?? agent?.options?.model ?? current?.model
+      if (!provider || !model) return false
+      const llm = this.ctx.get('llm')
+      if (!llm) return false
+      const info = await llm.resolveModelInfo(provider, model)
+      return Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Pictures carried by the event that woke this task, as image blocks. The words still name the material tools, but a
+   * picture the model can see directly is not something it can forget to look up. Only the opening/relay event's own
+   * pictures are sent; a later ordinary message must not re-send every image the task ever carried.
+   */
+  async wakeImages(project, thread, agent, unread) {
+    const materials = this.materials
+    if (!materials || typeof materials.image !== 'function' || !thread) return []
+    const events = Array.isArray(unread) ? unread : []
+    const carried = []
+    for (const event of events) {
+      for (const item of [
+        ...(Array.isArray(event?.materials) ? event.materials : []),
+        ...(Array.isArray(event?.media) ? event.media : []),
+      ]) if (item && typeof item === 'object') carried.push(item)
+    }
+    const shared = events.flatMap(event => Array.isArray(event?.attachments) ? event.attachments : []).filter(item => item && typeof item === 'object')
+    const opened = events.some(event => (event?.type === 'thread.opened' || event?.type === 'relay.sent') && Array.isArray(event?.materials) && event.materials.length > 0)
+    if (!opened && carried.length === 0 && shared.length === 0) return []
+    const wanted = new Set(carried.map(item => item.id).filter(id => typeof id === 'string'))
+    for (const item of Array.isArray(thread.materials) ? thread.materials : []) {
+      if (!item || item.kind !== 'image' || item.source !== 'shared' || typeof item.fileId !== 'string') continue
+      if (!shared.some(att => att.fileId === item.fileId && (att.revision === undefined || att.revision === item.revision))) continue
+      if (typeof item.id === 'string') wanted.add(item.id)
+    }
+    const candidates = (Array.isArray(thread.materials) ? thread.materials : [])
+      .filter(item => item && item.kind === 'image' && (item.source === 'shared' || (typeof item.attachmentId === 'string' && item.attachmentId !== '')) && (wanted.size === 0 || wanted.has(item.id)))
+      .slice(0, 4)
+    // Do not call the model catalog when there is no picture to send; a text-only task must keep its ordinary wake.
+    if (candidates.length === 0 || !(await this.imageCapable(agent))) return []
+    const blocks = []
+    for (const material of candidates) {
+      try {
+        const attachment = await materials.image(project.id, material)
+        if (attachment) blocks.push({ type: 'image', attachment })
+      } catch (error) {
+        this.ctx.logger?.warn?.('mira-projects: sending a task picture with its wake failed', error)
+      }
+    }
+    return blocks
+  }
+
   async run(projectId, key, slot) {
     slot.running = true
     this.store.touch()
@@ -781,7 +843,23 @@ export class Driver {
             if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
             this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged: false, interrupted: true })
           }
-          agent.followup(this.makeMessage([{ type: 'text', text }]))
+          const thread = key.startsWith('w:') && project.threads ? project.threads.get(key.slice(2)) : undefined
+          const content = [{ type: 'text', text }]
+          if (thread) {
+            // Pictures are an enhancement: if one cannot be prepared, the task still gets its text wake.
+            try { content.push(...await this.wakeImages(project, thread, agent, unread)) } catch (error) {
+              this.ctx.logger?.warn?.('mira-projects: preparing a task wake picture failed', error)
+            }
+          }
+          try {
+            agent.followup(this.makeMessage(content))
+          } catch (error) {
+            if (content.length === 1) throw error
+            // An image block the host rejects must not cost the task its whole turn; the text names the tools that can
+            // still read the material.
+            this.ctx.logger?.warn?.('mira-projects: a task wake with pictures was rejected; sending its text alone', error)
+            agent.followup(this.makeMessage([{ type: 'text', text }]))
+          }
           await this.ctx.sessions.flush(agent.session)
           await agent.whenIdle()
           if (interruptedNow()) { recordInterrupted(); continue }

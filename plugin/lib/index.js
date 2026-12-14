@@ -50,7 +50,7 @@ import { MacFiles } from './mac-files.js'
 import { Shots } from './shots.js'
 import { BoardDigest } from './board-digest.js'
 import { ExternalRuntime } from './external-runtime.js'
-import { Materials, attachmentMaterial } from './materials.js'
+import { Materials, messageMedia } from './materials.js'
 import { Reveal } from './reveal.js'
 
 export const name = 'mira-projects'
@@ -92,6 +92,7 @@ export function apply(ctx, config = {}) {
     attachments: () => { try { return ctx.get('attachments') } catch { return undefined } },
     workspace: (project, thread) => thread?.workspace?.cwd ?? project.cwd ?? defaultFolder(store, project),
   })
+  driver.materials = materials
   // Opening a delivered file's folder is the host's job: the page only knows the ids, never a path.
   const reveal = new Reveal()
   const actions = new Actions(store, driver, { files, reveal,
@@ -235,10 +236,6 @@ export function apply(ctx, config = {}) {
   // Only messages the web composer stamped as the user's count; the driver's wakes carry `mira-projects`.
   // What the owner sent along with the words: DSH admits file/image blocks before the message is inserted, so the
   // reference here is durable and opaque. The project records that reference, never a host path that could be spoofed.
-  const mediaOf = message => (Array.isArray(message?.content) ? message.content : [])
-    .map(block => (block?.type === 'image' || block?.type === 'file') ? attachmentMaterial(block) : null)
-    .filter(item => item !== null).slice(0, 32)
-
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     // The owner's model choice is recorded on the Session before each turn, so a setting changed while a task sits
     // idle reaches its next turn without restarting anything. Unchanged selections are a no-op in the host.
@@ -249,7 +246,7 @@ export function apply(ctx, config = {}) {
     const pendingRemoval = removedLater.get(`${agent.id}|${message.id}`)
     if (pendingRemoval !== undefined) { clearTimeout(pendingRemoval);removedLater.delete(`${agent.id}|${message.id}`) }
     const body = (Array.isArray(message.content) ? message.content : []).filter(part => part?.type === 'text').map(part => part.text).join('\n').trim()
-    const media = mediaOf(message)
+    const media = messageMedia(message)
     // A picture sent on its own is still the owner saying something.
     if (!body && media.length === 0) return
     // v4 harness (E2E #12): after a task changes executor its old DSH Session can still be on the owner's screen. What is
