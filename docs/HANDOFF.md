@@ -1,17 +1,18 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-14
+更新时间：2026-12-15
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.14`
+- 当前版本：`0.1.15`
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.14` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.14`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.14
+- 最新提交：`v0.1.15` 的发布提交（见下面的 tag）
+- 最新 tag：`v0.1.15`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.15
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
 - 安装入口：`github:lybxkl/DSH-projects`
+- v0.1.15 内容：修复项目派生子任务、向任务转达时只有文字而漏带此前截图/附件的问题：引用这一轮用户原话时，自动带上尚未派单的用户主对话图片、原生文件和固定版本的共享文件；锚点后排队消息不泄漏，无待派单材料时按文字回指回看旧附件。工具回执与提示同步，新增上下文材料与真实唤醒图片块测试（见 2.13）
 - v0.1.14 内容：修复右侧栏操作按钮在 tab 体不继承 `.mp4-frame` token 时退化成裸文字甚至完全不可见的问题；`.mp4-btn` 补 host alias fallback，验收/查看交付/保存等 primary 固定品牌蓝，pill/link/back 同步补回退，并新增按钮回退回归（见 2.12）
 - v0.1.13 内容：工作台 UI 重构（三层布局、统一页脚切换项目视图/官方会话页、自适应标签与单一提示、右栏折叠/标题/设置导航修复）；任务下发带上原生图片与材料清单，首轮唤醒可直接附图片块，模型不支持图片时回退材料工具；交付文件新增“打开所在文件夹”，按版本定位文件或目录并限制在任务工作区内（见 2.4、2.10、2.11）
 - v0.1.12 内容：DSH 0.2.3-alpha.4 兼容（模型目录、原生工具根注册表、容器/Postgres 运行时、Cordis peer）；已下线模型不再阻塞项目设置保存，新执行者只继承目录里仍存在的模型；设置页并发保存不再回滚别处刚改的模型；模型目录失败时回退旧接口，空目录不再误判模型下线；容器原生工具白名单与原生根失败降级修正（见 2.9）
@@ -220,6 +221,17 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 - 同步补 `.mp4-pill-btn`、`.mp4-link-btn`、`.mp4-back-link` 的无作用域回退，避免同类「裸文字/看不见」。
 - 回归：`client-navigation` 13/13（新增按钮回退断言）；本次相关 7 个测试文件合计 **85/85**；`node --check`、`git diff --check` 通过。实机交付页「验收通过」「查看交付」和任务详情「查看交付」已确认蓝底白字。按钮修复随 v0.1.14 发布。
 
+### 2.13 派生子任务：文字跟进也带上之前的截图/附件（v0.1.15）
+
+用户先发截图问「能出这种数据吗」，助理答疑后，用户再说「部门出单排名、部门销售单、部门销售台那些需要换成这种」，项目助理开的任务 brief 写着「截图里的所属部门怎么写」，但执行者读材料时只有 0 份。文字跟进本身没有 `media`，而旧逻辑只从被引用的当前原话取材料；原生消息的 `m_` id 又不暴露给协调员，无法手写引用上一张截图。
+
+- `actions.openThread` / `actions.relay`（仅协调员向任务转达）在引用这一轮用户原话时（`"latest"`、省略 `cite_message_ids`，或唤醒回合里引用收件箱条目的原话 id），除当前原话自带的材料外，还会从 `project.chat` 取此前**尚未派单**的用户主对话消息里的图片、原生文件和共享文件附件。尚未派单的判定是：消息序号晚于锚点之前最近一次 `thread.opened`；同一轮连续开多个任务时沿用同一锚点，都能拿到同样的上下文。
+- 当前回合的锚点仍由 `driver.currentOwnerMessage` 经 `nativeId` 映射到项目记录；锚点之后才排队的消息按 `seq` 排除，B 的截图不会漏进 A 的任务。
+- 没有待派单材料时，若任务标题/brief/note（或转达文字）明确回指之前发过的截图、图片、文档、附件等，会再往前找最近几条带附件的用户消息；仍没有则不扩展。上下文按带附件消息最多 8 条、材料总数 32 份去重封顶，当前被引用的材料在前，其余按时间从新到旧。共享文件按发送时附件记录的 `fileId + revision` 固定，和原话材料一样写入 `thread.opened.materials` / `relay.sent.materials` 事件，重放一致。
+- `tools.js` 的 `open_thread` / `message_thread` 回执会标明材料里有几份来自此前对话，工具说明和 `protocol.js` 提示同步；执行者首轮仍走 `driver.wakeImages` 直接看到图片块，文本模型走 `project_materials` / `project_material_read`。
+- 边界：已经运行的旧任务不会自动回填材料；需要重启 DSH 让宿主侧代码生效，然后在项目对话里补一句（触发转达）或重新开任务，才会带上此前附件。容器/远程运行器仍遵循第 6 条的附件可见性限制。
+- 测试：新增 `plugin/test/dispatch-context.test.mjs` 10 例（文字跟进带早期截图、省略/显式引用边界、同轮多任务、锚点后排队排除、已派单材料隔离与回指补找、8 条上限、共享文件版本固定、转达两场景、收件箱原话 id 引用、工具回执），`protocol.test.mjs` 新增首轮唤醒真实 Driver 附图片块 1 例；随 v0.1.15 发布。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -270,6 +282,7 @@ artifact_publish / project_files_write
 - **原话是冻结快照。** `cite_message_ids` 在派单当刻解析成引用记录（`actions.js` 的 `citations` / `citationOf`），随 `thread.opened` / `relay.sent` 落库，包含 id、时间、作者、trust 和当时的正文。之后编辑或删除那条消息都不影响任务里读到的原话；`protocol.cited()` 同时兼容旧日志里的 id 数组。
 - **`latest` 只指这一轮的用户消息。** `driver.currentOwnerMessage` 由 `agent/inbox/claimed` 记录（session → 这条用户消息）。回答 A 时 B 才排队进来，带进任务的仍是 A；这一轮没有用户消息时 `latest` 报错，而不是悄悄引用空。`open_thread` / `message_thread` 省略 `cite_message_ids` 时自动引用这一轮的用户消息。
 - **图片和文件随原话过去。** `index.js` 从原生消息里取出 `file`/`image` 块（`attachmentMaterial`），存成 `message.media`（只有 attachmentId 等不透明引用，不存宿主路径）；只有图片没有文字的消息也会镜像，正文为空。个人助理转交（`personal.handoff`）把媒体一起带进项目消息。
+- **早期截图作为上下文补带。** 用 `latest`（或省略引用）时，`actions.contextMaterials` 从锚点之前尚未派单的用户主对话消息里取带图片/文件/共享附件的材料；当前引用材料在前，其余最多 8 条带附件消息、总数去重封顶 32，写进同一个 `materials` 字段。锚点之后排队的消息不参与。无待派单材料且任务文字明确回指旧截图/文档时，再向更早的带附件消息回看。
 - **材料固定版本。** `materialsOf` 把共享文件钉在引用消息当时的 `fileId + revision`，结果存进 `thread.opened.materials`；`relay.sent` 的材料合并进目标任务。派单一次最多 32 份、按 id 去重；之后转达或发给任务的消息只追加，不会把任务打开时的材料挤掉。
 - **发给任务的消息也算材料。** 消息的 `to` 里有某个任务时，它的图片和文件并进那个任务的材料（`store.js` 投影），执行者不用等引用就能在 `project_materials` 里看到。
 - **首轮直接把图送到眼前。** 任务首轮唤醒（`thread.opened`）或转达带材料（`relay.sent`）时，`driver.wakeImages` 会把这次事件的图片作为 image block 附在唤醒消息里；只有当前模型路由声明 image 输入时才附（最多 4 张），否则唤醒文字明确要求先读材料。普通后续消息只在带新图时附图，不重发旧图。
@@ -313,6 +326,7 @@ artifact_publish / project_files_write
 - `package.json` 与 `plugin/package.json` 版本一致
 - `npm pack --dry-run` 包含 `plugin/lib` 下的相关文件
 - 2026-12-15（v0.1.14）：右栏操作按钮回退修复；`client-navigation` 13/13，本批相关 7 个测试文件 **85/85**；`node --check`、`git diff --check` 通过。
+- 2026-12-15（v0.1.15，派单上下文附件）：`dispatch-context` 10/10、`dispatch-materials` 22/22、`protocol` 13/13、`v4-native` 21/21，加上 `task-model`、`members`、`model-effort`、`package-root` 共 **107/107** 通过；`node --check`、`git diff --check`、`npm pack --dry-run` 通过。
 - 2026-12-14（v0.1.13）：工作台 UI 重构、任务图片/材料与交付文件定位文件夹合入发布；`client-navigation`/task-banner/package-root/model-effort/protocol 合计 41/41，`dispatch-materials` 22/22，`v4-native` 21/21，`package-root` 1/1；`node --check`、`git diff --check` 通过。
 - 2026-12-11（项目会话图片随任务）：`dispatch-materials` 22/22、`v4-native` 21/21、`protocol` 12/12；核心 14 个文件合计 **133/133**。
 - 2026-12-11（DSH 兼容与失效模型，两遍审计后）：`task-model`/`members`/`model-effort`/`native-tools`/`v4-native` 合计 **65/65** 通过；新增用例覆盖模型目录新服务与旧接口回退（含新服务抛错）、未改动失效模型不阻塞保存、改动失效模型仍拒绝、外部执行器切回 DSH 时校验旧模型、设置页并发保存不回滚别处刚改的模型、新执行者不继承已下线模型、原生根注册与旧 presentation 回退、容器原生工具白名单、按 Agent 读工具清单。核心 14 个测试文件回归 **130/130**；`package-root` 1/1。联合跑 `personal` 时 6 例失败为本机既有 `EPERM` 临时目录清理与 symlink 限制，与本次改动无关。

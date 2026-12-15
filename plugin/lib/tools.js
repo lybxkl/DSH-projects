@@ -19,7 +19,7 @@ const STRING_OUT = {
 
 const CITES = {
   type: 'array', items: { type: 'string' },
-  description: '要逐字带过去的用户原话的消息 id（inbox_read 里 item 的 id）；用户直接在这里说的那句填 "latest"，指这一轮刚进来的那条。服务端会复制原文，并带上这条消息里的图片和文件。',
+  description: '要逐字带过去的用户原话的消息 id（inbox_read 里 item 的 id）；用户直接在这里说的那句填 "latest"，指这一轮刚进来的那条。服务端会复制原文，并带上这条消息里的图片和文件。引用这一轮的用户原话时（直接对话填 latest 或省略 cite_message_ids，收件箱条目填原话 id），还会自动带上最近这段尚未派单的对话里用户发过的截图和文件；文字里提到之前的截图、图片或文档时，也会在最近几条带附件的用户消息里补找，不必为了找附件去猜消息 id。',
 }
 
 /** Citations are capped at eight: saying so beats a count the caller cannot account for. */
@@ -287,7 +287,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
 
   add('coordinator', {
     name: 'open_thread',
-    description: '开一个任务（线程），交给项目的执行者去做：它用项目的默认模型，用户可以在任务里换成别的模型或 Claude Code、Codex。任务出现在右侧「项目任务」和左边栏里，项目对话里只有一行「开了任务」，没有卡片；原话由服务端逐字带进任务，连同那条消息里的图片和文件。只有协调员能开任务。',
+    description: '开一个任务（线程），交给项目的执行者去做：它用项目的默认模型，用户可以在任务里换成别的模型或 Claude Code、Codex。任务出现在右侧「项目任务」和左边栏里，项目对话里只有一行「开了任务」，没有卡片；原话由服务端逐字带进任务，连同那条消息里的图片和文件。引用这一轮的用户原话时（latest、省略引用或收件箱里的原话 id），服务端还会把此前几条用户消息里尚未派单的截图/附件一并带过去，即使当前这句只有文字。只有协调员能开任务。',
     parameters: {
       title: { type: 'string', required: true, description: '线程标题：动词开头、三到十个字、说清目标。' },
       assignee: { type: 'string', description: '一般不填，任务交给项目的执行者。只有用户点名接着用老任务的执行者（比如「还让工程师做」）时，才填那个名字。' },
@@ -301,9 +301,10 @@ export function createTools({ defineTool, store, driver, actions, files, materia
     async execute(args, exec) {
       const { project, key } = caller(exec)
       if (key !== COORDINATOR) throw new Error('只有协调员能开线程')
-      const { threadId, assignee, cited, materials: carried } = actions.openThread(project, args, { agentId: exec.agent.id })
+      const { threadId, assignee, cited, materials: carried, context = 0 } = actions.openThread(project, args, { agentId: exec.agent.id })
       platform(exec); replied(exec)
-      const withWords = cited === 0 ? '' : `，带上了 ${cited} 条用户原话${carried ? `和 ${carried} 份材料` : ''}`
+      const contextNote = context > 0 ? `（其中 ${context} 份来自此前对话里的图片或文件）` : ''
+      const withWords = cited === 0 ? '' : `，带上了 ${cited} 条用户原话${carried ? `和 ${carried} 份材料${contextNote}` : ''}`
       // A citation the caller asked for that does not exist must not read as success.
       return `已开任务 ${threadId}「${args.title}」，交给${assignee}${withWords}${missingCiteNote(project, args.cite_message_ids)}${citeCapNote(args.cite_message_ids)}。它在右侧「项目任务」和左边栏里；项目对话里没有任务卡片，别对用户说「卡片在项目对话里」。`
     },
@@ -322,9 +323,10 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       const { project, key } = caller(exec)
       const sent = actions.relay(project, key, { toKey: workerKey(args.thread_id), text: args.text, cite_message_ids: args.cite_message_ids }, { agentId: exec.agent.id })
       platform(exec)
+      const contextNote = sent.context > 0 ? `（其中 ${sent.context} 份来自此前对话里的图片或文件）` : ''
       return sent.cited === 0
         ? (Array.isArray(args.cite_message_ids) && args.cite_message_ids.length > 0 ? `已转达，但这次没有带上用户原话${missingCiteNote(project, args.cite_message_ids)}。` : '已转达。')
-        : `已转达，带上了 ${sent.cited} 条用户原话${sent.materials ? `和 ${sent.materials} 份材料` : ''}${missingCiteNote(project, args.cite_message_ids)}${citeCapNote(args.cite_message_ids)}。`
+        : `已转达，带上了 ${sent.cited} 条用户原话${sent.materials ? `和 ${sent.materials} 份材料${contextNote}` : ''}${missingCiteNote(project, args.cite_message_ids)}${citeCapNote(args.cite_message_ids)}。`
     },
   })
 

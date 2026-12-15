@@ -11,6 +11,7 @@ import { Driver } from '../lib/driver.js'
 import { Actions } from '../lib/actions.js'
 import { createTools, visibleTo } from '../lib/tools.js'
 import { snapshot } from '../lib/http.js'
+import { messageMedia } from '../lib/materials.js'
 
 /** A fake Agent whose "model" is a script over the tools visible to it. */
 class FakeAgent {
@@ -394,6 +395,30 @@ test('a task wake delivers a picture through the real Driver path', async () => 
   const contents = worker.contents.flat()
   assert.ok(contents.some(block => block.type === 'image' && block.attachment?.attachmentId === 'a'), 'the image rides the task wake, not only the material list')
   assert.ok(contents.some(block => block.type === 'text' && /看这张图|本轮带了/.test(block.text)))
+})
+
+test('a text-only native follow-up after a screenshot wakes the new task with that earlier screenshot attached', async () => {
+  const env = setup(async () => {}, { llm: { async resolveModelInfo() { return { inputModalities: ['image'] } } } })
+  const { projectId } = env.actions.createProject({ name: '截图上下文唤醒' })
+  const project = env.store.get(projectId)
+  env.store.append(projectId, { type: 'session.bound', key: COORDINATOR, sessionId: 'coord-native', node: 'local', assignee: 'coordinator', generation: 1 })
+  const attachmentId = 'sha256:' + 'a'.repeat(64)
+  const media = messageMedia({ content: [{ type: 'image', attachment: { attachmentId, mediaType: 'image/png', bytes: 4, width: 2, height: 2, name: 'shot.png' } }] })
+  env.actions.mirrorNativeChat({ projectId, text: '能出这种数据吗', nativeId: 'native-image', media })
+  env.actions.mirrorNativeChat({ projectId, text: '部门出单排名、销售单、销售台换成这种', nativeId: 'native-follow-up' })
+  env.driver.noteClaimed({ id: 'coord-native' }, { id: 'native-follow-up', source: { kind: 'user' } })
+  const ref = { attachmentId, mediaType: 'image/png', bytes: 4, width: 2, height: 2, name: 'shot.png' }
+  let asked = null
+  env.driver.imageCapable = async () => true
+  env.driver.materials = { async image(_projectId, material) { asked = material; return ref } }
+  const { threadId } = env.actions.openThread(project, { title: '改所属部门', brief: '按截图里的所属部门写法改部门列', cite_message_ids: ['latest'] }, { agentId: 'coord-native' })
+  await settle(env.driver)
+  const worker = env.agents.get(project.sessions.get(workerKey(threadId)).sessionId)
+  const blocks = worker.contents.flat()
+  assert.ok(blocks.some(block => block.type === 'image' && block.attachment?.attachmentId === attachmentId), 'the earlier screenshot rides the first wake of the task opened from the text-only follow-up')
+  assert.ok(blocks.some(block => block.type === 'text' && /本轮带了 1 份用户材料（图片 1、文件 0：shot\.png）/.test(block.text)))
+  assert.equal(asked?.name, 'shot.png')
+  assert.deepEqual(env.warnings, [])
 })
 
 test('the personal assistant is told its chat shows every word, so a background turn ends on a tool with no text, ids or inside words', async () => {

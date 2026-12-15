@@ -19,6 +19,10 @@ const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
 const MAX_OPEN_CARDS = 6
 const DAILY_CARDS = 3
+/** Earlier owner messages whose pictures/files may be carried into a task opened from the current turn. */
+const CONTEXT_MEDIA_MESSAGES_MAX = 8
+/** Words that point back to a screenshot or document sent earlier, possibly before the last task was opened. */
+const CONTEXT_MEDIA_CUE = /截图|截屏|图片|图像|照片|原图|配图|示意图|这张图|那张图|这个图|那个图|图里|图中|图上|按图|照图|看图|由图|刚才(?:的|那[份个张])?(?:文件|文档|表格|附件)|(?:文件|文档|表格|附件)里|screenshot|screenshots|photo|image|images|attached file|attachment/i
 /** A thread in one of these states waits for nothing: its open decisions are moot. */
 const RETIRES_DECISIONS = { review_ready: '线程已交付待验收', done: '线程已完成', failed: '线程已失败' }
 /** Card kinds that describe a moment (what to do next, what is stuck) and go stale when it passes; recaps and captures stay. */
@@ -181,6 +185,82 @@ export class Actions {
   }
 
   /**
+   * The project record of the owner message that started the caller's current turn, if known. Native DSH message ids
+   * are mapped to the mirrored project message through nativeId, exactly as citations' "latest" does.
+   */
+  turnOwnerMessage(project, agentId) {
+    if (agentId === undefined) return undefined
+    const current = this.driver.currentOwnerMessage?.(agentId)
+    if (current?.projectId !== project.id || typeof current.messageId !== 'string') return undefined
+    if (project.messages.has(current.messageId)) return project.messages.get(current.messageId)
+    const mirrored = this.nativeMessage(project, null, current.messageId)
+    if (mirrored !== null) return mirrored
+    return [...project.messages.values()].find(message => message.nativeId === current.messageId)
+  }
+
+  /** Whether a recorded message carries native pictures/files or shared project file attachments. */
+  hasMessageMaterials(message) {
+    return (Array.isArray(message?.media) && message.media.length > 0)
+      || (Array.isArray(message?.attachments) && message.attachments.length > 0)
+  }
+
+  /**
+   * Pictures and files the owner sent in earlier messages of the SAME project conversation turn, for a task that cites
+   * this turn's owner message. A native message is only visible to the coordinator's DSH session; its project record
+   * (and the earlier screenshots it refers to) has no id the coordinator can cite. Without this, “按截图改” after the
+   * screenshot followed by a text-only follow-up opens a task with words alone.
+   *
+   * Messages after the anchor are excluded: a later owner message queued while this turn runs must never leak into this
+   * task. Owner media sent since the task opening before this anchor is pending context and always rides along. When
+   * there is none, and the task wording points back to a screenshot/file, older owner media fills the bounded window
+   * so a follow-up on a previous task can still refer to what was already sent. Returned newest first, after excluding
+   * the explicitly cited messages; the caller dedupes against the citations and the event log freezes the result.
+   *
+   * The anchor is this DSH turn's claimed native message when `latest` is cited. If the coordinator was woken by a
+   * project message instead (no DSH user turn), the newest cited owner message in the main project chat is the anchor.
+   */
+  contextMaterials(project, { agentId, citedIds, cue, useTurnOwner = true } = {}) {
+    const cited = citedIds instanceof Set ? citedIds : new Set(Array.isArray(citedIds) ? citedIds : [])
+    let anchor
+    if (useTurnOwner) anchor = this.turnOwnerMessage(project, agentId)
+    if (anchor === undefined) {
+      // A woken coordinator cites the owner message from inbox_read by its project id, not "latest": that message is
+      // the anchor. Only a main-chat owner message can anchor context; a worker task thread is a separate conversation.
+      for (const id of cited) {
+        const message = project.messages.get(id)
+        if (message?.threadId !== null || message?.author?.kind !== 'human') continue
+        if (anchor === undefined || message.seq > anchor.seq) anchor = message
+      }
+    }
+    if (anchor === undefined || anchor.threadId !== null || anchor.author?.kind !== 'human') return []
+    // Only task openings that happened BEFORE this owner message mark its materials as already dispatched. A second
+    // task opened in the same turn sees the same anchor and still gets the same context.
+    let lastTaskSeq = 0
+    for (const event of project.events) {
+      if (event.type === 'thread.opened' && event.seq < anchor.seq && event.seq > lastTaskSeq) lastTaskSeq = event.seq
+    }
+    const pending = [], earlier = []
+    for (let i = project.chat.length - 1; i >= 0; i--) {
+      const message = project.messages.get(project.chat[i])
+      if (!message || message.seq > anchor.seq) continue
+      if (message.threadId !== null || message.author?.kind !== 'human' || cited.has(message.id)) continue
+      if (!this.hasMessageMaterials(message)) continue
+      if (message.seq > lastTaskSeq) pending.push(message)
+      else earlier.push(message)
+    }
+    const chosen = pending.slice(0, CONTEXT_MEDIA_MESSAGES_MAX)
+    if (chosen.length === 0 && typeof cue === 'string' && CONTEXT_MEDIA_CUE.test(cue)) {
+      for (const message of earlier) {
+        if (chosen.length >= CONTEXT_MEDIA_MESSAGES_MAX) break
+        chosen.push(message)
+      }
+    }
+    const out = []
+    for (const message of chosen) out.push(...this.materialsOf(project, [this.citationOf(project, message)]))
+    return out
+  }
+
+  /**
    * Resolve cited ids into frozen citations.
    *
    * `latest` is the user message that started the caller's current turn — never “the newest message in the project”,
@@ -191,17 +271,7 @@ export class Actions {
    */
   citations(project, ids, { agentId, requireLatest = false } = {}) {
     const latest = () => {
-      if (agentId !== undefined) {
-        const current = this.driver.currentOwnerMessage?.(agentId)
-        if (current?.projectId !== project.id || typeof current.messageId !== 'string') return undefined
-        // DSH names the native user message by its own id; the project record has a separate m_ id and keeps the
-        // native one as nativeId. Resolve that pair before looking the citation up, or a picture sent with the turn
-        // is silently dropped as an unknown citation.
-        if (project.messages.has(current.messageId)) return current.messageId
-        const mirrored = this.nativeMessage(project, null, current.messageId)
-        if (mirrored !== null) return mirrored.id
-        return [...project.messages.values()].find(message => message.nativeId === current.messageId)?.id
-      }
+      if (agentId !== undefined) return this.turnOwnerMessage(project, agentId)?.id
       return project.events.findLast(e => e.type === 'message.posted' && e.native === true && e.threadId === null && e.author?.kind === 'human')?.messageId
     }
     const resolved = []
@@ -954,7 +1024,11 @@ export class Actions {
     const current = agentId === undefined ? null : this.driver.currentOwnerMessage?.(agentId)
     const ids = cite_message_ids ?? (current?.projectId === project.id ? ['latest'] : [])
     const cited = this.citations(project, ids, { agentId, requireLatest: Array.isArray(ids) && ids.includes('latest') })
-    const materials = this.materialsOf(project, cited)
+    const citedMaterials = this.materialsOf(project, cited)
+    const context = Array.isArray(ids) && ids.length > 0
+      ? this.contextMaterials(project, { agentId, citedIds: new Set(cited.map(item => item.id)), cue: [title, brief, note].filter(value => typeof value === 'string').join('\n'), useTurnOwner: ids.includes('latest') })
+      : []
+    const materials = dedupeMaterials([...citedMaterials, ...context])
     let member
     if (named) {
       member = this.store.memberByName(project, text(assignee, 'assignee', 40))
@@ -984,7 +1058,7 @@ export class Actions {
       mentions: named ? [member.id] : [], card: { kind: 'thread', threadId }, to: [],
     })
     // Counts let the caller tell the model when a citation it asked for did not exist: silence there reads as success.
-    return { threadId, assignee: member.name, cited: cited.length, materials: materials.length }
+    return { threadId, assignee: member.name, cited: cited.length, materials: materials.length, context: materials.length - citedMaterials.length }
   }
 
   updateCard(project, key, args) {
@@ -1225,11 +1299,20 @@ export class Actions {
     const current = agentId === undefined ? null : this.driver.currentOwnerMessage?.(agentId)
     const ids = cite_message_ids ?? (current?.projectId === project.id ? ['latest'] : [])
     const cited = this.citations(project, ids, { agentId, requireLatest: Array.isArray(ids) && ids.includes('latest') })
+    const content = text(body, 'text')
+    const citedMaterials = this.materialsOf(project, cited)
+    // The coordinator relays a text-only follow-up to a running task: earlier pending (or explicitly referenced) owner
+    // pictures/files belong to the relay too. Only the coordinator relaying INTO a task does this; a worker relaying to
+    // the coordinator or another worker keeps its exact citations.
+    const context = key === COORDINATOR && toThreadId !== undefined && Array.isArray(ids) && ids.length > 0
+      ? this.contextMaterials(project, { agentId, citedIds: new Set(cited.map(item => item.id)), cue: content, useTurnOwner: ids.includes('latest') })
+      : []
+    const materials = dedupeMaterials([...citedMaterials, ...context])
     const event = this.commit(project.id, {
       type: 'relay.sent', relayId: this.store.newMessageId(), from, fromThreadId, toThreadId,
-      text: text(body, 'text'), cited, materials: this.materialsOf(project, cited), to: [toKey],
+      text: content, cited, materials, to: [toKey],
     }, 'relay')
-    return { relayId: event.relayId, cited: cited.length, materials: event.materials.length }
+    return { relayId: event.relayId, cited: cited.length, materials: event.materials.length, context: materials.length - citedMaterials.length }
   }
 
   // ------------------------------------------------------------- Mira
