@@ -4,14 +4,15 @@
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.13`
+- 当前版本：`0.1.14`
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.13` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.13`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.13
+- 最新提交：`v0.1.14` 的发布提交（见下面的 tag）
+- 最新 tag：`v0.1.14`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.14
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
 - 安装入口：`github:lybxkl/DSH-projects`
+- v0.1.14 内容：修复右侧栏操作按钮在 tab 体不继承 `.mp4-frame` token 时退化成裸文字甚至完全不可见的问题；`.mp4-btn` 补 host alias fallback，验收/查看交付/保存等 primary 固定品牌蓝，pill/link/back 同步补回退，并新增按钮回退回归（见 2.12）
 - v0.1.13 内容：工作台 UI 重构（三层布局、统一页脚切换项目视图/官方会话页、自适应标签与单一提示、右栏折叠/标题/设置导航修复）；任务下发带上原生图片与材料清单，首轮唤醒可直接附图片块，模型不支持图片时回退材料工具；交付文件新增“打开所在文件夹”，按版本定位文件或目录并限制在任务工作区内（见 2.4、2.10、2.11）
 - v0.1.12 内容：DSH 0.2.3-alpha.4 兼容（模型目录、原生工具根注册表、容器/Postgres 运行时、Cordis peer）；已下线模型不再阻塞项目设置保存，新执行者只继承目录里仍存在的模型；设置页并发保存不再回滚别处刚改的模型；模型目录失败时回退旧接口，空目录不再误判模型下线；容器原生工具白名单与原生根失败降级修正（见 2.9）
 - v0.1.11 内容：项目设置、任务右栏与助理详情可选思考强度；个人助理「助理与模型」页可一键统一所有 DSH 助理的模型与强度，外部执行器跳过，可选清进行中任务自己的模型；修正旧配置换模型、外部执行器旧模型阻塞保存、失效强度无法清除、任务无法清回跟随执行者等问题，并让配置在每个 `agent/pre-step` 从下一步生效
@@ -210,6 +211,15 @@ DSH 0.2.3 把模型目录从 SessionController 移到 `modelController`，把工
 
 验证：`client-navigation`（含布局与页脚返回按钮回归）、`task-banner`、`package-root` 19/19；加上 `model-effort`、`protocol` 共 41/41；`node --check` 与 `git diff --check` 通过。已在 1440 宽、浅色/深色实机确认左栏去重、项目索引、任务列表/详情、设置分区、关闭/展开右栏；原生列表→「项目视图」→ 自定义左栏、以及左栏页脚→「官方会话页」→ 原生列表已实测往返；切换按钮落在账号名与「新版本」之间且经 accessibility click 实测可点；1013px 宽窗口右栏 478px 复现用户两张截图：任务「背景」展开不压叠、「资料」的「忘掉」不再竖排。768 宽、首次引导与新建项目空状态仍待逐页确认。UI 重构随 v0.1.13 发布。
 
+### 2.12 右栏操作按钮回退
+
+DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `--rx-*` 变量。原来的 `.mp4-btn` 只有 `all:unset` + 变量驱动的 border/background/color，变量缺失时整颗按钮只剩裸文字；primary 的底和字色一起丢失，交付页的「验收通过」在部分宽度/主题下会完全看不见。
+
+- 基础 `.mp4-btn` 现在自带边框、背景和文字色：优先取 DSH host alias，缺失时落到浅色 fallback。
+- `.mp4-btn-strong`（验收通过、查看交付、保存等）改成不透明品牌蓝 `#2d6cdf`，不依赖任何变量；`.mp4-tabpane` 内再加一层同色覆盖。
+- 同步补 `.mp4-pill-btn`、`.mp4-link-btn`、`.mp4-back-link` 的无作用域回退，避免同类「裸文字/看不见」。
+- 回归：`client-navigation` 13/13（新增按钮回退断言）；本次相关 7 个测试文件合计 **85/85**；`node --check`、`git diff --check` 通过。实机交付页「验收通过」「查看交付」和任务详情「查看交付」已确认蓝底白字。按钮修复随 v0.1.14 发布。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -302,6 +312,7 @@ artifact_publish / project_files_write
 - `mira`、`agent-profile`、`task-banner`、`delivery-order`、`tool-masks`、`wake-view`：58/58 通过
 - `package.json` 与 `plugin/package.json` 版本一致
 - `npm pack --dry-run` 包含 `plugin/lib` 下的相关文件
+- 2026-12-15（v0.1.14）：右栏操作按钮回退修复；`client-navigation` 13/13，本批相关 7 个测试文件 **85/85**；`node --check`、`git diff --check` 通过。
 - 2026-12-14（v0.1.13）：工作台 UI 重构、任务图片/材料与交付文件定位文件夹合入发布；`client-navigation`/task-banner/package-root/model-effort/protocol 合计 41/41，`dispatch-materials` 22/22，`v4-native` 21/21，`package-root` 1/1；`node --check`、`git diff --check` 通过。
 - 2026-12-11（项目会话图片随任务）：`dispatch-materials` 22/22、`v4-native` 21/21、`protocol` 12/12；核心 14 个文件合计 **133/133**。
 - 2026-12-11（DSH 兼容与失效模型，两遍审计后）：`task-model`/`members`/`model-effort`/`native-tools`/`v4-native` 合计 **65/65** 通过；新增用例覆盖模型目录新服务与旧接口回退（含新服务抛错）、未改动失效模型不阻塞保存、改动失效模型仍拒绝、外部执行器切回 DSH 时校验旧模型、设置页并发保存不回滚别处刚改的模型、新执行者不继承已下线模型、原生根注册与旧 presentation 回退、容器原生工具白名单、按 Agent 读工具清单。核心 14 个测试文件回归 **130/130**；`package-root` 1/1。联合跑 `personal` 时 6 例失败为本机既有 `EPERM` 临时目录清理与 symlink 限制，与本次改动无关。

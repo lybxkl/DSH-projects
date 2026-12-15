@@ -141,6 +141,17 @@ test('right-panel scroll columns keep their rows whole: no compressed details, w
   assert.match(source, /\.mp4-queue-list>\*\{flex:none\}/)
 })
 
+test('right-panel action controls keep visible chrome outside the .mp4-frame token scope', () => {
+  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  // A tab body can render outside .mp4-frame. The base control must carry its own
+  // background, border and label colour instead of depending on inherited tokens.
+  assert.match(source, /\.mp4-btn\{[^}]*background:var\(--dsw-alias-bg-layer-1,#fff\)[^}]*color:var\(--dsw-alias-label-primary,#202020\)/)
+  assert.match(source, /\.mp4-btn\.mp4-btn-strong\{background:#2d6cdf;border-color:#2d6cdf;color:#fff\}/)
+  assert.match(source, /\.mp4-tabpane \.mp4-btn\.mp4-btn-strong\{background:#2d6cdf/)
+  assert.match(source, /\.mp4-pill-btn\{background:var\(--dsw-alias-bg-layer-1/)
+  assert.match(source, /action: canAccept \? h\("button"[^\n]*acceptLabel/)
+})
+
 test('both navs share one footer switch that measures the real gap instead of covering the version pill', () => {
   const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(source, /button\[aria-label="账号菜单"\]/)
