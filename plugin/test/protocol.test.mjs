@@ -101,7 +101,7 @@ test('owner message → coordinator opens a thread → worker asks a decision �
       return
     }
     if (inbox.includes('kind="thread_opened"')) {
-      assert.match(inbox, /<cited id="m_[0-9a-f]+" from="用户" trust="principal"/)
+      assert.match(inbox, /<cited id="m_[0-9a-f]+" from="用户" at="[^"]+" trust="principal"/)
       await env.call(agent, 'update_card', { state: 'working', summary: '在出样式', checklist: [{ text: '读需求', done: true }, { text: '出两版', done: false }] })
       await env.call(agent, 'request_decision', { question: '按时间线还是按主题？', options: [{ label: '时间线' }, { label: '主题' }], recommended: 0 })
     } else if (inbox.includes('kind="decision_answered"')) {
@@ -435,7 +435,7 @@ test('the personal assistant is told its chat shows every word, so a background 
   assert.doesNotMatch(hubWakeText({ projects: new Map() }, 'mira', [{ type: 'message.posted', messageId: 'm_1', author: { kind: 'human' } }], 'conversation'), /这一轮不写文字/, 'a conversation is answered')
 })
 
-test('a task executor repeats its delivered words as the visible reply, while the memory assistant keeps background turns silent', async () => {
+test('a task executor answers through one outlet, while the memory assistant keeps background turns silent', async () => {
   const env = setup(async (agent) => { await env.call(agent, 'inbox_read'); await env.call(agent, 'no_reply', {}) })
   const { projectId } = env.actions.createProject({ name: '旁白' })
   const project = env.store.get(projectId)
@@ -461,22 +461,19 @@ test('a task executor repeats its delivered words as the visible reply, while th
   assert.doesNotThrow(() => projectLiveContext(project, undefined))
   assert.doesNotMatch(projectLiveContext(project, undefined), /右侧「交付文件」只列/)
   assert.doesNotMatch(task, /谁也看不到/)
-  assert.match(task, /发完把同一段话作为这一轮的文字回复写出来/)
-  assert.match(task, /不要再用 no_reply 收尾/)
-  assert.match(task, /要交文件，先把每份成品 artifact_publish/)
-  assert.match(task, /只发本地路径或只发布一部分，都不算交付/)
+  assert.match(task, /一轮只用一个出口，同一件事不说两遍/)
+  assert.match(task, /用一次 post_message 把回答和文件一起发出（file_paths 附上），这一条就是你的回答，之后不再写字/)
+  assert.match(task, /每轮新做或更新的成品都要逐份 artifact_publish 或 project_files_write/)
+  assert.match(task, /只把本地路径写进消息不算交付/)
   assert.match(task, /发布后文件就会进「交付文件」/)
-  assert.match(task, /附件只是消息里可点的文件/)
-  assert.doesNotMatch(task, /post_message 进任务详情和「交付文件」/)
-  assert.match(task, /单条最多16份；超过16份时全部发布/)
-  assert.match(task, /随后把同一段回答作为文字回复写出来/)
+  assert.match(task, /单条消息最多附16份/)
   assert.match(task, /没要说的就 no_reply/)
   assert.doesNotMatch(memory, /发完把同一段话作为这一轮的文字回复写出来/)
   assert.match(memory, /工具调用之后别再用文字复述或解释（「已交付，卡片已置为待验收」「我递了一张卡」）/)
   assert.match(memory, /最后调用 no_reply：它直接结束本轮，不用再写字/)
   assert.match(wakeText(project, MIRA, [], 'owner'), /都做完了就调用 no_reply 结束，不再写文字/)
   assert.match(wakeText(project, undefined, [], 'owner'), /本轮必须以一次平台工具调用收尾/)
-  assert.match(wakeText(project, taskKey, [], 'message'), /再把同一段话作为这一轮的文字回复写出来/)
+  assert.match(wakeText(project, taskKey, [], 'message'), /要让用户知道的事用 post_message 发，发完用 no_reply 结束这一轮/)
   assert.match(wakeText(project, taskKey, [], 'message'), /有成品要交的，先 artifact_publish 再带 file_paths 发/)
   const opened = { type: 'thread.opened', threadId, title: project.threads.get(threadId).title, materials: [
     { id: 'mat_img', kind: 'image', name: 'shot.png' },
@@ -487,11 +484,11 @@ test('a task executor repeats its delivered words as the visible reply, while th
   assert.match(materialWake, /开工前先调用 project_materials 看清单，再用 project_material_read 读取图片和文件/)
   assert.match(rolePrompt(project, taskKey), /第一轮先读材料再动手/)
   assert.doesNotThrow(() => wakeText(project, taskKey, [null, { type: 'message.posted', media: {} }, { type: 'thread.opened', threadId, materials: [null] }], 'message'))
-  assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.description, /还要把同一段话作为文字回复写出来/)
+  assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.description, /这是用户能看到你说话的唯一方式/)
   assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.parameters.file_paths.description, /必须是已发布过的路径/)
   assert.match(env.tools.find(t => t.definition.name === 'post_message').definition.parameters.file_paths.description, /不要因为超过16份就不发布/)
   assert.match(env.tools.find(t => t.definition.name === 'update_card').definition.parameters.summary.description, /摘要不能代替发布/)
-  assert.match(env.tools.find(t => t.definition.name === 'no_reply').definition.description, /有话说时先把话写成文字回复/)
+  assert.match(env.tools.find(t => t.definition.name === 'no_reply').definition.description, /刚用 post_message 说过了/)
 })
 
 test('every role writes to the owner in the owner\'s language, as the task chat, cards and the assistant chat are read by them', async () => {

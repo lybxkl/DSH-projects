@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-15
+更新时间：2026-12-16
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.15`
+- 当前版本：`0.1.16`（本地已合并，尚未提交发布 tag / Release，也未推送到远端）
 - 分支：`main`，跟踪 `fork/main`
 - 最新提交：`v0.1.15` 的发布提交（见下面的 tag）
 - 最新 tag：`v0.1.15`
 - Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.15
 - 发布仓库：`lybxkl/DSH-projects`
-- `origin` 是上游仓库，当前没有同步推送；日常发布以 `fork` 为准
+- `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.16 内容（未发布）：工作台与任务体验更新：电脑作为执行位置、更多外部执行器、项目笔记、定时唤醒、任务重开、任务分组/搜索/输出与最近文件；保留思考强度、材料随任务、交付文件定位所在文件夹、工作台 UI 重构与派单上下文附件（见 2.14）
 - 安装入口：`github:lybxkl/DSH-projects`
 - v0.1.15 内容：修复项目派生子任务、向任务转达时只有文字而漏带此前截图/附件的问题：引用这一轮用户原话时，自动带上尚未派单的用户主对话图片、原生文件和固定版本的共享文件；锚点后排队消息不泄漏，无待派单材料时按文字回指回看旧附件。工具回执与提示同步，新增上下文材料与真实唤醒图片块测试（见 2.13）
 - v0.1.14 内容：修复右侧栏操作按钮在 tab 体不继承 `.mp4-frame` token 时退化成裸文字甚至完全不可见的问题；`.mp4-btn` 补 host alias fallback，验收/查看交付/保存等 primary 固定品牌蓝，pill/link/back 同步补回退，并新增按钮回退回归（见 2.12）
@@ -232,6 +233,29 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 - 边界：已经运行的旧任务不会自动回填材料；需要重启 DSH 让宿主侧代码生效，然后在项目对话里补一句（触发转达）或重新开任务，才会带上此前附件。容器/远程运行器仍遵循第 6 条的附件可见性限制。
 - 测试：新增 `plugin/test/dispatch-context.test.mjs` 10 例（文字跟进带早期截图、省略/显式引用边界、同轮多任务、锚点后排队排除、已派单材料隔离与回指补找、8 条上限、共享文件版本固定、转达两场景、收件箱原话 id 引用、工具回执），`protocol.test.mjs` 新增首轮唤醒真实 Driver 附图片块 1 例；随 v0.1.15 发布。
 
+### 2.14 工作台功能更新（0.1.16，本地合并提交，未发布）
+
+本次把与 `origin/main`（addc0ba）分叉的 13 个提交合入本地，并逐项解决与本分支功能的冲突。合并提交位于本地 `main`，没有推送到任何远端，tag 与 Release 仍是 v0.1.15。
+
+新能力：
+
+- **电脑作为执行位置**：新增 `plugin/computer/*` 控制台程序与 `plugin/lib/computers.js`、`computer-tools.js`、`computer-program.js`、`computer-look.js`；项目设置与任务右栏可选择执行电脑，任务事件与 `http.js` 快照带上电脑状态，外部执行器可跑在用户电脑上。
+- **更多外部执行器与连接器**：外部运行器接入 `@botiverse/oar`（`plugin/package.json` 新增依赖 `@botiverse/oar` 0.131.0 与 `zod` 4.6.7，`files` 增加 `computer`）；连接器认证支持 MSGraph 续期，新增 `connector-imap` 与 `gemini-search` 适配。
+- **任务与记忆**：项目笔记 `memoryNotes`（任务摘要和记忆面板显示）；定时唤醒 `schedule_wake` / `cancel_wake` 进入协调员工具；任务可改名、归档、重开（`thread.reopen`）；任务列表按状态分组并支持搜索、最近文件与产物卡片；消息支持一轮多帖的增量视图。
+- **界面**：默认隐藏助理头像与橙色系（`SHOW_AVATAR=false`），首次引导和 LookStudio 步骤随之调整；任务右栏加入执行位置、运行器模型菜单与等待文案。保留本分支的工作台 UI 重构（分组设置导航、MiraTrigger 唤醒内容面板、交付文件“打开所在文件夹”、项目索引折叠、思考强度选择、材料工具）。
+
+合并时修复的衔接问题：
+
+- `store.unread` 恢复 `e.removed !== true` 过滤，已删除的收件箱条目不会再算未读（修复 `relay-queue` 2 例）。
+- `tools.js` 合并后曾丢失 `project_materials` / `project_material_read` 注册块，已恢复并保留在 `addComputerTools` 之前，材料工具与电脑工具同时可用。
+- `actions.openThread` 同时接受 `computer` 位置与原有 `materials` 材料清单；`http.js` 的 state/action 同时保留 `canReveal` / `revealFile` / `nativePreview` 与新增的电脑、运行器路由；`index.js` 入库镜像同时保留附件导入与 `media` 路径。
+- `protocol.js` 的协调员/执行者工具清单、唤醒文本和角色提示同时覆盖材料读取、单一回复出口（`post_message` 后 `no_reply`）与定时唤醒工具；`v4-native`、`protocol`、`parity` 的旧文案断言同步到新口径。
+- Windows 兼容：`plugin/lib/files.js` 的 `deleteObject` 路径边界改用 `path.relative`，修复反斜杠下无法回收对象（`file-maintenance` 0/4 → 10/10）；`plugin/computer/paths.mjs` 在非 Windows 视图下改用 `path.posix.relative`，`computers.test` 的 paths 用例通过。
+- 发布包衔接：根 `package.json`（`github:lybxkl/DSH-projects` 的安装入口）补齐了与 `plugin/package.json` 一致的 `dependencies`（`@botiverse/oar`、`zod`）和 `files` 中的 `plugin/computer`；否则从仓库根安装时缺依赖、缺 `../computer/*.mjs`，电脑工具与外部运行器无法加载。`package-root.test.mjs` 增加依赖一致与电脑目录存在断言。
+- 依赖安装：`plugin` 目录需用 `npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps`（普通安装会被 cordis peer 冲突挡住）；`plugin/node_modules` 为本机 link 运行时依赖，已通过 `.gitignore` 排除提交，`plugin/package-lock.json` 已随版本更新为 0.1.16。
+
+验证：合并后 `node --check` 覆盖全部 `plugin/lib/*.js` 与 `plugin/computer/*.mjs`，`git diff --check` 干净；核心 9 个文件 150/150，7 个 UI/调整文件 62 通过 / 2 设计跳过；除 `connectors`（本机跑完不退出）外的全量 87 个测试文件共 792 例：660 通过、123 失败、9 跳过，失败均为 Windows 本机环境限制（`EPERM: fsync` / symlink、POSIX 权限位 438≠384、Unix socket 不可用、缺 Claude Code、Windows 路径分隔符与 fake runner 假设）及既有 `hub` pcMinutes 差异。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -319,6 +343,7 @@ artifact_publish / project_files_write
 
 已验证：
 
+- 2026-12-16（0.1.16 本地合并）：核心 9 个文件 **150/150**（v4-native、protocol、dispatch-materials、dispatch-context、members、model-effort、task-model、reveal、mira）；合并适配后的 7 个文件 64 例 62 通过 / 2 设计跳过；`package-root` 通过；除 `connectors` 外的全量 87 个文件 792 例 **660 通过 / 123 失败 / 9 跳过**，失败逐类为 Windows `EPERM: fsync`/symlink、POSIX 权限位、Unix socket、缺 Claude Code、路径分隔符与 fake runner 假设及既有 `hub` pcMinutes 差异；`node --check`、`git diff --check`、`npm pack --dry-run` 通过
 - `npm run test:package`：通过
 - 派单与材料：`dispatch-materials` 18/18（原生图片/文件、附件原文件名、共享文件版本与图片、缺尺寸不发图片块、缺文件服务/附件时给中文说明、`latest` 绑定、冻结引用与版本、转达带材料且消息删除后仍可读、发给任务的消息并入材料、跨任务副本落自己的目录、事件重放一致、页面路由、副本不进提交、缺失引用回执）、`protocol` 10/10、`v4-native` 20/20
 - 收件箱与投递：`inbox`、`relay-queue`、`delivery-order`、`tool-masks`、`wake-view`、`task-banner`、`kanban` 与上面一起，核心 22 个文件合计 **211/224** 通过
@@ -379,6 +404,9 @@ artifact_publish / project_files_write
 
 9. 已下线的模型不会自动清掉。
     设置页允许保留未改动的旧选择，避免阻塞其它修改；正在按该模型跑的会话仍会报「模型不可用」。要让该助理恢复，换一个目录里的模型或清回跟随默认，改完从下一步生效。
+
+10. 0.1.16 合并后的运行条件。
+    新增 `@botiverse/oar`、`zod` 依赖需在 `plugin` 目录安装（`--legacy-peer-deps`）；本机已装好并保留 `plugin/node_modules`。电脑与 OAR 外部运行器需要重启 DSH 并在设置里配置执行电脑/运行时；本机未配置相应环境时 `oar-runtime` 3 例、`computers` 中依赖真实网络/子进程的用例失败属于环境限制。合并提交仅在本地 `main`，推送与发布需用户确认。
 
 ## 7. 下次发布步骤
 

@@ -39,10 +39,12 @@ test('the banner says the state in words and one line of detail; acceptance and 
   assert.deepEqual(banner(project, { id: 't_1', state: 'failed', experience: {} }), ['执行失败', ''])
 })
 
-test('status colour is one channel: everything waiting on the owner is yellow, running is blue, done is green, and none is orange', () => {
+// 2026-12-14 the owner: 「橙色不好看」. Waiting on the owner was yellow; it is now DSH's strongest neutral, running DSH's blue.
+test('status colour is one channel: everything waiting on the owner is the strong neutral, running is blue, done is green, and none is orange or yellow', () => {
   const colour = key => client.STATUS_LOOK[key][1]
   assert.equal(colour('review'), colour('decision'), 'both wait on the owner')
-  assert.equal(colour('review'), '#eab308')
+  assert.equal(colour('review'), 'var(--dsw-alias-label-primary,#0f1115)')
+  for (const key of Object.keys(client.STATUS_LOOK)) assert.doesNotMatch(colour(key), /#eab308|#f59e0b|#ffc53d/, key)
   assert.notEqual(colour('working'), colour('review'))
   assert.notEqual(colour('done'), colour('working'))
   for (const key of Object.keys(client.STATUS_LOOK)) assert.notEqual(colour(key), '#f76b15', key)

@@ -1023,13 +1023,12 @@ test('r25: 「别把已经关掉的」 is a question, not an acceptance; a deliv
   assert.match(JSON.stringify(env.tools.find(x => x.definition.name === 'message_coordinator')), /别转回去请他「汇总回答」/)
 })
 
-test('r26: a closed thread stays closed — a worker cannot reopen it, a relay into it is refused, the follow-up is a new thread', async () => {
-  // cloud-run-23 #429 「@工程师 evidence 那栏的截图字段这版就加上吧…改完把线程置成待验收」: the coordinator relayed it (#431) into
-  // the thread the owner had accepted at #401, the engineer set working (#438) → review_ready (#442) → done (#470) — one
-  // thread accepted twice while Mira's memory and the retired cards said it was over. #347 explained 「得 @Mira」 to a user
-  // who had; the ownerless 「页码插新卡会重/漏，等用户之后定」 sat in open_loops from #81 to #485 without a card.
+test('r26 → 2026-12-14: a finished task reopens when someone takes it up again, as a Claude Projects thread does', async () => {
+  // r26 (cloud-run-23 #429 → #470) kept a closed thread closed: the follow-up had to be a new thread. The owner asked on
+  // 2026-12-14 for Claude Projects' behaviour: writing in a finished thread, or passing something to it, resumes it, and
+  // done still needs the owner's acceptance. The events say who reopened it and why.
   const env = setup(async agent => { await env.call(agent, 'no_reply', {}) })
-  const { projectId } = env.actions.createProject({ name: '关了的不重开' })
+  const { projectId } = env.actions.createProject({ name: '收了也能接着做' })
   const project = env.store.get(projectId)
   env.actions.ownerPost({ projectId, text: '先开工' })
   const { threadId } = env.actions.openThread(project, { title: '拆 recap 数据接口', brief: '拆', assignee: '工程师' })
@@ -1040,48 +1039,39 @@ test('r26: a closed thread stays closed — a worker cannot reopen it, a relay i
   await settle(env.driver)
   const worker = env.agents.get(project.sessions.get(key).sessionId)
   assert.ok(worker)
+  // Its own executor takes it up again.
   const reply = await env.call(worker, 'update_card', { state: 'working', summary: '加 screenshot 字段' })
-  assert.match(reply, /^状态没改：这条线程已经关单（用户验收过、完成了），关了的线程不重开，仍是「完成」。其余已更新：summary。.*message_coordinator 请协调员新开一条线程/)
-  assert.equal(project.threads.get(threadId).state, 'done', '关了的线程不重开')
-  assert.equal(project.threads.get(threadId).summary, '加 screenshot 字段', '摘要照常落下')
-  const held = () => project.events.filter(e => e.type === 'thread.updated' && e.threadId === threadId && Array.isArray(e.ignored))
-  assert.equal(held().length, 1)
-  assert.deepEqual([held()[0].wanted, held()[0].closed, held()[0].repeat], ['working', true, undefined])
-  assert.match(renderItem(project, held()[0]), /执行者想把已关单的线程改为「进行中」，关了的线程不重开，状态保持「完成」/)
-  const rows = () => snapshot(env.store, env.driver, projectId).project.threads.find(t => t.id === threadId).timeline.filter(r => r.kind === 'event' && r.held)
-  assert.equal(rows().length, 1)
-  assert.match(JSON.stringify(rows()[0]), /想把已关单的线程改为「进行中」，关了的线程不重开/)
-  // Trying again is a repeat: on the record, not in the timeline; delivering is held the same way.
-  env.actions.updateCard(project, key, { state: 'working', summary: '再试' })
-  assert.equal(held()[1].repeat, true)
-  assert.equal(rows().length, 1)
-  env.actions.updateCard(project, key, { state: 'review_ready', summary: '想交付' })
-  assert.equal(project.threads.get(threadId).state, 'done')
-  assert.equal(held()[2].closed, true)
-  // The coordinator cannot relay into it either; the error says where the follow-up goes.
-  assert.throws(() => env.actions.relay(project, COORDINATOR, { toKey: key, text: '用户要加 screenshot 字段，改完置回待验收。' }), /线程「拆 recap 数据接口」已经完成（用户验收过），关了的线程不重开，这条话没转。.*open_thread 新开一条给同一负责人/)
-  assert.equal(project.events.filter(e => e.type === 'relay.sent').length, 0)
-  // Archived is closed the same way; failed is not — a retry goes back to work.
+  assert.match(reply, /^卡片已更新/)
+  assert.equal(project.threads.get(threadId).state, 'working')
+  const reopened = () => project.events.filter(e => e.type === 'thread.reopened' && e.threadId === threadId)
+  assert.deepEqual([reopened()[0].from, reopened()[0].why, reopened()[0].archived], ['done', 'worker', false])
+  assert.match(renderItem(project, reopened()[0]), /kind="thread_reopened"[^>]*>任务「拆 recap 数据接口」原来已完成，执行者接着做，重新打开，回到进行中。做完照常交付，完成仍要用户验收/)
+  const row = () => snapshot(env.store, env.driver, projectId).project.threads.find(t => t.id === threadId).timeline.filter(r => r.kind === 'event' && /重新打开/.test(r.text))
+  assert.equal(row().length, 1)
+  // The project assistant passes something to a finished task: it reopens and gets the words.
+  env.actions.updateCard(project, key, { state: 'review_ready', summary: '交付' })
+  env.actions.ownerUpdateThread({ projectId, threadId, state: 'done' })
+  env.actions.relay(project, COORDINATOR, { toKey: key, text: '用户要再加一个字段' })
+  assert.equal(project.threads.get(threadId).state, 'working')
+  assert.equal(reopened().at(-1).why, 'relay')
+  assert.equal(project.events.filter(e => e.type === 'relay.sent').length, 1)
+  // Archived reopens the same way, when the owner writes in it.
   const { threadId: archived } = env.actions.openThread(project, { title: '出卡片流样式', brief: '样', assignee: '设计师' })
-  env.actions.updateCard(project, workerKey(archived), { state: 'working', summary: '开工' })
   env.actions.ownerUpdateThread({ projectId, threadId: archived, resolved: true })
-  env.actions.updateCard(project, workerKey(archived), { state: 'review_ready', summary: '交付' })
-  assert.equal(project.threads.get(archived).state, 'working')
-  assert.equal(project.events.at(-1).closed, true)
-  assert.throws(() => env.actions.relay(project, COORDINATOR, { toKey: workerKey(archived), text: '补一版' }), /「出卡片流样式」已归档，关了的线程不重开/)
-  const { threadId: failed } = env.actions.openThread(project, { title: '新建 notes/hello.md', brief: '建', assignee: '工程师' })
-  env.actions.updateCard(project, workerKey(failed), { state: 'failed', summary: '目录不存在' })
-  env.actions.updateCard(project, workerKey(failed), { state: 'working', summary: '目录建好了，重试' })
-  assert.equal(project.threads.get(failed).state, 'working', 'failed 不算关单')
-  assert.doesNotThrow(() => env.actions.relay(project, COORDINATOR, { toKey: workerKey(failed), text: '用户说目录建好了' }))
+  env.actions.ownerPost({ projectId, threadId: archived, text: '还是要做，按蓝色来' })
+  assert.deepEqual([project.threads.get(archived).resolved, project.threads.get(archived).state], [false, 'working'])
+  assert.deepEqual([reopened().length, project.events.filter(e => e.type === 'thread.reopened').at(-1).archived], [2, true])
+  // Delivering again does not close it: done still comes from the owner.
+  env.actions.updateCard(project, key, { state: 'review_ready', summary: '加好了' })
+  assert.equal(project.threads.get(threadId).state, 'review_ready')
   // The protocols say so, each to its own reader.
-  assert.match(rolePrompt(project, COORDINATOR), /关了的线程不重开，message_thread 发不进去、执行者也改不了状态/)
+  assert.match(rolePrompt(project, COORDINATOR), /那条线程已经完成或归档也一样发给它：message_thread 会把它重新打开/)
   assert.match(rolePrompt(project, COORDINATOR), /别再说「这归记忆助理、得 @记忆助理」/)
   assert.match(rolePrompt(project, MIRA), /没有拍板卡挂着就不算在等用户答/)
-  assert.match(rolePrompt(project, key), /done 之后这条线程就关了/)
-  assert.doesNotMatch(rolePrompt(project, MIRA), /关了的线程不重开/)
+  assert.match(rolePrompt(project, key), /这条任务会重新打开（回到进行中，收件箱里有一条 kind="thread_reopened"）/)
+  assert.doesNotMatch(rolePrompt(project, COORDINATOR), /关了的线程不重开/)
   assert.doesNotMatch(rolePrompt(project, key), /得 @记忆助理/)
-  assert.match(JSON.stringify(env.tools.find(x => x.definition.name === 'message_thread')), /已完成、已归档的线程发不进去/)
+  assert.match(JSON.stringify(env.tools.find(x => x.definition.name === 'message_thread')), /已完成、已归档的线程会被重新打开/)
 })
 
 test('r27: a card never shows the owner a seq; loops the owner deferred himself are his call; the coordinator stops at 「没了」', () => {

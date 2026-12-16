@@ -190,19 +190,17 @@ test('a task session is titled with the task alone; one still titled 项目 · �
 test('in a task session the executor answers the owner in plain text, and no role writes internal ids to the owner', t => {
   const f = fixture(t)
   const worker = rolePrompt(f.project, workerKey(f.threadId))
-  // The owner reads a task's DSH session directly, so the delivered words must also be the turn's visible reply;
-  // post_message is the task record, not a replacement for the text the owner sees in the conversation.
-  assert.match(worker, /有 post_message 的时候，任务详情和会话正文要读到同一段话，不要写成两种说法/)
-  assert.match(worker, /直接用文字回答，答完就结束/)
-  assert.match(worker, /要交文件，先把每份成品 artifact_publish/)
-  assert.match(worker, /只发本地路径或只发布一部分，都不算交付/)
-  assert.match(worker, /随后把同一段回答作为文字回复写出来/)
+  // The executor answers through one outlet: plain text for a direct owner turn, post_message for a woken turn.
+  assert.match(worker, /一轮只用一个出口，同一件事不说两遍/)
+  assert.match(worker, /他直接在这里说话的那一轮：直接用文字回答，答完就结束，不用 no_reply/)
+  assert.match(worker, /被 <mira-wake> 唤醒的回合：要说的用一次 post_message 发，没要说的就 no_reply/)
+  assert.match(worker, /每轮新做或更新的成品都要逐份 artifact_publish 或 project_files_write/)
+  assert.match(worker, /只把本地路径写进消息不算交付/)
   assert.match(worker, /右侧「交付文件」只显示明确发布过的共享文件/)
   assert.match(worker, /若因路径未发布而失败，补发布后再带同一批 file_paths 重发/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /别讲幕后怎么运作：不说「线程」「群聊」「卡片」「收件箱」「任务消息」/)
-  assert.match(worker, /被 <mira-wake> 唤醒的回合：要说的用一次 post_message 发，再把同一段话作为这一轮的文字回复写出来/)
-  assert.match(worker, /有成品要交的，先按上一行的规则发布好/)
-  assert.match(worker, /纯文字不会出现在任务详情里/)
+  assert.match(worker, /被 <mira-wake> 唤醒的回合，要让用户知道的事只用平台工具发/)
+  assert.match(worker, /回合里写下的纯文本不算回复，但用户打开这个会话也看得到/)
   assert.doesNotMatch(worker, /谁也看不到/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /不写内部编号：消息 id（m_ 开头）、线程 id（t_ 开头）/)
 })
@@ -405,11 +403,11 @@ test('in its own conversation the project assistant speaks in plain text every t
   const coordinator = rolePrompt(f.project, COORDINATOR), worker = rolePrompt(f.project, workerKey(f.threadId))
   assert.match(coordinator, /每一轮（不管是他直接说话，还是被 <mira-wake> 唤醒）都直接用文字对他说/)
   assert.doesNotMatch(coordinator, /要让用户知道的事只用平台工具发/)
-  assert.match(worker, /再把同一段话作为这一轮的文字回复写出来/)
+  assert.match(worker, /一轮只用一个出口，同一件事不说两遍/)
   const event = f.actions.ownerPost({ projectId: f.projectId, text: '进展怎么样' })
   const unread = f.store.unread(f.project, COORDINATOR)
   assert.match(wakeText(f.project, COORDINATOR, unread, 'message'), /你写的文字用户看得到：要对他说的直接用文字说/)
-  assert.match(wakeText(f.project, workerKey(f.threadId), unread, 'message'), /再把同一段话作为这一轮的文字回复写出来/)
+  assert.match(wakeText(f.project, workerKey(f.threadId), unread, 'message'), /要让用户知道的事用 post_message 发，发完用 no_reply 结束这一轮/)
   void event
   // Only a turn's final answer counts: text that comes with a tool call is the model thinking aloud.
   assert.equal(finalText({ content: [{ type: 'text', text: '我先看看' }, { type: 'tool-call', id: 'c', name: 'list_threads' }] }), '')
@@ -513,4 +511,22 @@ test('a task wake says how long ago the owner wrote there and how many messages 
   assert.equal(cadenceLine(project, COORDINATOR, now), '')
   project.events.push({ type: 'message.posted', threadId: 't_a', author: { kind: 'human', id: 'owner' }, at: now - 20e3 })
   assert.equal(cadenceLine(project, workerKey('t_a'), now), '他上次在这个任务里说话是不到 1 分钟前，那之后你发了 0 条消息。')
+})
+
+test('words typed straight into a task count the answer given there in plain text, but not twice when it was a post', () => {
+  const now = 1_800_000_000_000, key = workerKey('t_a')
+  const human = (extra = {}) => ({ type: 'message.posted', threadId: 't_a', author: { kind: 'human', id: 'owner' }, at: now - 10 * 60e3, ...extra })
+  const post = { type: 'message.posted', threadId: 't_a', author: { kind: 'assistant', id: 'executor' }, at: now - 9 * 60e3 }
+  const relay = { type: 'relay.sent', threadId: 't_a', to: [key], at: now - 5 * 60e3 }
+  const passedOn = { type: 'message.posted', threadId: 't_a', author: { kind: 'assistant', id: 'mira' }, to: [key], at: now - 4 * 60e3 }
+  // Answered in text (nothing recorded), then a relay woke it and it posted once.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] }), relay, post] }, key, now), /你发了 2 条消息/)
+  // A request the personal assistant passed on is addressed to it, not sent by it.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] }), passedOn, post] }, key, now), /你发了 2 条消息/)
+  // Answered in text, nothing since.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] })] }, key, now), /你发了 1 条消息/)
+  // Answered with one post (a file): that post is the answer.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] }), post] }, key, now), /你发了 1 条消息/)
+  // Words that came from the project page (not typed here) were not answered in that turn.
+  assert.match(cadenceLine({ events: [human({ to: [key] })] }, key, now), /你发了 0 条消息/)
 })

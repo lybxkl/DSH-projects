@@ -256,7 +256,9 @@ export class ProjectStore {
     if (key === MIRA) {
       return project.events.filter(e => e.seq > cursor && e.removed !== true && OBSERVABLE.has(e.type) && !(e.type === 'message.posted' && e.author?.id === MIRA))
     }
-    return project.events.filter(e => e.seq > cursor && e.removed !== true && Array.isArray(e.to) && e.to.includes(key))
+    // The project assistant also reads what happened inside tasks without it (a task's replies, the owner's words there):
+    // those wait for its next wake as one digest instead of waking it each (driver.digestSoon).
+    return project.events.filter(e => e.seq > cursor && e.removed !== true && ((Array.isArray(e.to) && e.to.includes(key)) || (key === COORDINATOR && e.digest === true)))
   }
 
   threadOf(project, key) {
@@ -288,10 +290,15 @@ export class ProjectStore {
         cwd: event.cwd,
         workspace: event.workspace ?? { mode: 'shared' },
         gitlab: event.gitlab ?? null,
+        // The owner's computers this project may use (id → { folderId }), and the one its new tasks run on (null: this machine).
+        computers: new Map(),
+        defaultComputer: null,
         nonce: event.nonce,
         members,
         configRevision: 0,
         automations: new Map(),
+        // Wakes an assistant set for itself (schedule_wake): id → { id, key, threadId, dueAt, note, status, at }
+        wakes: new Map(),
         courierSessionId: null,
         createdAt: event.at,
         updatedAt: event.at,
@@ -316,6 +323,9 @@ export class ProjectStore {
         memory: emptyMemory(),
         // Project-memory lines the owner dropped; the memory assistant may not write them back.
         memoryForgotten: [],
+        // Notes any task or assistant wrote straight into project memory (memory_note), one per subject, versioned.
+        // Kept apart from the memory assistant's four sections, so her whole-section rewrites never touch them.
+        memoryNotes: new Map(),
         cards: new Map(),
         cardOrder: [],
         morningDay: null,
@@ -379,6 +389,8 @@ export class ProjectStore {
           ...(event.media?.length ? { media: event.media } : {}),
           ...(event.refs ? { refs: event.refs } : {}), ...(event.replyTo ? { replyTo: event.replyTo } : {}),
           ...(event.handoff ? { handoff: event.handoff } : {}), ...(event.via ? { via: event.via } : {}),
+          // The task a coordinator post is about, with its title then (the chat shows the current title while the task exists).
+          ...(event.about ? { about: event.about, aboutTitle: event.aboutTitle ?? '' } : {}),
           // The part the owner typed themself when a page added a prefix (the 随手问 ball adds where they were looking).
           ...(event.typed ? { typed: event.typed } : {}),
           // Typed straight into the DSH session (already on screen there as the owner's own message).
@@ -474,6 +486,8 @@ export class ProjectStore {
           modelSelection: null,
           heldAt: null,
           handoff: null,
+          // Which of the owner's computers it runs on (null: this machine; undefined: the project's default).
+          computer: event.computerId === undefined ? undefined : event.computerId,
         })
         project.threadOrder.push(event.threadId)
         break
@@ -582,6 +596,26 @@ export class ProjectStore {
         thread.updatedAt = event.at
         break
       }
+      case 'wake.scheduled':
+        project.wakes.set(event.wakeId, { id: event.wakeId, key: event.key, threadId: event.threadId ?? null, dueAt: event.dueAt, note: event.note, status: 'pending', at: event.at, by: event.by })
+        break
+      case 'wake.cancelled':
+      case 'wake.fired': {
+        const wake = project.wakes.get(event.wakeId)
+        if (wake !== undefined && wake.status === 'pending') { wake.status = event.type === 'wake.fired' ? 'fired' : 'cancelled'; wake.closedAt = event.at }
+        break
+      }
+      case 'thread.reopened': {
+        const thread = project.threads.get(event.threadId)
+        if (thread === undefined) break
+        thread.state = 'working'
+        thread.resolved = false
+        thread.blockedFrom = null
+        // Accepted again later, it lands again (worktrees.js land skips a workspace already landed).
+        if (thread.workspace?.landed) thread.workspace = { ...thread.workspace, landed: undefined }
+        thread.updatedAt = event.at
+        break
+      }
       case 'thread.runner': {
         const thread = project.threads.get(event.threadId)
         if (thread === undefined) break
@@ -589,6 +623,19 @@ export class ProjectStore {
         thread.handoff = { kind: 'switch', at: event.at, from: event.from ?? null, to: event.provider, facts: event.facts ?? null }
         break
       }
+      // 2026-12-02: the owner's own computers as places to run (computers.js).
+      case 'thread.computer': {
+        const thread = project.threads.get(event.threadId)
+        if (thread !== undefined) thread.computer = typeof event.computerId === 'string' ? event.computerId : null
+        break
+      }
+      case 'project.computer':
+        if (event.use === false) project.computers.delete(event.computerId)
+        else project.computers.set(event.computerId, { folderId: typeof event.folderId === 'string' ? event.folderId : null })
+        break
+      case 'project.computer.default':
+        project.defaultComputer = typeof event.computerId === 'string' ? event.computerId : null
+        break
       // Files the task's own session pointed its tools at, first seen first; capped so a long task cannot grow the log.
       case 'thread.read': {
         const thread = project.threads.get(event.threadId)
@@ -602,6 +649,16 @@ export class ProjectStore {
       case 'thread.model': {
         const thread = project.threads.get(event.threadId)
         if (thread !== undefined) thread.modelSelection = event.modelSelection ?? null
+        break
+      }
+      case 'thread.runner_model': {
+        const thread = project.threads.get(event.threadId)
+        if (thread !== undefined && typeof event.runner === 'string') {
+          const next = { ...(thread.runnerModels ?? {}) }
+          if (typeof event.model === 'string' && event.model) next[event.runner] = event.model
+          else delete next[event.runner]
+          thread.runnerModels = next
+        }
         break
       }
       case 'thread.held': {
@@ -795,6 +852,11 @@ export class ProjectStore {
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: true, error: event.error })
         break
       }
+      case 'turn.cut': {
+        // Ended by its computer (paused, asleep, its program restarted), not by the work: it is taken up again.
+        project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: false, cut: true, error: event.error })
+        break
+      }
       case 'memory.updated': {
         const next = emptyMemory()
         for (const section of MEMORY_SECTIONS) {
@@ -804,6 +866,12 @@ export class ProjectStore {
         project.memory = next
         break
       }
+      case 'memory.note.written':
+        project.memoryNotes.set(event.subject, { subject: event.subject, text: event.text, version: event.version, by: event.by, at: event.at })
+        break
+      case 'memory.note.removed':
+        project.memoryNotes.delete(event.subject)
+        break
       case 'memory.fact.added': {
         project.memory.facts.push({ text: event.text, evidence: event.evidence ?? [], at: event.at })
         project.memory.updatedAt = event.at

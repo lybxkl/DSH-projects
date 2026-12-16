@@ -1,6 +1,6 @@
 {
   "name": "dsh-mira-projects",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "DSH-projects: a context layer for DeepSeek Harness. Projects, tasks, one decisions board and a personal assistant, so every agent gets exactly the context it needs.",
   "repository": {
     "type": "git",
@@ -23,6 +23,7 @@
   },
   "files": [
     "lib",
+    "computer",
     "cordis.patch.yml",
     "runtime-node.Dockerfile",
     "README.md"
@@ -49,6 +50,10 @@
   },
   "scripts": {
     "test": "node --experimental-sqlite --import ./test/setup.mjs --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@botiverse/oar": "0.131.0",
+    "zod": "4.6.7"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.0-alpha.3",

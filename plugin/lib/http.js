@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { dockHtml } from './dock.js'
 import { HUB_ID, todayView } from './hub.js'
 import { cardCovered } from './today.js'
+import { createHash } from 'node:crypto'
 import { diaryHtml } from './dream.js'
 import { todayHtml } from './today-page.js'
 import { conversationDetail, historyWindowDetail, workersView } from './workers-view.js'
@@ -17,6 +18,7 @@ import { workersHtml } from './workers-page.js'
 import { decodeFileChunk, inlineMimeFor } from './files.js'
 import { sessionHistories, sessionHistory, taskExperience } from './task-experience.js'
 import { runtimeView } from './external-runtime.js'
+import { placeOf } from './computers.js'
 import { agentProfile } from './agent-profile.js'
 import { findMaterial, materialView } from './materials.js'
 
@@ -43,6 +45,23 @@ function json(value, status = 200) {
   })
 }
 
+/**
+ * A page's read that it may already hold. Every change anywhere bumps the revision and each open page reads its views
+ * again, mostly to find them as they were. The page sends the mark of what it holds (x-mp-have); when the view is the same
+ * apart from the revision number and the server's clock, the answer is a few bytes ({ same: true, rev, now, retentionNow })
+ * instead of the whole view.
+ */
+export function viewMark(value) {
+  const { rev: _rev, now: _now, ...rest } = value ?? {}
+  if (rest.retention && typeof rest.retention === 'object') { const { now: _clock, ...retention } = rest.retention; rest.retention = retention }
+  return createHash('sha256').update(JSON.stringify(rest)).digest('base64url').slice(0, 22)
+}
+function view(request, value) {
+  const mark = viewMark(value), headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-mp-mark': mark }
+  if (request.headers.get('x-mp-have') === mark) return new Response(JSON.stringify({ same: true, rev: value?.rev, now: value?.now, retentionNow: value?.retention?.now }), { status: 200, headers })
+  return new Response(JSON.stringify(value), { status: 200, headers })
+}
+
 function memberName(project, author) {
   if (author?.kind === 'human') return '我'
   if (author?.kind === 'system') return '系统'
@@ -56,6 +75,7 @@ function message(project, id) {
     ...(m.editedAt !== undefined ? { editedAt: m.editedAt } : {}),
     author: { ...m.author, name: m.via === 'personal' ? PERSONAL_NAME : memberName(project, m.author) },
     mentions: m.mentions, card: m.card ?? null, reactions: m.reactions,
+    ...(m.about ? { about: m.about, aboutTitle: m.aboutTitle } : {}),
     ...(m.handoff ? { handoff: { id: m.handoff.id, sourceRef: m.handoff.sourceRef, sourceMessageId: m.handoff.sourceMessageId, ...(m.handoff.note ? { note: m.handoff.note } : {}) } } : {}),
     attachments: m.attachments.map(item => {
       const file = [...project.files.values()].find(file => file.id === item.fileId)?.versions.at(-1)
@@ -125,6 +145,10 @@ function card(project, thread, driver, deviceExecutions) {
     // The task's own model pick, and the model its DSH session runs on now (or will start on).
     modelSelection: thread.modelSelection ?? null,
     model: taskModel(driver, project, thread),
+    // An outside runner's own model pick for this task, per runner.
+    runnerModels: thread.runnerModels ?? {},
+    // Which of the owner's computers its next round runs on (null: this machine), and why it is waiting for it, if it is.
+    computer: placeOf(project, key), computerWait: driver.computers?.waiting(project, key) ?? null,
     handoff: thread.handoff ?? null,
     status: driver.status(project.id, key),
     queued: queuedItems.length,
@@ -204,6 +228,8 @@ function eventLine(project, thread, event) {
       if (decision === undefined || decision.threadId !== thread.id) return undefined
       return { text: `${memberName(project, event.by)}作废了拍板「${decision.question}」：${event.reason ?? ''}`, tone: 'closed' }
     }
+    case 'turn.cut':
+      return event.key === workerKey(thread.id) ? { text: String(event.error ?? '这一轮被打断了，会接着做'), tone: 'neutral' } : undefined
     case 'turn.failed':
       if (event.key !== workerKey(thread.id)) return undefined
       // E2E #17: an outside runner that is installed but not signed in fails with its own raw error; say what to do next.
@@ -223,6 +249,16 @@ function eventLine(project, thread, event) {
       } catch { /* plain tool text */ }
       return { text: `外部执行：${String(label).slice(0, 180)}`, tone: 'neutral' }
     }
+    case 'wake.scheduled':
+      return event.threadId === thread.id ? { text: `定了提醒：${new Date(event.dueAt).toLocaleString('zh-CN', { hour12: false })}，${event.note}`, tone: 'neutral' } : undefined
+    case 'wake.fired':
+      return event.threadId === thread.id ? { text: `提醒到了：${event.note}`, tone: 'neutral' } : undefined
+    case 'wake.cancelled': {
+      const wake = project.wakes?.get(event.wakeId)
+      return wake?.threadId === thread.id ? { text: `取消了提醒：${wake.note}`, tone: 'closed' } : undefined
+    }
+    case 'thread.reopened':
+      return event.threadId === thread.id ? { text: `重新打开：${event.why === 'owner_wrote' ? '你在任务里写了话' : event.why === 'relay' ? `${memberName(project, event.by)}转来了新的话` : '执行者接着做'}`, tone: 'neutral' } : undefined
     case 'session.bound':
       return event.key === workerKey(thread.id) && event.continuity ? { text: '换了一段新对话接着做', tone: 'warning' } : undefined
     default:
@@ -419,6 +455,8 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
           dshSessionId: dshSessionOf(p, key),
           nativeSessionIds: history.filter(s => s.runtime === 'dsh' && s.node === 'local').map(s => s.id),
           modelSelection: t.modelSelection ?? null, model: taskModel(driver, p, t),
+          // How far its 怎么算完成 list has come, [done, total], for the 3/5 beside each task in the sidebar.
+          checks: t.checklist?.length ? [t.checklist.filter(c => c.done).length, t.checklist.length] : undefined,
           experience: taskExperience(t, { status: driver.status(p.id, key), children: history.flatMap(s => executionChildren(driver, s.id)), lastTurn: p.turns.get(key), devices: deviceExecutions.get(p.id + '|' + key) }, p.decisions),
         }
       })
@@ -440,7 +478,7 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
   const p = projectId ? store.projects.get(projectId) : undefined
   const trash = [...store.trash.values()].sort((a, b) => b.deletedAt - a.deletedAt).map(t => ({ id: t.id, name: t.name, deletedAt: t.deletedAt, threads: t.threadOrder.length }))
   // `capabilities` are what THIS host can do (a file manager, say); a runtime without the feature leaves them off.
-  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false }, ...capabilities }
+  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false }, runnerModelMenus: driver.external?.modelMenus?.() ?? {}, ...(driver.computers ? { computers: driver.computers.view(), joins: driver.computers.joinsView(), joinCommands: driver.computers.program?.fixed('127.0.0.1:18199') ?? null, hostName: driver.computers.hostName ?? '总台' } : {}), ...capabilities }
   if (p === undefined) return { ...base, project: null }
   return {
     ...base,
@@ -451,15 +489,19 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
         ? { ...m, model: driver.memberModel?.(p, m.id) ?? null }
         : m),
       automations: [...p.automations.values()].filter(t => t.status !== 'deleted').map(({ occurrences, ...task }) => task),
+      // Wakes the assistants set for themselves that have not come yet, shown where each one works (task or project chat).
+      wakes: [...(p.wakes?.values() ?? [])].filter(w => w.status === 'pending').map(({ id, key, threadId, dueAt, note, at }) => ({ id, key, threadId, dueAt, note, at })),
       chat: p.chat.map(id => message(p, id)),
       files: [...p.files.values()].map(file => ({ ...file.versions.at(-1), versions: file.versions.map(v => v.revision) })),
       repository: p.repository,
+      computers: Object.fromEntries(p.computers ?? []), defaultComputer: p.defaultComputer ?? null,
       ...(devices ? { devices: devices.snapshot(p.id) } : {}),
       threads: p.threadOrder.map(id => card(p, p.threads.get(id), driver, deviceExecutions)),
       decisions: Object.fromEntries([...p.decisions].map(([id, d]) => [id, d])),
       coordinator: assistant(p, COORDINATOR, driver),
       mira: { ...assistant(p, MIRA, driver), pending: store.unread(p, MIRA).length, morningDay: p.morningDay },
       memory: p.memory,
+      memoryNotes: [...(p.memoryNotes?.values() ?? [])].sort((a, b) => b.at - a.at).map(n => ({ subject: n.subject, text: n.text, version: n.version, at: n.at, by: memberName(p, n.by) })),
       cards: p.cardOrder.map(id => miraCard(p, p.cards.get(id))),
     },
   }
@@ -486,7 +528,7 @@ function byteRange(header, total) {
  * Register the routes.
  * @returns one disposer that removes them and releases waiting long-polls.
  */
-export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, materials, repositories, devices }) {
+export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, materials, repositories, devices, computers }) {
   const disposeFile = ctx.connection.fetch.register({ path: FILE_PATH, methods: ['GET'], requestBody: 'buffered', fetch: async request => {
     try {
       if (!files) throw new Error('项目文件服务尚未就绪')
@@ -588,7 +630,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           if (!waiting) mira?.maybeMorning(project)
         }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()])
-        return json(snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, { canReveal: actions?.reveal?.available?.() === true }))
+        return view(request, snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, { canReveal: actions?.reveal?.available?.() === true }))
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -618,7 +660,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
     const url = new URL(request.url), since = Number(url.searchParams.get('since'))
     if (url.searchParams.get('wait') === '1' && Number.isFinite(since)) await waitForChange(since, request.signal)
     if (!hub?.personal) return json({ enabled: false, rev: rev() })
-    try { return json({ rev: rev(), ...personalOnly().snapshot({ ...(url.searchParams.has('before') ? { before: Number(url.searchParams.get('before')) } : {}) }) }) }
+    try { return view(request, { rev: rev(), ...personalOnly().snapshot({ ...(url.searchParams.has('before') ? { before: Number(url.searchParams.get('before')) } : {}) }) }) }
     catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })
   const disposeSource = ctx.connection.fetch.register({ path: '/api/mira-projects/personal/source', methods: ['GET'], requestBody: 'buffered', fetch: async request => {
@@ -661,11 +703,11 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
         // Opening the board is the moment for the morning or evening recap when the host slept through it.
         if (!waiting) { hub?.service.maybeMorning(); hub?.service.maybeEvening() }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()]) ?? new Map()
-        const view = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, status: (p, k) => driver.status(p, k),
+        const todayData = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, status: (p, k) => driver.status(p, k),
           execution: (p, t) => taskExperience(t, { status: driver.status(p.id, workerKey(t.id)),
             children: sessionHistory(p, workerKey(t.id)).flatMap(s => executionChildren(driver, s.id)),
             devices: deviceExecutions.get(p.id + '|' + workerKey(t.id)) }, p.decisions).execution })
-        return json({ rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...view, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}) })
+        return view(request, { rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...todayData, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}) })
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -752,8 +794,39 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           }
           case 'nativePreview': return json(await actions.nativePreview(body))
           case 'revealFile': return json(await actions.revealFile(body))
+          // 2026-12-02: the owner's own computers (computers.js).
+          case 'setTaskComputer': return json(actions.setTaskComputer({ projectId: body.projectId, threadId: body.threadId, computerId: body.computerId }))
+          case 'setProjectComputer': return json(actions.setProjectComputer({ projectId: body.projectId, computerId: body.computerId, use: body.use, folderId: body.folderId }))
+          case 'setProjectDefaultComputer': return json(actions.setProjectDefaultComputer({ projectId: body.projectId, computerId: body.computerId }))
+          case 'computers':
+          case 'computerPair':
+          case 'computerRename':
+          case 'computerRemove':
+          case 'computerPause':
+          case 'computerOpen':
+          case 'computerLook':
+          case 'computerJoin':
+          case 'ownerHere':
+          case 'computerAsk': {
+            if (!computers) throw new Error('当前环境没有开启电脑')
+            if (body.op === 'computerPair') {
+              const { code, expiresAt } = computers.createPairing(), commands = computers.program?.commands(code, '127.0.0.1:18199')
+              if (!commands) throw new Error('还没有配置电脑从哪里连进来（computersUrl）')
+              return json({ code, expiresAt, commands })
+            }
+            if (body.op === 'computerRename') return json(computers.rename({ computerId: body.computerId, name: body.name }))
+            if (body.op === 'computerRemove') return json(computers.remove({ computerId: body.computerId }))
+            if (body.op === 'computerPause') return json(computers.setPaused({ computerId: body.computerId, paused: body.paused }))
+            if (body.op === 'computerOpen') return json(computers.setOpen({ computerId: body.computerId, open: body.open }))
+            if (body.op === 'computerLook') return json(computers.setLook({ computerId: body.computerId, look: body.look }))
+            if (body.op === 'computerJoin') return json(computers.answerJoin({ joinId: body.joinId, yes: body.yes, look: body.look }))
+            if (body.op === 'ownerHere') return json(computers.ownerHere({ platform: body.platform }))
+            if (body.op === 'computerAsk') return json({ ok: computers.askThere({ computerId: body.computerId, what: body.what }).ok })
+            return json({ computers: computers.view(), joins: computers.joinsView(), program: computers.program?.version ?? null })
+          }
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
           case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
+          case 'setTaskRunnerModel': return json(actions.setTaskRunnerModel({ projectId: body.projectId, threadId: body.threadId, runner: body.runner, model: body.model }))
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'releaseTask': return json(actions.releaseTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'personalPost': return json(personalOnly().post(body))
@@ -815,6 +888,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             return json({ sessionId: await driver.openChat(project) })
           }
           case 'answerDecision': return json(actions.answerDecision(body))
+          case 'cancelWake': return json(actions.ownerCancelWake(body))
           case 'updateThread': {
             const project = store.get(body.projectId), thread = project?.threads.get(body.threadId)
             // Merge only the task that has an MR of its own; other acceptances take the ordinary path.

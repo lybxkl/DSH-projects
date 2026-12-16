@@ -4,7 +4,7 @@ import { mkdir, lstat, realpath, open, link, unlink, readdir } from 'node:fs/pro
 import { spawn } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
-import { isAbsolute, join, resolve, sep, posix } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep, posix } from 'node:path'
 import { TextDecoder } from 'node:util'
 import { privateOwner, syncDir } from './private-fs.js'
 
@@ -127,7 +127,10 @@ export class FileBlobs {
   }
   async usage() { return (await this.listObjects()).reduce((sum, object) => sum + object.size, 0) }
   async deleteObject(object) {
-    if (typeof object.key !== 'string' || !object.key.startsWith(this.root + '/')) fail('垃圾回收对象超出存储目录')
+    if (typeof object.key !== 'string') fail('垃圾回收对象超出存储目录')
+    // Compare by path relationship, not by string prefix: Windows lists objects with backslashes.
+    const rel = relative(this.root, object.key), folded = process.platform === 'win32' ? rel.toLowerCase() : rel
+    if (isAbsolute(rel) || folded === '' || folded === '..' || folded.startsWith('..' + sep)) fail('垃圾回收对象超出存储目录')
     const info = await lstat(object.key)
     if (!info.isFile() || info.isSymbolicLink()) fail('垃圾回收对象不是普通文件')
     await unlink(object.key)

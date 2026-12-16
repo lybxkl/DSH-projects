@@ -79,6 +79,19 @@ window.__ModuleLoader__.load({
 			return data;
 		}
 
+		/** Which kind of device this page is open on: "my computer" in what the owner says is the one they are at. */
+		const DEVICE = (() => {
+			const nav = globalThis.navigator || {}, ua = nav.userAgent || "", system = (nav.userAgentData && nav.userAgentData.platform) || nav.platform || "";
+			if (/iphone|ipad|ipod|android/i.test(ua) || (/mac/i.test(system) && nav.maxTouchPoints > 1)) return "phone";
+			return /win/i.test(system) ? "win32" : /mac/i.test(system) ? "darwin" : /linux|x11/i.test(system) ? "linux" : "";
+		})();
+		/** Told to the hub while the owner is typing or clicking here, at most every 20 seconds; the last device they used counts. */
+		if (DEVICE && globalThis.document && globalThis.addEventListener) {
+			let told = 0;
+			const tell = () => { const now = Date.now();if (now - told < 20000) return;told = now;act("ownerHere", { platform: DEVICE }).catch(() => {}); };
+			for (const kind of ["keydown", "pointerdown"]) globalThis.addEventListener(kind, tell, { capture: true, passive: true });
+		}
+
 		/** One revision stream per origin, shared without sending source content between tabs. */
 		function createRevisionFeed({ fetcher, locks, Channel, channelName = "mira-projects:revision", fallbackMs = 3000, retryMs = 2000 }) {
 			let state = { rev: -1, error: null }, active = null;
@@ -143,8 +156,42 @@ window.__ModuleLoader__.load({
 			return revisionFeed ||= createRevisionFeed({ fetcher: (...args) => fetch(...args), locks: window.navigator?.locks, Channel: window.BroadcastChannel,
 				channelName: "mira-projects:revision:" + new URL("api/mira-projects/revision", document.baseURI).pathname });
 		}
+		const snapshotCache = new Map();
+		function cachedSnapshot(url, initial) { return snapshotCache.get(url) ?? initial; }
+		/**
+		 * Read a view, telling the server what this page already holds: an unchanged view comes back as { same: true }
+		 * (a few bytes, not the whole view) and the held one stays. Unchanged: { same: true, rev }, else the new body.
+		 */
+		const viewMarks = new Map();
+		/** The held view, brought up to the server's revision number and clock from an "unchanged" answer. */
+		function heldView(held, same) {
+			const next = { ...held, rev: same.rev, loaded: true, error: null };
+			if (same.now !== undefined) next.now = same.now;
+			if (same.retentionNow !== undefined && held.retention) next.retention = { ...held.retention, now: same.retentionNow };
+			return next;
+		}
+		async function readView(url, signal) {
+			const have = snapshotCache.has(url) ? viewMarks.get(url) : undefined;
+			const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal, headers: have ? { "x-mp-have": have } : {} }), body = await response.json();
+			if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
+			const mark = response.headers.get("x-mp-mark");
+			if (body.same === true && have && mark === have) return { same: true, rev: body.rev, now: body.now, retentionNow: body.retentionNow };
+			if (mark) viewMarks.set(url, mark); else viewMarks.delete(url);
+			return body;
+		}
+		function rememberSnapshot(url, state) {
+			snapshotCache.delete(url); snapshotCache.set(url, state);
+			if (snapshotCache.size > 30) snapshotCache.delete(snapshotCache.keys().next().value);
+			return state;
+		}
 		function useServerSnapshot(url, initial) {
-			const [state, setState] = useState(initial), feed = revisions(), revision = useSyncExternalStore(feed.subscribe, feed.getSnapshot, feed.getSnapshot);
+			const [state, setState] = useState(() => cachedSnapshot(url, initial)), [prevUrl, setPrevUrl] = useState(url), feed = revisions(), revision = useSyncExternalStore(feed.subscribe, feed.getSnapshot, feed.getSnapshot);
+			if (prevUrl !== url) { setPrevUrl(url); setState(cachedSnapshot(url, initial)); }
+			// The first revision number the page learns is where it already is, not a change: fetching again for it cancels
+			// the fetch already on its way (one more round trip, over a second on a slow line). Later numbers fetch again.
+			const firstRev = useRef(null);
+			if (firstRev.current === null && revision.rev >= 0) firstRev.current = revision.rev;
+			const changeKey = revision.rev < 0 || revision.rev === firstRev.current ? "start" : revision.rev;
 			useEffect(() => {
 				const abort = new AbortController();let alive = true;
 				const pause = ms => new Promise(resolve => {
@@ -153,16 +200,16 @@ window.__ModuleLoader__.load({
 				});
 				(async () => { while (alive) {
 					try {
-						const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal: abort.signal }), body = await response.json();
-						if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
-						if (alive) setState({ ...body, loaded: true, error: null });
+						const body = await readView(url, abort.signal);
+						// Unchanged: the held view stays, with the new revision number (some panels refresh on it).
+						if (alive) setState(old => rememberSnapshot(url, body.same === true ? heldView(cachedSnapshot(url, old), body) : { ...body, loaded: true, error: null }));
 						// Child execution and device presence can change without a
 						// domain event. Preserve periodic refresh using short reads.
 						await pause(20000);
 					} catch (error) { if (!alive) return;setState(old => ({ ...old, loaded: true, error: error.message }));await pause(2000); }
 				} })();
 				return () => { alive = false;abort.abort(); };
-			}, [url, revision.rev]);
+			}, [url, changeKey]);
 			return revision.error && !state.error ? { ...state, error: revision.error } : state;
 		}
 		/**
@@ -174,14 +221,14 @@ window.__ModuleLoader__.load({
 			let feed = sharedFeeds.get(url);
 			if (feed) return feed;
 			const listeners = new Set(), revision = revisions();
-			let state = initial, timer = null, abort = null, users = 0, seenRev = null, offRevision = null;
+			let state = cachedSnapshot(url, initial), timer = null, abort = null, users = 0, seenRev = null, offRevision = null;
 			const emit = () => { for (const listener of listeners) listener(); };
 			const load = async () => {
 				abort?.abort(); const controller = abort = new AbortController();
 				try {
-					const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal }), body = await response.json();
-					if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
-					state = { ...body, loaded: true, error: null };
+					const body = await readView(url, controller.signal);
+					// Unchanged: the held view stays, with the new revision number (some panels refresh on it).
+					state = rememberSnapshot(url, body.same === true ? heldView(cachedSnapshot(url, state), body) : { ...body, loaded: true, error: null });
 				} catch (error) { if (controller.signal.aborted) return; state = { ...state, loaded: true, error: error.message }; }
 				emit();
 			};
@@ -190,7 +237,9 @@ window.__ModuleLoader__.load({
 					listeners.add(listener);
 					if (users++ === 0) {
 						load(); timer = setInterval(load, 20000);
-						offRevision = revision.subscribe(() => { const rev = revision.getSnapshot().rev; if (rev !== seenRev) { seenRev = rev; load(); } });
+						// The load just started already reads the current state: the first revision number it learns is not a change.
+						seenRev = revision.getSnapshot().rev;
+						offRevision = revision.subscribe(() => { const rev = revision.getSnapshot().rev; if (rev === seenRev) return; const first = seenRev < 0; seenRev = rev; if (!first) load(); });
 					}
 					return () => {
 						listeners.delete(listener);
@@ -413,6 +462,8 @@ window.__ModuleLoader__.load({
 			moon: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z",
 			enter: "M20 4v7a4 4 0 0 1-4 4H4M9 10l-5 5 5 5",
 			monitor: "M3 4h18v12H3zM8 20h8M12 16v4",
+			search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4",
+			file: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5",
 		};
 		function Icon({ name, size = 16 }) {
 			return h("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -666,10 +717,30 @@ window.__ModuleLoader__.load({
 				Object.keys(message.reactions || {}).length ? h("div", { className: "mp-reacts" }, Object.entries(message.reactions).map(([emoji, n]) => h("span", { key: emoji }, emoji, h("b", { className: "mp-mono" }, n)))) : null);
 		}
 
+		/**
+		 * Which task a post's header names, as Claude Projects marks a message that reports on a thread: the task the post is
+		 * about, except right after another post about the same task. The current title while the task is there; archived or
+		 * gone, the title it had, greyed and not a link.
+		 */
+		function taskLead(project, message, prev) {
+			if (!message || !message.about || (prev && prev.about === message.about)) return null;
+			const t = (project.threads || []).find(x => x.id === message.about);
+			if (!t) return { id: message.about, title: message.aboutTitle || "已删除的任务", live: false, status: "" };
+			const archived = !!t.resolved && t.state !== "done";
+			return { id: t.id, title: t.title, live: !archived, status: archived ? "已归档" : (STATUS_LOOK[isIdle(t) ? "idle" : taskStatus(t)] || STATUS_LOOK.queued)[0] };
+		}
+		function TaskLead({ lead, onOpenThread }) {
+			const line = h("svg", { className: "mp-lead-line", width: 24, height: 16, viewBox: "0 0 24 16", "aria-hidden": true }, h("path", { d: "M4 16V12A8 8 0 0 1 12 4H22", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round" }));
+			const tip = lead.status ? `${lead.title}（${lead.status}）` : lead.title;
+			return lead.live
+				? h("button", { type: "button", className: "mp-lead", title: tip, "aria-label": `打开任务：${lead.title}`, onClick: () => onOpenThread && onOpenThread(lead.id) }, line, h("span", { className: "mp-lead-title" }, lead.title))
+				: h("div", { className: "mp-lead mp-lead-off", title: tip }, line, h("span", { className: "mp-lead-title" }, lead.title));
+		}
 		/** A message: sender in bold, model, time; no avatar. Follow-ups from the same sender show the body only. */
 		function MessageGroup({ group, project, ...rest }) {
 			const author = group.author;
 			const member = project.members.find((m) => m.id === author.id);
+			const lead = (m, i) => { const l = taskLead(project, m, group.messages[i - 1]); return l ? h(TaskLead, { lead: l, onOpenThread: rest.onOpenThread }) : null; };
 			return h(React.Fragment, null, group.messages.map((m, i) => i === 0
 				? h("div", { key: m.id, className: "mp-msg" + (author.kind === "human" ? " mp-msg-owner" : "") },
 					h("div", { className: "mp-msg-main" },
@@ -677,9 +748,10 @@ window.__ModuleLoader__.load({
 							h("b", null, author.kind === "human" ? author.name : shownName(member, author.name)),
 							author.kind === "human" ? h("span", { className: "mp-model" }, "你") : member && member.role === "worker" ? null : h(ModelTag, { member }),
 							h("time", { className: "mp-mono" }, clock(m.at))),
+						lead(m, i),
 						h(MessageBody, { message: m, project, ...rest })))
 				: h("div", { key: m.id, className: "mp-msg mp-msg-compact" + (author.kind === "human" ? " mp-msg-owner" : ""), title: clock(m.at) },
-					h("div", { className: "mp-msg-main" }, h(MessageBody, { message: m, project, ...rest })))));
+					h("div", { className: "mp-msg-main" }, lead(m, i), h(MessageBody, { message: m, project, ...rest })))));
 		}
 
 		function Timeline({ rows, project, onOpenThread, activeThreadId, onAnswer, showThreadLabel }) {
@@ -912,7 +984,7 @@ window.__ModuleLoader__.load({
 					h("h4", null, "基本信息"),
 					h(ProjectIconPicker, { project }),
 					h("label", null, "项目名", h("input", { "aria-label": "项目名", value: name, maxLength: 80, required: true, onChange: e => setName(e.target.value) })),
-					h("label", null, "项目说明", h("textarea", { "aria-label": "项目说明", value: instructions, rows: 8, maxLength: 20000, onChange: e => setInstructions(e.target.value) }))),
+					h("label", null, "项目说明", h("textarea", { "aria-label": "项目说明", value: instructions, rows: 8, maxLength: 20000, onChange: e => setInstructions(e.target.value) })), h(ProjectComputers, { project })),
 				// The project assistant is kept in what is saved but not listed: it is not a member the owner manages. The
 				// per-task roles the project assistant wrote sit under a fold: the owner sees tasks and models, not roles.
 				h("section", { id: "mp4-set-members", className: "mp4-set-card" }, h("h4", null, "助理"), ...(() => { const field = (member, index) => {
@@ -936,7 +1008,7 @@ window.__ModuleLoader__.load({
 						h("label", null, "职责说明", h("textarea", { value: member.persona, rows: 2, maxLength: 4000, onChange: e => update(index, { persona: e.target.value }) })),
 						member.role === "worker" ? h("label", null, "由谁执行", h("select", { value: runner, "aria-label": `${member.name}由谁执行`, onChange: e => update(index, { runtimeSelection: e.target.value === "dsh" ? null : { provider: e.target.value, deviceId: "local" } }) },
 							h("option", { value: "dsh" }, "DSH（默认）"),
-							Object.keys(RUNNER_NAMES).map(id => h("option", { key: id, value: id, disabled: !runtimes[id] && runner !== id }, RUNNER_NAMES[id] + (runtimes[id] ? "" : "（这台机器没装）"))))) : null,
+							Object.keys(RUNNER_NAMES).filter(id => listedRunner(id, runtimes, runner)).map(id => h("option", { key: id, value: id, disabled: !runtimes[id] && runner !== id }, RUNNER_NAMES[id] + (runtimes[id] ? "" : "（这台机器没装）"))))) : null,
 						h("label", null, "使用模型", h("select", { value, disabled: runner !== "dsh", "aria-label": `${member.name}使用模型`, onChange: e => update(index, { modelSelection: e.target.value ? { ...JSON.parse(e.target.value), reasoningEffort: null } : null }) },
 							h("option", { value: "" }, "跟随 DSH 默认模型"),
 							value && !models.some(m => m.value === value) ? h("option", { value }, `${selected.provider} / ${selected.model}（当前配置）`) : null,
@@ -1417,9 +1489,9 @@ window.__ModuleLoader__.load({
 		}
 		/** A sent mention in the owner's bubble: DSH's own chip. A project opens on click; an agent is a name. */
 		/** Why an assistant was woken, in the owner's words, by the wake's reason. */
-		const WAKE_TITLES = { spawn: "收到新任务", message: "有新消息", decision: "拍板有了答复", handoff: "交接", relay: "收到转达", configuration: "项目设置改了", thread_state: "任务状态有变化",
+		const WAKE_TITLES = { spawn: "收到新任务", message: "有新消息", decision: "拍板有了答复", handoff: "交接", relay: "收到消息", configuration: "项目设置改了", thread_state: "任务状态有变化",
 			conversation: "你发来消息", morning: "早上整理", evening: "晚上回顾", owner: "你让它现在整理", attention: "有事要看", no_platform_call: "提醒它回复", unanswered: "提醒它回你" };
-		const WAKE_FLAGS = { 新线程: "新任务", 线程状态: "任务状态", 用户: "你的消息", 用户交还: "你交还了", 换了执行者: "换了执行方式", 决策已答复: "拍板有答复", "有 @": "提到它" };
+		const WAKE_FLAGS = { 新线程: "新任务", 线程状态: "任务状态", 用户: "你的消息", 转达: "传话", 用户交还: "你交还了", 换了执行者: "换了执行方式", 决策已答复: "拍板有答复", "有 @": "提到它" };
 		const TRIGGER_TITLES = { goal: "继续执行目标", "agent-message": "收到任务消息", "team-message": "收到团队消息", "subagent-settled": "子任务有更新", webhook: "收到外部事件", schedule: "自动化任务", "tool-jobs": "后台任务有更新", "cordis-host-runner": "插件状态更新" };
 		const WAKE_ICONS = { spawn: "tasks", message: "reply", conversation: "reply", unanswered: "reply", no_platform_call: "reply", decision: "decide", morning: "clock", evening: "clock" };
 		function triggerText(content) {
@@ -1437,8 +1509,9 @@ window.__ModuleLoader__.load({
 			for (const line of m[2].split("\n").map(l => l.trim())) {
 				let x;
 				if ((x = /^- (.+?)：(\d+) 条(?:（(.+)）)?$/.exec(line))) {
-					const where = x[1].replace(/^线程(「.*」)$/, "$1");
-					const flags = (x[3] ? x[3].split("、") : []).filter(f => !(reason === "spawn" && f === "新线程")).map(f => WAKE_FLAGS[f] || f);
+					const raw = (x[3] ? x[3].split("、") : []).filter(f => !(reason === "spawn" && f === "新线程"));
+					const where = x[1] === "群聊" ? (raw.includes("转达") ? "项目助理" : "项目对话") : x[1].replace(/^线程(「.*」)$/, "$1");
+					const flags = raw.map(f => WAKE_FLAGS[f] || f);
 					parts.push(flags.length ? `${where} ${flags.join("、")}` : reason === "spawn" ? where : `${where} ${x[2]} 条`);
 				} else if ((x = /^(?:项目里有 \d+ 条新动态|新动态 \d+ 条)：(.+?)。/.exec(line))) parts.push(x[1]);
 				else if ((x = /用户附言：(.+)$/.exec(line))) parts.push(`附言：${x[1]}`);
@@ -1475,11 +1548,24 @@ window.__ModuleLoader__.load({
 		 * reminders to the assistant are not shown; anything else is one plain line. The raw prompt stays on the developer page.
 		 */
 		/** Hides the other rows of the turn it sits in (steps, tool calls, the 「已完成，用时」 line, the tail), in its own conversation only. */
-		function QuietTurn({ keepTrigger }) {
+		function QuietTurn({ keepTrigger, unlessText }) {
 			const [turn, setTurn] = useState("");
 			const ref = useCallback(el => { const t = el && el.closest("[data-chat-turn]")?.getAttribute("data-chat-turn"); if (t && /^\d+$/.test(t)) setTurn(t); }, []);
-			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"]) [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
+			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown_"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
+			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
 			return h("span", { ref, hidden: true, "data-mp4-quiet": turn }, rule ? h("style", null, rule) : null);
+		}
+		/**
+		 * The project assistant's woken turn (a task changed state, a relay) once it has answered: the 「任务状态有变化」 line and
+		 * the 「已完成，用时」 row go, and only its words stay, as Claude Projects shows the coordinator's posts. While it runs
+		 * (no answer yet) both rows show, so the owner still sees it working.
+		 */
+		function WokenTurn() {
+			const [turn, setTurn] = useState("");
+			const ref = useCallback(el => { const t = el && el.closest("[data-chat-turn]")?.getAttribute("data-chat-turn"); if (t && /^\d+$/.test(t)) setTurn(t); }, []);
+			const rule = turn ? `[data-chat-flow]:has([data-mp4-woken="${turn}"]):has([data-chat-turn="${turn}"][data-turn-process-answer]) [data-chat-turn="${turn}"]:is([data-chat-flow-kind="turn-trigger"],[data-chat-flow-kind="turn-process"]){display:none}` : "";
+			return h("span", { ref, hidden: true, "data-mp4-woken": turn }, rule ? h("style", null, rule) : null);
 		}
 		function MiraTrigger({ node }) {
 			const d = (node && node.data) || {}, personal = usePersonal(), onScreen = useOnScreenSession(), task = useTaskOf(onScreen), chat = useProjectOfChat(onScreen), all = useSnapshot();
@@ -1520,7 +1606,7 @@ window.__ModuleLoader__.load({
 							wakeData.more ? h("p", { className: "mp4-muted mp4-note" }, `还有 ${wakeData.more} 条没显示`) : null)
 							: h(React.Fragment, null, h("p", { className: "mp4-muted mp4-note" }, "这次唤醒没有留下可读的正文。"),
 								h("button", { type: "button", className: "mp4-link-btn", onClick: retryWake }, "重新读取")));
-			const line = (icon, title, detail) => h("section", { className: "mp4-trig", "data-turn-trigger": true },
+			const line = (icon, title, detail, extra) => h("section", { className: "mp4-trig", "data-turn-trigger": true },
 				canOpen ? h("button", { type: "button", className: "mp4-trig-row mp4-trig-button", "aria-expanded": wakeOpen, title: "查看这次唤醒读到的内容", onClick: event => { event.stopPropagation(); openWake(); } },
 					h(Icon, { name: icon, size: 13 }), h("span", { className: "mp4-trig-title" }, title),
 					detail ? h("span", { className: "mp4-trig-detail" }, detail) : null,
@@ -1529,7 +1615,7 @@ window.__ModuleLoader__.load({
 					: h("div", { className: "mp4-trig-row" }, h(Icon, { name: icon, size: 13 }), h("span", { className: "mp4-trig-title" }, title),
 						detail ? h("span", { className: "mp4-trig-detail" }, detail) : null,
 						d.time ? h("time", { className: "mp4-trig-time", dateTime: new Date(d.time).toISOString() }, clock(d.time)) : null),
-				wakePanel);
+				wakePanel, extra || null);
 			if (!wake) return line("inbox", TRIGGER_TITLES[kind] || "收到执行请求");
 			if (wake.reason === "no_platform_call" || wake.reason === "unanswered") return null;
 			const bubble = (key, caption, text) => h("div", { key, className: "mp4-trig-said" }, caption ? h("span", { className: "mp4-trig-from" }, h(Icon, { name: "reply", size: 12 }), caption) : null, h("div", { className: "mp4-trig-bubble" }, h(RichText, { text, members: [] })));
@@ -1546,7 +1632,10 @@ window.__ModuleLoader__.load({
 			// What the owner typed right here is already on screen as their own message: nothing to add.
 			// Its turn only repeats what was answered right there (the platform stops a second answer): hide the whole turn.
 			if (wake.project === "总管" && wake.reason === "conversation" && typedInSession(personal.messages, at, wake.said)) return h(QuietTurn, { keepTrigger: false });
-			return line(wake.icon, wake.title, wake.detail);
+			// The project assistant's own woken turn (a task changed state, a relay) that ended without a word for the owner:
+			// the line and the 「已完成，用时」 row say nothing, so the whole turn is hidden. A turn that did speak stays as it is.
+			const silent = wake.project !== "总管" && task.loaded && !task.owner ? h(React.Fragment, null, h(QuietTurn, { keepTrigger: false, unlessText: true }), h(WokenTurn)) : null;
+			return line(wake.icon, wake.title, wake.detail, silent);
 		}
 
 		function MentionChip({ node, raw, interactive }) {
@@ -1886,7 +1975,7 @@ window.__ModuleLoader__.load({
 			const change = async enabled => { setBusy(true);setError(null);setNotice(null);try { await personalCommand("connectorConfigure", { id: source.id, enabled, expectedRevision: source.revision }, "connector:" + source.id);setNotice(enabled ? "已开启，只同步此后新资料。" : "已暂停，已经保存的资料保留。"); } catch (e) { setError(e.message); } finally { setBusy(false); } };
 			return h("section", { className: "mp-connector-source", "aria-label": "连接来源：" + source.name },
 				h("div", { className: "mp-connector-source-head" }, h("strong", null, source.name), h("span", { className: "mp-pill" }, connectorStateLabel[source.state] || "等待同步")),
-				h("p", { className: "mp-hint" }, source.provider === "graph-mail" ? "Microsoft 365 邮箱，只读" : "飞书会话，只读", "，已保存 ", source.records, " 条", source.expiredRecords ? `，已到期 ${source.expiredRecords} 条` : ""),
+				h("p", { className: "mp-hint" }, ({ "graph-mail": "Microsoft 365 邮箱，只读", gmail: "Gmail 邮箱，只读", "qq-mail": "QQ 邮箱，只读", "imap-mail": "Gmail 邮箱（IMAP），只读" })[source.provider] || "飞书会话，只读", "，已保存 ", source.records, " 条", source.expiredRecords ? `，已到期 ${source.expiredRecords} 条` : ""),
 				h("p", { className: "mp-hint" }, source.coverage),
 				source.lastSyncAt ? h("p", { className: "mp-hint" }, "最近同步：", new Date(source.lastSyncAt).toLocaleString(), source.caughtUp ? "，已读完本轮资料" : "，仍有资料待同步") : null,
 				source.nextAttemptAt && ["error", "rate-limited"].includes(source.state) ? h("p", { className: "mp-hint" }, "下次尝试：", new Date(source.nextAttemptAt).toLocaleString()) : null,
@@ -2060,7 +2149,7 @@ window.__ModuleLoader__.load({
 		 * 排队 dashed grey, 进行中 half blue, 待拍板 yellow with a pause, 待验收 three-quarters yellow, 失败 red with a bar,
 		 * 已完成 solid green with a check, 已归档 grey with a cross.
 		 */
-		const STATUS_LOOK = { queued: ["排队中", "#8d8d8d"], working: ["进行中", "#0090ff"], decision: ["待拍板", "#eab308"], review: ["待验收", "#eab308"], failed: ["失败", "#e5484d"], done: ["已完成", "#30a46c"], archived: ["已归档", "#8d8d8d"], note: ["提醒", "#8d8d8d"] };
+		const STATUS_LOOK = { queued: ["排队中", "#8d8d8d"], working: ["进行中", "var(--dsw-alias-state-business-primary,#4176e6)"], decision: ["待拍板", "var(--dsw-alias-label-primary,#0f1115)"], review: ["待验收", "var(--dsw-alias-label-primary,#0f1115)"], failed: ["失败", "#e5484d"], done: ["已完成", "#30a46c"], archived: ["已归档", "#8d8d8d"], note: ["提醒", "#8d8d8d"], idle: ["空闲", "#8d8d8d"] };
 		function taskStatus(t) {
 			if (!t) return "queued";
 			if (t.state === "done") return "done";
@@ -2073,16 +2162,17 @@ window.__ModuleLoader__.load({
 		}
 		function StatusIcon({ status, size = 14 }) {
 			const [label, color] = STATUS_LOOK[status] || STATUS_LOOK.queued;
-			const ring = extra => h("circle", { key: "ring", cx: 7, cy: 7, r: 5.6, fill: "none", stroke: color, strokeWidth: 1.5, ...extra });
+			const ring = extra => h("circle", { key: "ring", cx: 7, cy: 7, r: 5.6, fill: "none", stroke: "currentColor", strokeWidth: 1.5, ...extra });
 			const inner = status === "queued" ? [ring({ strokeDasharray: "1.8 1.6" })]
-				: status === "working" ? [ring(), h("path", { key: "fill", d: "M7 3.6A3.4 3.4 0 0 1 7 10.4Z", fill: color })]
-				: status === "review" ? [ring(), h("path", { key: "fill", d: "M7 7V3.6A3.4 3.4 0 1 1 3.6 7Z", fill: color })]
-				: status === "decision" ? [ring(), h("rect", { key: "a", x: 5, y: 4.6, width: 1.4, height: 4.8, rx: 0.4, fill: color }), h("rect", { key: "b", x: 7.6, y: 4.6, width: 1.4, height: 4.8, rx: 0.4, fill: color })]
-				: status === "failed" ? [ring(), h("path", { key: "bar", d: "M3.1 10.9L10.9 3.1", stroke: color, strokeWidth: 1.5 })]
-				: status === "note" ? [ring(), h("circle", { key: "dot", cx: 7, cy: 7, r: 1.8, fill: color })]
-				: status === "done" ? [h("circle", { key: "disc", cx: 7, cy: 7, r: 6.3, fill: color }), h("path", { key: "tick", d: "M4.4 7.2l1.8 1.8 3.5-3.7", fill: "none", stroke: "#FFFFFF", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" })]
-				: [ring(), h("path", { key: "x", d: "M5.1 5.1l3.8 3.8M8.9 5.1l-3.8 3.8", stroke: color, strokeWidth: 1.4, strokeLinecap: "round" })];
-			return h("svg", { className: "mp4-status", width: size, height: size, viewBox: "0 0 14 14", role: "img", "aria-label": label }, h("title", null, label), inner);
+				: status === "idle" ? [ring({ strokeDasharray: "0 2.93", strokeLinecap: "round", strokeWidth: 1.6 })]
+				: status === "working" ? [ring(), h("path", { key: "fill", d: "M7 3.6A3.4 3.4 0 0 1 7 10.4Z", fill: "currentColor" })]
+				: status === "review" ? [ring(), h("path", { key: "fill", d: "M7 7V3.6A3.4 3.4 0 1 1 3.6 7Z", fill: "currentColor" })]
+				: status === "decision" ? [ring(), h("rect", { key: "a", x: 5, y: 4.6, width: 1.4, height: 4.8, rx: 0.4, fill: "currentColor" }), h("rect", { key: "b", x: 7.6, y: 4.6, width: 1.4, height: 4.8, rx: 0.4, fill: "currentColor" })]
+				: status === "failed" ? [ring(), h("path", { key: "bar", d: "M3.1 10.9L10.9 3.1", stroke: "currentColor", strokeWidth: 1.5 })]
+				: status === "note" ? [ring(), h("circle", { key: "dot", cx: 7, cy: 7, r: 1.8, fill: "currentColor" })]
+				: status === "done" ? [h("circle", { key: "disc", cx: 7, cy: 7, r: 6.3, fill: "currentColor" }), h("path", { key: "tick", d: "M4.4 7.2l1.8 1.8 3.5-3.7", fill: "none", stroke: "#FFFFFF", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" })]
+				: [ring(), h("path", { key: "x", d: "M5.1 5.1l3.8 3.8M8.9 5.1l-3.8 3.8", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round" })];
+			return h("svg", { className: "mp4-status", style: { color }, width: size, height: size, viewBox: "0 0 14 14", role: "img", "aria-label": label }, h("title", null, label), inner);
 		}
 		/**
 		 * What a project wears in lists: one line icon from a fixed library, drawn in its colour. A model picks both once
@@ -2090,6 +2180,8 @@ window.__ModuleLoader__.load({
 		 * The icons are Lucide's (https://lucide.dev, ISC licence, Copyright (c) Lucide Icons and Contributors), copied as
 		 * shapes so the plugin needs no package; the server keeps the same 40 names (a test checks they match).
 		 */
+		/** Warm tints are not drawn (owner 2026-12-14: no orange); a project stored with one shows a stand-in colour. */
+		const WARM_TINTS = new Set(["orange", "yellow"]);
 		const PROJECT_TINTS = { gray: "#8d8d8d", red: "#e5484d", orange: "#f76b15", yellow: "#ffc53d", green: "#30a46c", teal: "#12a594", blue: "#0090ff", purple: "#8e4ec6", pink: "#d6409f" };
 		const PROJECT_ICON_SHAPES = {"book-open":[["path",{"d":"M12 5v16"}],["path",{"d":"M20.001 19A2 2 0 0022 17V5a2 2 0 00-1.999-2L16 3.002A5 5 0 0012 5a5 5 0 00-4-2H4a2 2 0 00-2 2v12a2 2 0 001.999 2H8a5 5 0 014 2 5 5 0 014-2z"}]],"bot":[["path",{"d":"M12 8V4H8"}],["rect",{"width":"16","height":"12","x":"4","y":"8","rx":"2"}],["path",{"d":"M2 14h2"}],["path",{"d":"M20 14h2"}],["path",{"d":"M15 13v2"}],["path",{"d":"M9 13v2"}]],"brain":[["path",{"d":"M12 18V5"}],["path",{"d":"M15 13a4.17 4.17 0 01-3-4 4.17 4.17 0 01-3 4"}],["path",{"d":"M17.707 6.294A3 3 0 1012 5a3 3 0 10-5.707 1.294"}],["path",{"d":"M17.996 5.125a4 4 0 012.526 5.77"}],["path",{"d":"M18 18a4 4 0 002-7.465"}],["path",{"d":"M19.967 17.482a4 4 0 11-7.967.517 4 4 0 11-7.967-.517"}],["path",{"d":"M6 18a4 4 0 01-2-7.465"}],["path",{"d":"M6.004 5.125a4 4 0 00-2.526 5.77"}]],"briefcase":[["path",{"d":"M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"}],["rect",{"width":"20","height":"14","x":"2","y":"6","rx":"2"}]],"calendar":[["path",{"d":"M8 2v3"}],["path",{"d":"M16 2v3"}],["rect",{"x":"3","y":"3","width":"18","height":"18","rx":"2"}],["path",{"d":"M3 9h18"}]],"camera":[["path",{"d":"M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z"}],["circle",{"cx":"12","cy":"13","r":"3"}]],"chart-column":[["path",{"d":"M3 3v16a2 2 0 0 0 2 2h16"}],["path",{"d":"M18 17V9"}],["path",{"d":"M13 17V5"}],["path",{"d":"M8 17v-3"}]],"chart-line":[["path",{"d":"M3 3v16a2 2 0 0 0 2 2h16"}],["path",{"d":"m19 9-5 5-4-4-3 3"}]],"code":[["path",{"d":"m16 18 6-6-6-6"}],["path",{"d":"m8 6-6 6 6 6"}]],"coins":[["path",{"d":"M13.744 17.736a6 6 0 1 1-7.48-7.48"}],["path",{"d":"M15 6h1v4"}],["path",{"d":"m6.134 14.768.866-.5 2 3.464"}],["circle",{"cx":"16","cy":"8","r":"6"}]],"compass":[["circle",{"cx":"12","cy":"12","r":"10"}],["path",{"d":"m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"}]],"database":[["ellipse",{"cx":"12","cy":"5","rx":"9","ry":"3"}],["path",{"d":"M3 5V19A9 3 0 0 0 21 19V5"}],["path",{"d":"M3 12A9 3 0 0 0 21 12"}]],"file-text":[["path",{"d":"M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"}],["path",{"d":"M14 2v5a1 1 0 0 0 1 1h5"}],["path",{"d":"M10 9H8"}],["path",{"d":"M16 13H8"}],["path",{"d":"M16 17H8"}]],"film":[["rect",{"width":"18","height":"18","x":"3","y":"3","rx":"2"}],["path",{"d":"M7 3v18"}],["path",{"d":"M3 7.5h4"}],["path",{"d":"M3 12h18"}],["path",{"d":"M3 16.5h4"}],["path",{"d":"M17 3v18"}],["path",{"d":"M17 7.5h4"}],["path",{"d":"M17 16.5h4"}]],"flask-conical":[["path",{"d":"M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"}],["path",{"d":"M6.453 15h11.094"}],["path",{"d":"M8.5 2h7"}]],"folder":[["path",{"d":"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"}]],"globe":[["circle",{"cx":"12","cy":"12","r":"10"}],["path",{"d":"M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"}],["path",{"d":"M2 12h20"}]],"graduation-cap":[["path",{"d":"M21.42 10.922a1 1 0 0 0-.019-1.838L12.83 5.18a2 2 0 0 0-1.66 0L2.6 9.08a1 1 0 0 0 0 1.832l8.57 3.908a2 2 0 0 0 1.66 0z"}],["path",{"d":"M22 10v6"}],["path",{"d":"M6 12.5V16a6 3 0 0 0 12 0v-3.5"}]],"headphones":[["path",{"d":"M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"}]],"heart":[["path",{"d":"M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5"}]],"house":[["path",{"d":"M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"}],["path",{"d":"M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"}]],"layers":[["path",{"d":"M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"}],["path",{"d":"M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"}],["path",{"d":"M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"}]],"lightbulb":[["path",{"d":"M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"}],["path",{"d":"M9 18h6"}],["path",{"d":"M10 22h4"}]],"message-circle":[["path",{"d":"M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"}]],"notebook-pen":[["path",{"d":"M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4"}],["path",{"d":"M2 6h4"}],["path",{"d":"M2 10h4"}],["path",{"d":"M2 14h4"}],["path",{"d":"M2 18h4"}],["path",{"d":"M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"}]],"package":[["path",{"d":"M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"}],["path",{"d":"M12 22V12"}],["polyline",{"points":"3.29 7 12 12 20.71 7"}],["path",{"d":"m7.5 4.27 9 5.15"}]],"palette":[["path",{"d":"M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"}],["circle",{"cx":"13.5","cy":"6.5","r":".5"}],["circle",{"cx":"17.5","cy":"10.5","r":".5"}],["circle",{"cx":"6.5","cy":"12.5","r":".5"}],["circle",{"cx":"8.5","cy":"7.5","r":".5"}]],"pen-tool":[["path",{"d":"m18 13-.654-4.736a4 4 0 00-2.756-3.266l-9.163-2.9a2 2 0 00-2.017.493l-.82.819a2 2 0 00-.492 2.017l2.9 9.163a4 4 0 003.266 2.756L13 18"}],["path",{"d":"M18.648 12.352a1.205 1.205 0 011.704 0l1.296 1.296a1.205 1.205 0 010 1.704l-6.296 6.296a1.205 1.205 0 01-1.704 0l-1.296-1.296a1.205 1.205 0 010-1.704z"}],["path",{"d":"m3 3 6.586 6.586"}],["circle",{"cx":"11","cy":"11","r":"2"}]],"plane":[["path",{"d":"M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"}]],"puzzle":[["path",{"d":"M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"}]],"rocket":[["path",{"d":"M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"}],["path",{"d":"M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09"}],["path",{"d":"M9 12a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.4 22.4 0 0 1-4 2z"}],["path",{"d":"M9 12H4s.55-3.03 2-4c1.62-1.08 5 .05 5 .05"}]],"search":[["path",{"d":"m21 21-4.34-4.34"}],["circle",{"cx":"11","cy":"11","r":"8"}]],"shopping-cart":[["path",{"d":"m2.05 2.05 1.099-.028a1 1 0 0 1 1.008.815l2.69 14.347A1 1 0 0 0 7.83 18H18"}],["path",{"d":"M4.563 5h16.435a1 1 0 0 1 .981 1.204l-1.026 6.226A2 2 0 0 1 18.962 14H6.25"}],["circle",{"cx":"18","cy":"20","r":"2"}],["circle",{"cx":"8","cy":"20","r":"2"}]],"sparkles":[["path",{"d":"M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"}],["path",{"d":"M20 2v4"}],["path",{"d":"M22 4h-4"}],["circle",{"cx":"4","cy":"20","r":"2"}]],"sprout":[["path",{"d":"M14 9.536V7a4 4 0 0 1 4-4h1.5a.5.5 0 0 1 .5.5V5a4 4 0 0 1-4 4 4 4 0 0 0-4 4c0 2 1 3 1 5a5 5 0 0 1-1 3"}],["path",{"d":"M4 9a5 5 0 0 1 8 4 5 5 0 0 1-8-4"}],["path",{"d":"M5 21h14"}]],"target":[["circle",{"cx":"12","cy":"12","r":"10"}],["circle",{"cx":"12","cy":"12","r":"6"}],["circle",{"cx":"12","cy":"12","r":"2"}]],"terminal":[["path",{"d":"M12 19h8"}],["path",{"d":"m4 17 6-6-6-6"}]],"trophy":[["path",{"d":"M10 14.66V17a1 1 0 0 1-1 1 2 2 0 0 0-2 2v2"}],["path",{"d":"M14 14.66V17a1 1 0 0 0 1 1 2 2 0 0 1 2 2v2"}],["path",{"d":"M17.916 10H19.5A2.5 2.5 0 0 0 22 7.5V5a1 1 0 0 0-1-1h-3"}],["path",{"d":"M4 22h16"}],["path",{"d":"M6 9a6 6 0 0 0 12 0V3a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1z"}],["path",{"d":"M6.084 10H4.5A2.5 2.5 0 0 1 2 7.5V5a1 1 0 0 1 1-1h3"}]],"users":[["path",{"d":"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"}],["path",{"d":"M16 3.128a4 4 0 0 1 0 7.744"}],["path",{"d":"M22 21v-2a4 4 0 0 0-3-3.87"}],["circle",{"cx":"9","cy":"7","r":"4"}]],"wrench":[["path",{"d":"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"}]]};
 		const PROJECT_ICON_NAMES = Object.keys(PROJECT_ICON_SHAPES);
@@ -2098,9 +2190,9 @@ window.__ModuleLoader__.load({
 		function projectLook(p) {
 			let hash = 0;
 			for (const ch of String((p && p.id) || "")) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
-			const colors = Object.keys(PROJECT_TINTS), raw = p && p.icon;
+			const colors = Object.keys(PROJECT_TINTS).filter(c => !WARM_TINTS.has(c)), raw = p && p.icon;
 			const icon = raw && PROJECT_ICON_SHAPES[raw] ? raw : raw && LEGACY_PROJECT_EMOJI[raw] ? LEGACY_PROJECT_EMOJI[raw] : PROJECT_ICON_NAMES[hash % PROJECT_ICON_NAMES.length];
-			return { icon, color: p && PROJECT_TINTS[p.color] ? p.color : colors[hash % colors.length] };
+			return { icon, color: p && PROJECT_TINTS[p.color] && !WARM_TINTS.has(p.color) ? p.color : colors[hash % colors.length] };
 		}
 		function ProjectGlyph({ name, color, size }) {
 			return h("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: PROJECT_TINTS[color] || "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -2127,7 +2219,7 @@ window.__ModuleLoader__.load({
 				h("div", { className: "mp4-iconpick-head" }, h(ProjectMark, { p: project, size: 30 }), h("b", null, "图标和颜色"),
 					h("button", { type: "button", className: "mp4-link-btn mp4-iconpick-toggle", "aria-expanded": open, onClick: () => setOpen(v => !v) }, open ? "收起" : "换一个")),
 				open ? h("div", { className: "mp4-iconpick-grid" }, PROJECT_ICON_NAMES.map(icon => h("button", { key: icon, type: "button", disabled: busy, className: "mp4-iconpick-emoji" + (icon === look.icon ? " mp4-iconpick-on" : ""), "aria-label": `图标 ${icon}`, title: icon, onClick: () => pick({ icon }) }, h(ProjectGlyph, { name: icon, color: look.color, size: 18 })))) : null,
-				open ? h("div", { className: "mp4-iconpick-colors" }, Object.entries(PROJECT_TINTS).map(([name, tint]) => h("button", { key: name, type: "button", disabled: busy, className: "mp4-iconpick-color" + (name === look.color ? " mp4-iconpick-on" : ""), "aria-label": `颜色 ${name}`, style: { background: tint }, onClick: () => pick({ color: name }) }))) : null,
+				open ? h("div", { className: "mp4-iconpick-colors" }, Object.entries(PROJECT_TINTS).filter(([name]) => !WARM_TINTS.has(name)).map(([name, tint]) => h("button", { key: name, type: "button", disabled: busy, className: "mp4-iconpick-color" + (name === look.color ? " mp4-iconpick-on" : ""), "aria-label": `颜色 ${name}`, style: { background: tint }, onClick: () => pick({ color: name }) }))) : null,
 				error ? h("p", { className: "mp-error" }, error) : null);
 		}
 		// ---------------------------------------------------------------- source and app icons
@@ -2157,9 +2249,7 @@ window.__ModuleLoader__.load({
 		function iconSpec(name) {
 			const text = String(name || "").trim(), known = APP_ICONS[APP_ICON_NAMES[text.toLowerCase()]];
 			if (known) return known;
-			let hash = 0;
-			for (const ch of text) hash = (hash * 31 + ch.codePointAt(0)) % 360;
-			return { letter: ([...text][0] || "·").toUpperCase(), bg: `hsl(${hash} 42% 46%)`, fg: "#fff" };
+			return { letter: ([...text][0] || "·").toUpperCase(), bg: "var(--rx-gray-4)", fg: "var(--rx-gray-11)" };
 		}
 		function AppIcon({ name, size = 16 }) {
 			const spec = iconSpec(name), inner = Math.round(size * (spec.full ? 1 : 0.68));
@@ -2169,8 +2259,14 @@ window.__ModuleLoader__.load({
 				spec.letter ? spec.letter : h("svg", { viewBox: "0 0 24 24", width: inner, height: inner, fill: "currentColor" },
 					spec.shapes ? spec.shapes.map(([d, fill], i) => h("path", { key: i, d, fill })) : h("path", { d: APP_ICON_PATHS[spec.d], fillRule: "evenodd" })));
 		}
-		/** The personal assistant wherever it appears as a source: its pixel figure, as the owner made it. */
+		/**
+		 * No avatar (owner 2026-12-14: 「助理的形象都可以去掉」): the assistant shows as a plain line icon where a source needs
+		 * a mark, and as nothing at the head of its conversation. The drawn figure and the mark stay in the code; true brings them back.
+		 */
+		const SHOW_AVATAR = false;
+		/** The personal assistant wherever it appears as a source: a line icon (its figure when SHOW_AVATAR). */
 		function MiraAvatar({ size = 16, title }) {
+			if (!SHOW_AVATAR) return h("span", { className: "mp4-kb-glyph", title, "aria-hidden": true }, h(Icon, { name: "spark", size }));
 			return h("span", { className: "mp4-app mp4-app-sticker", title, "aria-hidden": true, style: { width: size, height: size } }, h(MiraPortrait, { size }));
 		}
 		function Dot({ tone }) { return h("i", { className: "mp4-dot mp4-dot-" + tone, "aria-hidden": true }); }
@@ -2210,7 +2306,9 @@ window.__ModuleLoader__.load({
 		}
 
 		/** Who runs a task when it is not a DSH Session: Claude Code or Codex on this machine. Such a task has no Session to open. */
-		const RUNNER_NAMES = { claude: "Claude Code", codex: "Codex" };
+		const RUNNER_NAMES = { claude: "Claude Code", codex: "Codex", kimi: "Kimi Code", opencode: "OpenCode", qwen: "Qwen Code", grok: "Grok Build", factory: "Factory Droid", qoder: "Qoder", codebuddy: "CodeBuddy Code", antigravity: "Antigravity" };
+		/** Claude Code and Codex are always listed; the others (through oar) only when this machine has them, or the task already uses one. */
+		const listedRunner = (id, runtimes, current) => id === "dsh" || id === "claude" || id === "codex" || Boolean(runtimes[id]) || id === current;
 		const isOutside = thread => Boolean(thread && thread.runtime && thread.runtime.provider !== "dsh");
 		const EXECUTOR_NAMES = { dsh: "DSH", ...RUNNER_NAMES };
 		/** A model id as people read it: "deepseek-flash" → "DeepSeek Flash", "gpt-5-4" → "GPT 5.4". */
@@ -2747,7 +2845,12 @@ window.__ModuleLoader__.load({
 		}
 		/** The assistant in the nav: its dot, a little inside the box the host's line icons use. */
 		function MiraEntryDot({ size = 20 }) {
-			return h("span", { className: "mp4-entry-dot", style: { width: size, height: size } }, h(MiraPortrait, { size }));
+			// The character shows what the workspace is doing: working, just finished, or resting with its neutral face.
+			const nav = useSnapshot(), personal = usePersonal();
+			const scene = workspaceScene(allTasks(nav).map(x => x.t), personal.status === "running", Date.now());
+			const face = scene.state === "sleeping" ? "neutral" : scene.state;
+			if (!SHOW_AVATAR) return h("span", { className: "mp4-entry-dot", title: scene.title, style: { width: size, height: size } }, h(Icon, { name: "spark", size: Math.round(size * 0.8) }));
+			return h("span", { className: "mp4-entry-dot", title: scene.title, style: { width: size, height: size } }, h(MiraPortrait, { size, face }));
 		}
 		/** The assistant's pixel avatar at the head of its own conversation; nothing in other conversations. */
 		function MiraHeaderAvatar({ sessionId }) {
@@ -2782,21 +2885,162 @@ window.__ModuleLoader__.load({
 						h("span", { className: "mp4-time" }, r.time)))))));
 		}
 
-		function ProjectTasks({ project, onOpen, activeId }) {
-			// One line per task, as Codex lists its chats: status icon, title, time; the state and summary show on hover and in 任务详情.
-			const row = t => h("button", { key: t.id, type: "button", className: "mp4-row mp4-row-line" + (activeId === t.id ? " mp4-row-on" : ""), title: [t.title, t.experience?.reason || taskPill(t)[0], t.summary].filter(Boolean).join("\n"), onClick: () => onOpen(t.id) },
-				h(StatusIcon, { status: taskStatus(t) }),
-				h("span", { className: "mp4-ell mp4-row-title" }, t.title),
-				h("span", { className: "mp4-time mp4-muted" }, t.updatedAt ? clock(t.updatedAt) : ""));
-			const waiting = project.threads.filter(isWaiting), running = project.threads.filter(isRunning), done = project.threads.filter(t => t.state === "done"), archived = project.threads.filter(t => t.resolved && t.state !== "done");
-			// A running project should not open on seventeen finished rows: finished work folds, active work stays in view.
-			return h(React.Fragment, null,
-				waiting.length ? h(Section, { label: `待处理 ${waiting.length}` }, waiting.map(row)) : null,
-				running.length ? h(Section, { label: `进行中 ${running.length}` }, running.map(row)) : null,
-				(!waiting.length && !running.length && done.length) ? h("p", { className: "mp4-muted mp4-tasklist-quiet" }, "现在没有进行中的任务。") : null,
-				done.length ? h("details", { className: "mp4-setfold mp4-done-fold" }, h("summary", null, h("span", { className: "mp4-setline-k" }, `已完成 ${done.length}`)), h("div", { className: "mp4-done-rows" }, done.map(row))) : null,
-				waiting.length + running.length + done.length + archived.length === 0 ? h("p", { className: "mp4-muted" }, "还没有任务") : null,
+		/** On, but no turn running and none queued: Claude Projects lists these as Idle. Only when the server says so. */
+		const isIdle = t => isRunning(t) && !!t.experience?.execution && !t.experience.execution.active && t.experience.execution.phase !== "queued" && t.status !== "running" && t.status !== "queued";
+		/** A project's tasks by what each needs: 等你处理 (a decision or a failure), 进行中, 空闲, 待验收, 已完成; empty groups left out. */
+		function taskGroups(threads) {
+			const list = threads || [];
+			return [
+				{ key: "yours", label: "等你处理", items: list.filter(t => !t.resolved && (t.state === "blocked" || t.state === "failed")) },
+				{ key: "running", label: "进行中", items: list.filter(t => isRunning(t) && !isIdle(t)) },
+				{ key: "idle", label: "空闲", items: list.filter(isIdle) },
+				{ key: "review", label: "待验收", items: list.filter(t => !t.resolved && t.state === "review_ready") },
+				{ key: "done", label: "已完成", items: list.filter(t => t.state === "done") },
+			].filter(g => g.items.length);
+		}
+		/**
+		 * How far a task's 怎么算完成 list has come, as 3/5, while some of it is still open; nothing when it has no list,
+		 * when all of it is checked, or once the task is done. The project view has the list; the sidebar has [done, total].
+		 */
+		function taskProgress(t) {
+			if (!t || t.state === "done") return "";
+			const [done, total] = Array.isArray(t.checklist) && t.checklist.length ? [t.checklist.filter(c => c.done).length, t.checklist.length] : Array.isArray(t.checks) ? t.checks : [0, 0];
+			return total && done < total ? `${done}/${total}` : "";
+		}
+		/** Where a task stands now, in its own summary's words, for the second line of its row; nothing once it is done. */
+		function taskNow(t) {
+			if (!t || t.state === "done" || t.resolved) return "";
+			const exp = t.experience || {};
+			return String((exp.execution?.active ? exp.execution.label : exp.summary?.progress) || "").split("\n")[0];
+		}
+		function TaskProgress({ thread }) {
+			const text = taskProgress(thread);
+			return text ? h("span", { className: "mp4-row-progress", title: "怎么算完成：已做到 " + text }, text) : null;
+		}
+		/** How long ago, as Claude Projects writes it on a file card: 刚刚, 5分钟, 3小时, 1天, 2周, 3个月. */
+		function shortAgo(at, now = Date.now()) {
+			if (!at) return "";
+			const m = Math.max(0, now - at) / 60e3;
+			return m < 1 ? "刚刚" : m < 60 ? `${Math.floor(m)}分钟` : m < 1440 ? `${Math.floor(m / 60)}小时` : m < 1440 * 14 ? `${Math.floor(m / 1440)}天` : m < 1440 * 60 ? `${Math.floor(m / 10080)}周` : `${Math.floor(m / 43200)}个月`;
+		}
+		/** The newest outputs first, as Claude Projects' strip of recent files. */
+		const recentFiles = (files, n = 3) => [...(files || [])].sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, n);
+		/** The file a task delivered last, from its attachments, as the project lists it now. */
+		function taskOutput(project, t) {
+			const files = project.files || [];
+			for (const a of [...(t.attachments || [])].reverse()) { const f = files.find(x => x.id === a.fileId); if (f) return f; }
+			return null;
+		}
+		/** Every file a task delivered that the project still lists, newest first, each once. */
+		function taskOutputs(project, t) {
+			const files = project.files || [], seen = new Set(), out = [];
+			for (const a of [...(t.attachments || [])].reverse()) { const f = files.find(x => x.id === a.fileId); if (f && !seen.has(f.id)) { seen.add(f.id); out.push(f); } }
+			return out;
+		}
+		/** The task search: the words in the title or the summary, case aside. */
+		const matchTask = (t, q) => { const k = String(q || "").trim().toLowerCase(); return !k || [t.title, t.summary].some(x => String(x || "").toLowerCase().includes(k)); };
+		/** A file counts as 新内容 when it arrived after this browser first showed the project and has not been opened since. */
+		const isNewFile = (f, seen) => !!seen && (f.at || 0) > seen.since && !seen.ids.includes(f.id);
+		function useSeenFiles(projectId) {
+			const key = "seen-files:" + projectId;
+			const [seen, setSeen] = useState(() => { try { const v = JSON.parse(readPref(key) || "null"); if (v && typeof v.since === "number" && Array.isArray(v.ids)) return v; } catch (_) {} const v = { since: Date.now(), ids: [] }; writePref(key, JSON.stringify(v)); return v; });
+			const mark = f => setSeen(old => { if (old.ids.includes(f.id)) return old; const next = { since: old.since, ids: [...old.ids, f.id].slice(-500) }; writePref(key, JSON.stringify(next)); return next; });
+			return [seen, mark];
+		}
+		/** Whether a file has a picture to show: an image, or a text file small enough to read its first lines. */
+		const hasPreview = f => isImagePath(f.path, f.mime) || ((String(f.mime || "").startsWith("text/") || f.mime === "application/json") && f.size <= 512 * 1024);
+		const thumbText = new Map();
+		/** A small picture of a file: an image as itself, a text file's first lines, anything else its kind. */
+		function FileThumb({ project, file }) {
+			const isImage = isImagePath(file.path, file.mime), readable = !isImage && (file.mime.startsWith("text/") || file.mime === "application/json") && file.size <= 512 * 1024;
+			const id = file.id + ":" + file.revision, [text, setText] = useState(() => thumbText.get(id) ?? null);
+			useEffect(() => {
+				if (!readable || thumbText.has(id)) return;
+				let alive = true;
+				fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" }).then(r => r.ok ? r.text() : "").catch(() => "")
+					.then(t => { const head = t.split("\n").filter(l => l.trim()).slice(0, 14).map(l => l.replace(/^#+\s*|[*_`>]/g, "")).join("\n"); thumbText.set(id, head); if (alive) setText(head); });
+				return () => { alive = false; };
+			}, [id]);
+			const ext = (file.path.split(".").at(-1) || "").slice(0, 4).toUpperCase();
+			return h("span", { className: "mp4-thumb", "aria-hidden": true },
+				isImage ? h("img", { src: fileURL(project.id, file.id, file.revision), alt: "", loading: "lazy" })
+					: readable && text ? h("span", { className: "mp4-thumb-text" }, text)
+					: h("span", { className: "mp4-thumb-kind" }, ext || "FILE"));
+		}
+		/** Recent outputs as cards (preview, title, how long ago), then 查看全部, the way Claude Projects opens a project. */
+		const RECENT_MAX = 12;
+		function RecentFiles({ project, sessionId, folded, toggle, seen, markSeen }) {
+			const files = recentFiles(project.files, RECENT_MAX);
+			if (!files.length) return null;
+			const open = f => { markSeen(f); if (!openDocTab(project.id, f) && sessionId) revealTabs(sessionId, ["mira-projects-project-files"]); };
+			const shut = folded.has("outputs");
+			return h("section", { className: "mp4-outs" },
+				h("button", { type: "button", className: "mp4-tgroup-head", "aria-expanded": !shut, onClick: () => toggle("outputs") },
+					"产物", h("span", { className: "mp-sec-chev" + (shut ? "" : " mp-sec-chev-on") }, h(Icon, { name: "chevron", size: 12 }))),
+				shut ? null : h("div", { className: "mp4-recent", role: "list", "aria-label": "最近的产物" },
+					files.map(f => h("button", { key: f.id, type: "button", role: "listitem", className: "mp4-fcard", title: f.path, onClick: () => open(f) },
+						h("span", { className: "mp4-fcard-pic" }, hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 })),
+							isNewFile(f, seen) ? h("span", { className: "mp4-new" }, "新内容") : null),
+						h("span", { className: "mp4-fcard-foot" }, h("span", { className: "mp4-fcard-name mp4-ell" }, f.path.split("/").at(-1)), h("span", { className: "mp4-fcard-time" }, shortAgo(f.at))))),
+					sessionId ? h("button", { type: "button", className: "mp4-fcard mp4-fcard-all", title: `${(project.files || []).length} 个文件`, onClick: () => revealTabs(sessionId, ["mira-projects-project-files"]) }, "查看全部") : null));
+		}
+		/** What a task delivered, under its row: up to five cards; past five, the fifth is dimmed and says how many more. */
+		const OUT_MAX = 5;
+		function TaskOutputs({ project, files, seen, markSeen, onMore }) {
+			if (!files.length) return null;
+			const shown = files.slice(0, OUT_MAX), more = files.length - OUT_MAX + 1;
+			return h("div", { className: "mp4-trow-outs" }, shown.map((f, i) => {
+				const plus = files.length > OUT_MAX && i === OUT_MAX - 1, name = f.path.split("/").at(-1);
+				const open = () => { if (plus) return onMore(); markSeen(f); if (!openDocTab(project.id, f)) onMore(); };
+				return h("button", { key: f.id, type: "button", className: "mp4-trow-out" + (plus ? " mp4-trow-out-more" : ""), title: plus ? `还有 ${more} 个产物` : [name, sizeLabel(f.size), shortAgo(f.at)].filter(Boolean).join(" · "), "aria-label": plus ? `还有 ${more} 个产物` : "打开 " + name, onClick: open },
+					hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 }), h("span", { className: "mp4-ell" }, name)),
+					!plus && isNewFile(f, seen) ? h("span", { className: "mp4-new" }, "新内容") : null,
+					plus ? h("span", { className: "mp4-trow-out-plus" }, `+${more}`) : null);
+			}));
+		}
+		/** Which groups the owner folded, kept per browser; 已完成 starts folded. */
+		function useFolded() {
+			const [folded, setFolded] = useState(() => { try { return new Set(JSON.parse(readPref("folded-groups") || '["done"]')); } catch (_) { return new Set(["done"]); } });
+			const toggle = key => setFolded(old => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); writePref("folded-groups", JSON.stringify([...next])); return next; });
+			return [folded, toggle];
+		}
+		function ProjectTasks({ project, onOpen, activeId, sessionId }) {
+			const snap = useSnapshot(), computers = snap.computers || [], [folded, toggle] = useFolded(), [seen, markSeen] = useSeenFiles(project.id), [q, setQ] = useState("");
+			// A row as Claude Projects draws a thread: status, title, the computer it runs on; where it stands; what it delivered, hung off a thin line.
+			const row = t => {
+				const outs = taskOutputs(project, t), line = taskNow(t) || t.summary || "", pc = t.computer ? computers.find(c => c.id === t.computer) : null;
+				return h("div", { key: t.id, className: "mp4-trow" + (activeId === t.id ? " mp4-trow-on" : "") },
+					h("button", { type: "button", className: "mp4-row mp4-row-line", title: [t.title, t.experience?.reason || taskPill(t)[0], t.summary].filter(Boolean).join("\n"), onClick: () => onOpen(t.id) },
+						h(StatusIcon, { status: isIdle(t) ? "idle" : taskStatus(t) }),
+						h("span", { className: "mp4-row-main" },
+							h("span", { className: "mp4-row-head" }, h("span", { className: "mp4-ell mp4-row-title" }, t.title),
+								t.computer ? h("span", { className: "mp4-row-pc", title: `在「${pc ? pc.name : "你的电脑"}」上做`, "aria-label": `在${pc ? pc.name : "你的电脑"}上做` }, h(Icon, { name: "monitor", size: 14 }), h("i", { className: "mp4-row-pc-dot" })) : null),
+							line ? h("span", { className: "mp4-ell mp4-row-now" }, line) : null),
+						h(TaskProgress, { thread: t }),
+						h("span", { className: "mp4-time mp4-muted" }, t.updatedAt ? shortAgo(t.updatedAt) : "")),
+					h(TaskOutputs, { project, files: outs, seen, markSeen, onMore: () => onOpen(t.id) }));
+			};
+			// Grouped by what each task needs, as Claude Projects groups its threads; each heading folds its group.
+			const all = project.threads.filter(t => matchTask(t, q));
+			const groups = taskGroups(all), archived = all.filter(t => t.resolved && t.state !== "done");
+			return h("div", { className: "mp4-tgroups" },
+				project.threads.length ? h("label", { className: "mp4-tsearch" }, h(Icon, { name: "search", size: 16 }),
+					h("input", { type: "search", value: q, placeholder: "搜索任务", "aria-label": "搜索任务", onChange: e => setQ(e.target.value) })) : null,
+				h(RecentFiles, { project, sessionId, folded, toggle, seen, markSeen }),
+				groups.map(g => h("section", { key: g.key, className: "mp4-tgroup" },
+					h("button", { type: "button", className: "mp4-tgroup-head", "aria-expanded": !folded.has(g.key), onClick: () => toggle(g.key) },
+						`${g.label} · ${g.items.length}`, h("span", { className: "mp-sec-chev" + (folded.has(g.key) ? "" : " mp-sec-chev-on") }, h(Icon, { name: "chevron", size: 12 }))),
+					folded.has(g.key) ? null : g.items.map(row))),
+				groups.length + archived.length === 0 ? (q.trim() ? h("p", { className: "mp4-tsearch-none" }, `没有找到「${q.trim()}」`) : h(TasksEmpty)) : null,
 				archived.length ? h("details", { className: "mp4-fold" }, h("summary", null, `已归档 ${archived.length}`), archived.map(row)) : null);
+		}
+
+		/** No task yet: what this list is and how one gets here, instead of a bare 「还没有任务」. */
+		function TasksEmpty() {
+			return h("div", { className: "mp4-empty" },
+				h("span", { className: "mp4-empty-icon", "aria-hidden": true }, h(Icon, { name: "tasks", size: 16 })),
+				h("p", { className: "mp4-empty-title" }, "还没有任务"),
+				h("p", { className: "mp4-empty-body" }, "在项目对话里说一件要做的事，助理会开成任务，进展和交付都在这里。"));
 		}
 
 		function ProjectMemory({ project }) {
@@ -2813,13 +3057,14 @@ window.__ModuleLoader__.load({
 					h("span", { className: "mp4-mem-text" }, item.text),
 					h("button", { type: "button", className: "mp4-mem-link", disabled: busy, title: "忘掉这条", "aria-label": `忘掉：${item.text}`, onClick: () => forget(section, item, i) }, "忘掉")))) : h("p", { className: "mp4-muted" }, "没有");
 			const repo = project.gitlab ? `GitLab ${project.gitlab.project || project.gitlab.projectPath || ""}，${project.gitlab.targetBranch || project.gitlab.branch || "main"}` : project.repository ? `仓库快照 v${project.repository.revision}，${String(project.repository.commit || "").slice(0, 12)}` : project.cwd || "没有绑定仓库";
-			const now = memory.now || [], decisions = memory.decisions || [], openLoops = memory.openLoops || [], facts = memory.facts || [];
-			const empty = !now.length && !decisions.length && !openLoops.length && !facts.length;
+			const now = memory.now || [], decisions = memory.decisions || [], openLoops = memory.openLoops || [], facts = memory.facts || [], notes = project.memoryNotes || [];
+			const empty = !now.length && !decisions.length && !openLoops.length && !facts.length && !notes.length;
 			return h(React.Fragment, null,
 				empty ? h("p", { className: "mp4-muted mp4-note" }, "记忆助理还没记下什么。项目里有了进展、决定、没收尾的事，它会记在这里。") : null,
 				now.length ? h(Section, { label: `现在在忙什么 ${now.length}` }, list(now, "now")) : null,
 				decisions.length ? h(Section, { label: `做过的决定 ${decisions.length}` }, list(decisions, "decisions")) : null,
 				openLoops.length ? h(Section, { label: `没收尾 ${openLoops.length}` }, list(openLoops, "openLoops")) : null,
+				notes.length ? h(Section, { label: `项目笔记 ${notes.length}` }, notes.map(n => h("div", { key: n.subject, className: "mp4-li", title: `${n.by || ""} 第 ${n.version} 版` }, h("b", null, n.subject), "：", n.text))) : null,
 				facts.length ? h("details", { className: "mp4-fold" }, h("summary", null, `长期事实 ${facts.length}`), list(facts, "facts")) : null,
 				h("details", { className: "mp4-fold" }, h("summary", null, "项目说明和仓库"), h("section", { className: "mp4-grid mp4-fold-body" }, h("span", { className: "mp4-k" }, "说明"), h("span", null, project.instructions || "还没写项目说明"), h("span", { className: "mp4-k" }, "仓库"), h("span", { className: "mp4-mono" }, repo))),
 				error ? h("p", { className: "mp4-err", role: "alert" }, error) : null);
@@ -2884,7 +3129,24 @@ window.__ModuleLoader__.load({
 						delivered && checks.length ? h("div", { className: "mp4-setfold-checks" }, h("h4", null, `怎么算完成 ${done}/${checks.length}`), h("div", { className: "mp4-checks" }, checkRows)) : null,
 						(thread.inputs || []).length ? h(TaskInputs, { paths: thread.inputs }) : null)),
 				h("details", { className: "mp4-setfold" }, h("summary", null, h("span", { className: "mp4-setline-k" }, "执行"), h("span", { className: "mp4-setline-v" }, "模型与接手")), h("div", { className: "mp4-setfold-body" }, h(TaskRunner, { project, thread }))),
-				thread.note ? h("details", { className: "mp4-fold" }, h("summary", null, "交代给执行者的要求"), h("p", { className: "mp4-says mp4-fold-body" }, thread.note)) : null);
+				thread.note ? h("details", { className: "mp4-fold" }, h("summary", null, "交代给执行者的要求"), h("p", { className: "mp4-says mp4-fold-body" }, thread.note)) : null,
+				h(TaskManage, { project, thread }));
+		}
+
+		/** The owner's own handles on a task, as Claude Projects keeps them on a thread: rename, archive, reopen. */
+		function TaskManage({ project, thread }) {
+			const [naming, setNaming] = useState(false), [name, setName] = useState(thread.title), [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			const run = async body => { setBusy(true); setError(null); try { await act("updateThread", { projectId: project.id, threadId: thread.id, ...body }); setNaming(false); } catch (e) { setError(e.message); } finally { setBusy(false); } };
+			return h("div", { className: "mp4-task-manage" },
+				naming ? h("form", { className: "mp4-task-rename", onSubmit: e => { e.preventDefault(); if (name.trim() && name.trim() !== thread.title) run({ title: name.trim() }); else setNaming(false); } },
+					h("input", { className: "mp4-input", value: name, maxLength: 80, autoFocus: true, "aria-label": "任务名", disabled: busy, onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Escape") setNaming(false); } }),
+					h("button", { type: "submit", className: "mp4-sug mp4-sug-strong", disabled: busy || !name.trim() }, "保存"),
+					h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => setNaming(false) }, "取消"))
+					: h("span", { className: "mp4-task-manage-acts" },
+						h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => { setName(thread.title); setNaming(true); } }, "改名"),
+						thread.resolved && thread.state !== "done" ? h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: false }) }, "重新打开")
+							: thread.resolved ? null : h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: true }) }, "归档")),
+				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
 		}
 
 		/** What a state change means to the owner, by the state it moved to (the server's line names the mechanics). */
@@ -3195,10 +3457,13 @@ window.__ModuleLoader__.load({
 		 * A change applies from the task's next round; a round that is running finishes with the executor it started with.
 		 */
 		function TaskRunner({ project, thread }) {
-			const runtimes = useSnapshot().runtimes || {}, catalog = useModelCatalog();
+			const snap = useSnapshot(), runtimes = snap.runtimes || {}, menus = snap.runnerModelMenus || {}, catalog = useModelCatalog();
 			const [busy, setBusy] = useState(false), [error, setError] = useState(null);
 			// The task's next round goes to its own switch, else the runner its member is bound to.
 			const next = outsideRunner(project, thread) || "dsh", bound = thread.runtime ? thread.runtime.provider : null, name = id => EXECUTOR_NAMES[id] || id;
+			// Where it runs: one of the owner's own computers, or this machine. On a computer only what that computer has can be picked.
+			const computers = snap.computers || [], place = thread.computer || null, pc = place ? computers.find(c => c.id === place) : null, host = snap.hostName || "总台";
+			const here = id => id === "dsh" ? true : place ? Boolean(pc && pc.executors[id]) : Boolean(runtimes[id]);
 			const closed = thread.state === "done" || thread.resolved, running = thread.status === "running", held = thread.held;
 			const call = async (op, body) => {
 				setBusy(true); setError(null);
@@ -3211,12 +3476,13 @@ window.__ModuleLoader__.load({
 			const find = sel => sel ? groups.find(g => g.id === sel.provider)?.models.find(m => m.id === sel.model) : null;
 			const modelLabel = sel => sel ? (find(sel)?.name || modelName(sel)) : "默认模型";
 			const fallback = thread.sessionId ? "沿用会话原来的模型" : `默认模型${catalog && catalog.default ? `（${modelLabel(catalog.default)}）` : ""}`;
-			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) + effortTag(groups, current) : "");
+			const pickedFor = id => (thread.runnerModels || {})[place ? `${id}@${place}` : id] || "";
+			const menuOf = id => place ? (pc && pc.executors[id] && pc.executors[id].models ? { default: null, choices: pc.executors[id].models.map(m => ({ id: m, name: m })) } : null) : menus[id];
+			const runnerModelName = id => { const m = menuOf(id), v = m ? pickedFor(id) || m.default : ""; return v ? ((m.choices || []).find(c => c.id === v) || {}).name || v : ""; };
+			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) + effortTag(groups, current) : (bound || next) !== "dsh" && runnerModelName(bound || next) ? " " + runnerModelName(bound || next) : "") + (pc ? `，在「${pc.name}」上` : "");
 			if (closed) return h(Section, { label: "执行" }, h("p", { className: "mp4-muted" }, `由 ${used} 执行，任务已结束`), thread.handoff ? h("p", { className: "mp4-muted mp4-note" }, handoffNote(thread.handoff)) : null);
 			const key = sel => modelKey(sel);
 			const efforts = modelEfforts(groups, current), effort = current && current.reasoningEffort ? current.reasoningEffort : "";
-			// A removed model cannot be sent back for validation; require a new pick before an effort can be changed.
-			// An empty catalog (every provider failed) is unknown, not evidence that the current model is gone.
 			const catalogKnown = Boolean(catalog?.groups?.length);
 			const stale = Boolean(current && catalogKnown && !find(current));
 			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalogKnown, "aria-label": "模型", onChange: e => {
@@ -3224,7 +3490,7 @@ window.__ModuleLoader__.load({
 				return picked ? call("setTaskModel", { ...JSON.parse(picked), reasoningEffort: null }) : call("setTaskModel", { model: "default" });
 			} },
 				current ? (thread.modelSelection ? h("option", { key: "follow", value: "" }, "跟随执行者") : null) : h("option", { value: "" }, catalog ? fallback : "正在读取模型…"),
-				current && !find(current) ? h("option", { value: key(current) }, modelLabel(current)) : null,
+				current && !find(current) ? h("option", { key: key(current), value: key(current) }, modelLabel(current)) : null,
 				groups.map(g => h("optgroup", { key: g.id, label: g.name || g.id }, g.models.map(m => h("option", { key: m.id, value: key({ provider: g.id, model: m.id }) }, m.name || m.id)))));
 			const effortControl = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || !catalogKnown || !current || stale || (!efforts.length && !effort), "aria-label": "思考强度", onChange: e => call("setTaskModel", { provider: current.provider, model: current.model, reasoningEffort: e.target.value || null }) },
 				!current ? h("option", { value: "" }, "先选模型") : stale ? h("option", { value: effort }, "先重新选择模型") : [
@@ -3232,17 +3498,27 @@ window.__ModuleLoader__.load({
 					effort && !efforts.some(x => x.id === effort) ? h("option", { key: "stale", value: effort }, `${effort}（已不在列表）`) : null,
 					efforts.map(x => h("option", { key: x.id, value: x.id }, x.name || x.id))
 				]);
+			const menu = next !== "dsh" ? menuOf(next) : null;
+			const outsideModels = !menu || !(menu.choices || []).length ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: pickedFor(next), disabled: busy, "aria-label": "模型", onChange: e => call("setTaskRunnerModel", { runner: next, model: e.target.value || "default" }) },
+				h("option", { value: "" }, menu.default ? `默认（${(menu.choices.find(c => c.id === menu.default) || {}).name || menu.default}）` : "默认模型"),
+				pickedFor(next) && !menu.choices.some(c => c.id === pickedFor(next)) ? h("option", { value: pickedFor(next) }, pickedFor(next)) : null,
+				menu.choices.map(c => h("option", { key: c.id, value: c.id }, c.name || c.id)));
+			const wait = thread.computerWait, waitText = wait ? (wait.why === "removed" ? "在等一台已移除的电脑，换一台" : wait.why === "paused" ? `等「${wait.name}」恢复接活` : `等「${wait.name}」连上`) : null;
 			const status = held ? `你接手中，${clock(held.at)} 起${running ? "，它这一轮跑完就停" : ""}`
+				: waitText ? waitText
 				: bound && bound !== next ? `下一轮起换成 ${name(next)}${running ? `，${name(bound)} 这一轮先做完` : ""}`
 				: running ? "正在执行" : "自动执行";
 			const hint = !held ? null
 				: next !== "dsh" || isOutside(thread) ? "想自己在终端里接着同一个会话做，用下面「接着做」里的命令。做完点交还，执行者会被告知这段时间变了什么。"
 				: "可以直接在这个任务的对话里说话，也可以自己改工作区。做完点交还，执行者会被告知这段时间变了什么。";
 			const row = (key, name, control) => h("div", { key, className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, name), control);
+			const anywhere = computers.length || place;
 			return h(CardGroup, { label: "执行" },
+				anywhere ? row("place", "在哪跑", h("select", { className: "mp4-agent-select mp4-setline-select", value: place || "", disabled: busy, "aria-label": "在哪跑", onChange: e => call("setTaskComputer", { computerId: e.target.value || null }) },
+					h("option", { value: "" }, host), computers.map(c => h("option", { key: c.id, value: c.id }, c.name + (c.online ? (c.paused ? "（已暂停）" : "") : "（没连上）"))), place && !pc ? h("option", { value: place }, "已移除的电脑") : null)) : null,
 				row("harness", "执行方式", h("select", { className: "mp4-agent-select mp4-setline-select", value: next, disabled: busy, "aria-label": "用什么执行", onChange: e => call("setTaskRunner", { provider: e.target.value }) },
-					Object.keys(EXECUTOR_NAMES).map(id => h("option", { key: id, value: id, disabled: id !== "dsh" && !runtimes[id] && next !== id }, EXECUTOR_NAMES[id] + (id === "dsh" || runtimes[id] ? "" : "（这台机器没装）"))))),
-				models ? row("model", "模型", models) : null,
+					Object.keys(EXECUTOR_NAMES).filter(id => place ? here(id) || id === next || id === "codex" || id === "claude" : listedRunner(id, runtimes, next)).map(id => h("option", { key: id, value: id, disabled: !here(id) && next !== id }, EXECUTOR_NAMES[id] + (here(id) ? "" : place ? "（那台电脑没装）" : "（这台机器没装）"))))),
+				models ? row("model", "模型", models) : outsideModels ? row("model", "模型", outsideModels) : null,
 				effortControl ? row("effort", "思考强度", effortControl) : null,
 				stale && next === "dsh" ? h("p", { className: "mp4-muted mp4-note" }, "当前模型已不在 DSH 的列表里；请先重新选择模型" + (thread.modelSelection ? "，或选「跟随执行者」" : "；改执行者的模型或一键统一会在下一次运行生效") + "。") : null,
 				thread.sessionId && next === "dsh" ? h("p", { className: "mp4-muted mp4-note" }, "上下文很长的会话切模型时，DSH 会先用上一次真正回答的模型压缩；那个服务商已删除时切换会失败。先新开一个任务，或把旧服务商加回来。") : null,
@@ -3295,7 +3571,7 @@ window.__ModuleLoader__.load({
 						? h("div", { className: "mp4-follow-acts" }, h("button", { type: "button", className: "mp4-sug", disabled: busy, onClick: fetchTake }, take ? "重新生成命令" : "在终端接着做"))
 						: h("p", { className: "mp4-muted mp4-note" }, `${name} 跑完第一轮后，这里会给出接着同一个会话做的命令。`),
 					take ? h("div", { className: "mp4-merge" }, h("code", { className: "mp4-mono" }, take.command), h("button", { type: "button", className: "mp4-link-btn", onClick: ev => copyCode(ev, take.command, said) }, copied || "复制")) : null,
-					take ? h("p", { className: "mp4-muted mp4-note" }, take.busy ? `${name} 这会儿正在跑这个任务。等它这一轮结束再接手，免得两边同时改。` : "粘到 DSH 这台机器的终端里运行（DSH 的「新建终端」就行）。任务卡、收件箱这些项目工具都带着。") : null,
+					take ? h("p", { className: "mp4-muted mp4-note" }, take.busy ? `${name} 这会儿正在跑这个任务。等它这一轮结束再接手，免得两边同时改。` : take.computer ? `粘到「${take.computer}」的${/^Set-Location/.test(take.command) ? " PowerShell" : "终端"}里运行。` : "粘到 DSH 这台机器的终端里运行（DSH 的「新建终端」就行）。任务卡、收件箱这些项目工具都带着。") : null,
 					error ? h("p", { className: "mp4-err" }, error) : null),
 				h(Section, { label: "对话" },
 					h("div", { className: "mp4-filepane mp4-thread" },
@@ -3615,7 +3891,7 @@ window.__ModuleLoader__.load({
 		function suggestionsFor(waiting, said) {
 			// A task with two open decisions gives the same line twice; each line is offered once.
 			return [...new Set([
-				...waiting.filter(x => x.decision).map(x => `「${x.title}」按推荐的回复`),
+				...waiting.filter(x => x.decision && Number.isInteger(x.decision.recommended)).map(x => `「${x.title}」按推荐的回复`),
 				...waiting.filter(x => x.kind === "review").map(x => `帮我把「${x.title}」验收了`),
 				"今天做了什么",
 			])].filter(s => !said.has(s)).slice(0, 4);
@@ -3764,6 +4040,7 @@ window.__ModuleLoader__.load({
 					h("button", { type: "button", className: "mp4-row" + (quiet ? " mp4-muted" : ""), title: `${t.title}，${state}`, onClick: () => openTask(p.id, t) },
 						h(StatusIcon, { status: taskStatus(t), size: 16 }), h("span", { className: "mp4-ell mp4-tree-title" }, t.title),
 						label ? h("span", { className: "mp4-muted mp4-tree-meta" }, label) : null,
+						h(TaskProgress, { thread: t }),
 						h("span", { className: "mp4-muted mp4-tree-meta mp4-tree-when" }, ago(t.updatedAt))),
 					canArchive ? h("button", { type: "button", className: "mp4-link-btn mp4-tree-archive", title: "从列表里收起。记录还在，项目的「已归档」里能找回", disabled: busy, onClick: () => archive(p, [t]) }, "归档") : null);
 			};
@@ -3880,6 +4157,7 @@ window.__ModuleLoader__.load({
 		 * into the composer. Status names live in tooltips. Lanes sit side by side when the panel is wide and stack when narrow.
 		 */
 		function MiraInbox({ today, waiting, nav, openTaskBy }) {
+			const [read, markRead] = useReadNotes();
 			const [error, setError] = useState(null), [whole, setWhole] = useState({}), [showDone, setShowDone] = useState(false);
 			const draft = (from, text) => setError(draftInto(from, text) ? null : "先打开个人助理的对话，再点这里");
 			const say = kanbanLine({ dream: today.dream, now: Date.now(), hidden: kanbanHidden });
@@ -3929,7 +4207,7 @@ window.__ModuleLoader__.load({
 			const news = notes.map(note), shownNews = whole.news ? news : news.slice(0, 8);
 			const shownGroups = whole.progress ? groups : groups.slice(0, 4);
 			if (today.board) return h(React.Fragment, null,
-				h(MiraBoard, { board: today.board, known, notes, noteRow: n => noteRow(n, sourceIcon, run, react, draft), whole, setWhole, diary, openTaskBy }),
+				h(MiraBoard, { board: today.board, known, notes, noteRow: n => noteRow(n, sourceIcon, run, react, draft, !read.has(n.key), () => markRead(n.key)), whole, setWhole, diary, openTaskBy }),
 				error ? h("p", { className: "mp4-err" }, error) : null);
 			const blocks = [
 				groups.length || doneCount ? h("section", { key: "progress", className: "mp4-kb-lane mp4-kb-lane-progress" }, head("项目进展", [doneTool]),
@@ -3981,19 +4259,25 @@ window.__ModuleLoader__.load({
 			return sections.length ? h("div", { className: "mp4-bd" }, sections) : h("p", { className: "mp4-ib-empty" }, "现在没有要你处理的事。");
 		}
 		/** One piece of news or suggestion as a list row: where it came from, what it is, one line more, when; × sets it aside. */
-		function noteRow(n, sourceIcon, run, react, draft) {
+		/** Which notes the owner has opened or set aside, kept per browser: the rest show as unread. */
+		function useReadNotes() {
+			const [read, setRead] = useState(() => { try { return new Set(JSON.parse(readPref("read-notes") || "[]")); } catch (_) { return new Set(); } });
+			const mark = key => setRead(old => { if (old.has(key)) return old; const next = new Set([...old, key].slice(-500)); writePref("read-notes", JSON.stringify([...next])); return next; });
+			return [read, mark];
+		}
+		function noteRow(n, sourceIcon, run, react, draft, unread = false, markRead = () => {}) {
 			const reply = noteAsks(n)[0][1];
 			const dismiss = n.from === "followup" ? ["不用回", () => run(() => act("followupDismiss", { conversation: n.f.conversation, through: n.f.through }))]
 				: n.from === "card" ? ["不用了", () => run(() => act("cardAction", { projectId: "hub", cardId: n.card.id, actionId: "dismiss" }))]
 				: ["不感兴趣", () => react(n.pick, "not_interested")];
 			const after = n.from === "pick" ? () => react(n.pick, n.lane === "do" ? "started" : n.lane === "read" ? "opened" : "noted") : null;
-			const open = from => { draft(from, reply); if (after) after(); };
-			return h("div", { key: n.key, className: "mp4-bd-msg", role: "button", tabIndex: 0, title: `填进输入框：${reply}`,
+			const open = from => { markRead(); draft(from, reply); if (after) after(); };
+			return h("div", { key: n.key, className: "mp4-bd-msg" + (unread ? " mp4-bd-unread" : ""), role: "button", tabIndex: 0, title: `填进输入框：${reply}`, "aria-label": (unread ? "未读：" : "") + n.title,
 				onClick: e => open(e.currentTarget), onKeyDown: e => { if (e.key === "Enter" && e.target === e.currentTarget) open(e.currentTarget); } },
 				h("span", { className: "mp4-bd-msg-ic" }, sourceIcon(n, 16)),
 				h("span", { className: "mp4-bd-msg-b" }, h("b", null, n.title), n.text ? h("span", null, n.from === "followup" ? `「${n.text}」` : n.text) : null),
 				h("time", null, n.at ? ago(n.at) : ""),
-				h("button", { type: "button", className: "mp4-kb-x", title: dismiss[0], "aria-label": dismiss[0], onClick: e => { e.stopPropagation(); dismiss[1](); } }, h(Icon, { name: "close", size: 12 })));
+				h("button", { type: "button", className: "mp4-kb-x", title: dismiss[0], "aria-label": dismiss[0], onClick: e => { e.stopPropagation(); markRead(); dismiss[1](); } }, h(Icon, { name: "close", size: 12 })));
 		}
 
 		// ---------------------------------------------------------------- 技能自迭代: an executor's 做事说明 and its versions
@@ -4204,11 +4488,101 @@ window.__ModuleLoader__.load({
 				error ? h("p", { className: "mp4-err" }, error) : null);
 		}
 
+		// ---------------------------------------------------------------- the owner's own computers (computers.js)
+		const COMPUTER_LEVEL_NAMES = [["folder", "只在文件夹里改"], ["full", "不限制"]];
+		const COMPUTER_AGENT_NAMES = { codex: "Codex", claude: "Claude Code" };
+		const computerState = c => !c.online ? (c.seenAt ? `没连上，上次 ${dayLabel(c.seenAt)} ${clock(c.seenAt)}` : "没连上") : c.paused ? "已暂停" : "在线";
+		/** One computer: what it is doing, what it allows. Whatever gives more is confirmed at that computer, not here. */
+		function ComputerCard({ c, projects }) {
+			const [busy, setBusy] = useState(false), [error, setError] = useState(null), [name, setName] = useState(null), [removing, setRemoving] = useState(false);
+			const call = async (op, body = {}) => {
+				setBusy(true); setError(null);
+				try { await act(op, { computerId: c.id, ...body }); return true; }
+				catch (e) { setError(String(e?.message || e)); return false; }
+				finally { setBusy(false); }
+			};
+			const ask = (op, folderId) => call("computerAsk", { what: { op, ...(folderId ? { folderId } : {}) } });
+			const line = (key, label, value, small) => h("div", { key, className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, label, small ? h("small", null, small) : null), h("span", { className: "mp4-setline-v mp4-pc-v" }, value));
+			const seg = (label, options, current, pick) => h("span", { className: "mp4-seg", role: "radiogroup", "aria-label": label }, options.map(([id, text]) => h("button", { key: String(id), type: "button", role: "radio", "aria-checked": current === id, className: current === id ? "mp4-seg-on" : "", disabled: busy || !c.online || Boolean(c.asking), onClick: () => current === id || pick(id) }, text)));
+			const seg2 = (label, options, current, pick) => h("span", { className: "mp4-seg", role: "radiogroup", "aria-label": label }, options.map(([id, text]) => h("button", { key: String(id), type: "button", role: "radio", "aria-checked": current === id, className: current === id ? "mp4-seg-on" : "", disabled: busy, onClick: () => current === id || pick(id) }, text)));
+			const link = (text, onClick, extra = {}) => h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick, ...extra }, text);
+			const agents = Object.entries(c.executors).map(([id, a]) => `${COMPUTER_AGENT_NAMES[id] || id}${a.version ? " " + a.version : ""}`);
+			const doing = c.runs.map(r => { const p = projects.find(x => x.id === r.projectId), t = p && (p.threads || []).find(x => x.id === r.threadId); return t ? t.title : null; }).filter(Boolean);
+			const waiting = { add_folder: "在那台电脑上选文件夹", level_full: "在那台电脑上点同意", screen_on: "在那台电脑上点同意", chats_on: "在那台电脑上点同意", update: "在那台电脑上点更新" }[c.asking];
+			return h("div", { className: "mp4-setgroup mp4-pc" },
+				h("div", { className: "mp4-setlist" },
+					h("div", { className: "mp4-setline" },
+						name === null ? h("span", { className: "mp4-setline-k" }, h("span", null, h("i", { className: "mp4-pc-dot" + (c.online && !c.paused ? " mp4-pc-on" : ""), "aria-hidden": true }), c.name), h("small", null, [computerState(c), c.here ? "你正在用" : null, c.system].filter(Boolean).join("，")))
+							: h("form", { className: "mp4-setline-k", onSubmit: async e => { e.preventDefault(); if (await call("computerRename", { name })) setName(null); } }, h("input", { className: "mp4-pc-name", value: name, maxLength: 40, autoFocus: true, "aria-label": "电脑名", onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Escape") setName(null); } })),
+						h("span", { className: "mp4-setline-v mp4-pc-v" },
+							removing ? h(React.Fragment, null, link("确认移除", () => call("computerRemove"), { className: "mp4-mem-link mp4-danger" }), link("取消", () => setRemoving(false)))
+								: h(React.Fragment, null, name === null ? link("改名", () => setName(c.name)) : null, c.pausedThere ? null : link(c.paused ? "恢复" : "暂停", () => call("computerPause", { paused: !c.paused })), link("移除", () => setRemoving(true))))),
+					doing.length ? line("doing", "正在做", doing.join("、")) : null,
+					c.pausedThere ? line("there", "在那台电脑上暂停了", "到那台电脑上恢复") : null,
+					c.level ? line("level", "派到这里的任务", seg("权限", COMPUTER_LEVEL_NAMES, c.level, id => ask(id === "full" ? "level_full" : "level_folder")), c.level === "full" ? "能跑任何命令、读写任何文件" : c.commands ? "只能写项目文件夹，命令也不能联网" : "只能读写项目文件夹，不能跑命令") : null,
+					c.level ? line("screen", "看屏幕和操作", seg("看屏幕和操作", [[false, "关"], [true, "开"]], c.screen, on => ask(on ? "screen_on" : "screen_off"))) : null,
+					c.level ? line("chats", "AI 对话记录给其他电脑看", seg("AI 对话记录给其他电脑看", [[false, "关"], [true, "开"]], c.chats, on => ask(on ? "chats_on" : "chats_off")), c.chats ? "Claude Code、Codex 的对话和笔记，只能看，像密钥的字打码" : null) : null,
+					line("look", "它上面的 AI 能看其他电脑和项目", seg2("它上面的 AI 能看其他电脑和项目", [[false, "关"], [true, "开"]], c.look, look => call("computerLook", { look })), c.look ? "你在那台电脑上用的 AI，只能看，密钥和隐藏文件除外" : null),
+					line("open", "给哪些项目用", seg2("给哪些项目用", [[true, "所有项目"], [false, "选中的项目"]], c.open, open => call("computerOpen", { open }))),
+					h("div", { key: "folders", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "放行的文件夹", c.folders.length ? null : h("small", null, "没放行时，任务在它自己的文件夹里做")), h("span", { className: "mp4-setline-v mp4-pc-v" }, link("添加", () => ask("add_folder"), { disabled: busy || !c.online || Boolean(c.asking) }))),
+					c.folders.map(f => h("div", { key: f.id, className: "mp4-setline" }, h("span", { className: "mp4-setline-k mp4-setline-plain mp4-ell", title: f.path }, f.label, h("small", null, f.whole ? "只能看，密钥和隐藏文件除外" : f.write ? "可以改" : "只能看")), h("span", { className: "mp4-setline-v mp4-pc-v" }, link("移除", () => ask("remove_folder", f.id), { disabled: busy || !c.online || Boolean(c.asking) })))),
+					agents.length || c.level ? line("agents", "执行者", ["DSH", ...agents].join("、")) : null),
+				waiting ? h("p", { className: "mp4-muted mp4-note" }, waiting) : null,
+				c.answered && c.answered.error ? h("p", { className: "mp4-err" }, c.answered.error) : c.answered && !c.answered.done && !c.asking ? h("p", { className: "mp4-muted mp4-note" }, "那台电脑上没有同意") : null,
+				c.outdated && c.online ? h("p", { className: "mp4-muted mp4-note" }, c.update ? ["有新版本 ", h("button", { key: "go", type: "button", className: "mp4-mem-link", disabled: busy || Boolean(c.asking), onClick: () => ask("update") }, "更新")] : "有新版本：在那台电脑上用「添加电脑」的命令重装一次就会更新") : null,
+				error ? h("p", { className: "mp4-err" }, error) : null);
+		}
+		/** 助理设置 → 电脑. */
+		function ComputersSetup() {
+			const snap = useSnapshot(), list = snap.computers || [], joins = snap.joins || [], commands = snap.joinCommands;
+			const [adding, setAdding] = useState(false), [kind, setKind] = useState(/Win/i.test(navigator.userAgent) ? "windows" : "mac"), [before, setBefore] = useState([]), [busy, setBusy] = useState(false), [error, setError] = useState(null), [copied, setCopied] = useState("");
+			const fresh = adding ? list.find(c => !before.includes(c.id)) : null;
+			const start = () => { setError(commands ? null : "还没有配置电脑从哪里连进来（computersUrl）"); setBefore(list.map(c => c.id)); setAdding(Boolean(commands)); };
+			const answer = async (joinId, yes, look) => {
+				setBusy(true); setError(null);
+				try { await act("computerJoin", { joinId, yes, look }); }
+				catch (e) { setError(String(e?.message || e)); }
+				finally { setBusy(false); }
+			};
+			const said = label => { setCopied(label); setTimeout(() => setCopied(""), 2000); };
+			return h("div", { className: "mp4-setgroup" },
+				joins.map(j => h("div", { key: j.id, className: "mp4-join" },
+					h("div", { className: "mp4-join-who" }, h("b", null, `「${j.name}」想接进来`), h("small", null, j.system || j.kind)),
+					h("div", { className: "mp4-join-digits" }, h("span", null, "核对那台电脑上的四个数字"), h("strong", null, j.digits)),
+					h("div", { className: "mp4-join-acts" },
+						h("button", { type: "button", className: "mp4-sug", disabled: busy, onClick: () => answer(j.id, true, true) }, "同意，它的 AI 能看其他电脑和项目"),
+						h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => answer(j.id, true, false) }, "只接入"),
+						h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => answer(j.id, false) }, "不同意")))),
+				list.map(c => h(ComputerCard, { key: c.id, c, projects: snap.projects || [] })),
+				adding && !fresh ? h("div", { className: "mp4-setgroup" },
+					h("span", { className: "mp4-seg", role: "radiogroup", "aria-label": "系统", style: { alignSelf: "flex-start" } }, [["mac", "Mac"], ["windows", "Windows"]].map(([id, label]) => h("button", { key: id, type: "button", role: "radio", "aria-checked": kind === id, className: kind === id ? "mp4-seg-on" : "", onClick: () => setKind(id) }, label))),
+					h("p", { className: "mp4-muted" }, kind === "mac" ? "在那台 Mac 的「终端」里粘贴，回车：" : "在那台 Windows 的 PowerShell 里粘贴，回车："),
+					h("div", { className: "mp4-merge" }, h("code", { className: "mp4-mono" }, commands[kind]), h("button", { type: "button", className: "mp4-link-btn", onClick: ev => copyCode(ev, commands[kind], said) }, copied || "复制")),
+					h("p", { className: "mp4-muted mp4-note" }, "跑完以后，这里会出现那台电脑，点「同意」就接上。")) : null,
+				fresh ? h("p", { className: "mp4-muted" }, `已接上「${fresh.name}」。`) : null,
+				h("div", { className: "mp4-follow-acts" }, adding && !fresh ? null : h("button", { type: "button", className: "mp4-sug", disabled: busy, onClick: start }, "添加电脑")),
+				error ? h("p", { className: "mp4-err" }, error) : null);
+		}
+		/** Project settings: which of the owner's computers this project may use, in which folder, and where its new tasks run. */
+		function ProjectComputers({ project }) {
+			const snap = useSnapshot(), list = snap.computers || [], used = project.computers || {}, host = snap.hostName || "总台";
+			const [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			if (!list.length) return null;
+			const call = async (op, body) => { setBusy(true); setError(null); try { await act(op, { projectId: project.id, ...body }); } catch (e) { setError(String(e?.message || e)); } finally { setBusy(false); } };
+			return h("fieldset", { className: "mp-member-settings" }, h("legend", null, "电脑"),
+				h("label", null, "新任务在哪跑", h("select", { value: project.defaultComputer || "", disabled: busy, "aria-label": "新任务在哪跑", onChange: e => call("setProjectDefaultComputer", { computerId: e.target.value || null }) },
+					h("option", { value: "" }, host), list.map(c => h("option", { key: c.id, value: c.id }, c.name)))),
+				list.map(c => { const mine = used[c.id] || (c.open ? { folderId: null } : null), value = !mine ? "" : mine.folderId || "own"; return h("label", { key: c.id }, c.name, h("select", { value, disabled: busy, "aria-label": `${c.name} 上的文件夹`, onChange: e => call("setProjectComputer", e.target.value === "" ? { computerId: c.id, use: false } : { computerId: c.id, use: true, folderId: e.target.value === "own" ? null : e.target.value }) },
+					c.open ? null : h("option", { value: "" }, "不用"), h("option", { value: "own" }, "项目自己的文件夹"), c.folders.map(f => h("option", { key: f.id, value: f.id }, f.label + (f.write ? "" : "（只能看）"))),
+					mine && mine.folderId && !c.folders.some(f => f.id === mine.folderId) ? h("option", { value: mine.folderId }, "已不再放行的文件夹") : null)); }),
+				error ? h("p", { className: "mp-error" }, error) : null);
+		}
+
 		const retentionDays = days => days ? `保留 ${days} 天` : "长期保留";
 		const retentionLine = policy => !policy ? "" : policy.rawDays === policy.summaryDays ? `原文和活动摘要${retentionDays(policy.rawDays)}` : `原文${retentionDays(policy.rawDays)}，活动摘要${retentionDays(policy.summaryDays)}`;
 		/** Mira's settings and sources, reachable from her Session: device activity, mail and Feishu, retention, today's board. */
 		function MiraMore({ snap }) {
-			const [dialog, setDialog] = useState(null), [sourceRef, setSourceRef] = useState(null), today = useToday(), attention = today.attention, skills = (today.dream && today.dream.skills) || [];
+			const [dialog, setDialog] = useState(null), [sourceRef, setSourceRef] = useState(null), today = useToday(), all = useSnapshot(), attention = today.attention, skills = (today.dream && today.dream.skills) || [];
 			const openSource = ref => { setDialog(null); setSourceRef(ref); };
 			const row = (label, desc, onClick, icon = "chevron") => h("button", { key: label, type: "button", className: "mp4-setrow", onClick },
 				h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, label), desc ? h("span", { className: "mp4-setrow-desc" }, desc) : null), h(Icon, { name: icon, size: 14 }));
@@ -4227,7 +4601,7 @@ window.__ModuleLoader__.load({
 					: h(React.Fragment, null,
 						h("div", { className: "mp4-page-head" }, h("h3", { className: "mp4-tab-title" }, "助理设置"), h(SettingsNav, { items: sections, label: "助理设置分区" })),
 						group("mira-set-assistant", "助理", [
-							row("形象与快捷键", snap.look ? `${snap.look.name}，${hotkeyLabel(snap.look.hotkey)}${snap.look.hotkey ? " 呼出" : ""}` : "捏一个你的助理", () => openStudio()),
+							row(SHOW_AVATAR ? "形象与快捷键" : "名字、性格与快捷键", snap.look ? `${snap.look.name}，${hotkeyLabel(snap.look.hotkey)}${snap.look.hotkey ? " 呼出" : ""}` : "设置你的助理", () => openStudio()),
 							row("记忆", "关于你和工作的记录", () => openTab("mira-projects-mira-memory")),
 							row("助理与模型", "每个助理什么时候醒、读到什么、用什么模型", () => openTab("mira-projects-mira-agents")),
 							row("我的技能", skills.some(s => s.proposal) ? `${skills.filter(s => s.proposal).length} 份做事说明的修改等你看` : `${skills.length} 个执行者的做事说明，会从你的反馈里改进`, () => setDialog(dialog === "skills" ? null : "skills")),
@@ -4237,6 +4611,8 @@ window.__ModuleLoader__.load({
 							row("邮件与飞书来源", "个人助理能读的外部资料", () => setDialog("connectors")),
 							row("飞书实时读取", "读取飞书消息和文档，只读", () => setDialog(dialog === "feishuLive" ? null : "feishuLive")),
 							dialog === "feishuLive" ? h("div", { className: "mp4-setup" }, h(FeishuLiveSetup, null), h(AskMira, { text: "帮我设置飞书实时读取：" })) : null,
+							Array.isArray(snap.computers) ? row("电脑", (snap.joins || []).length ? `「${snap.joins[0].name}」想接进来，等你同意` : snap.computers.length ? snap.computers.map(c => `${c.name} ${computerState(c)}`).join("，") : "让任务在你自己的电脑上做", () => setDialog(dialog === "computers" ? null : "computers")) : null,
+							dialog === "computers" ? h("div", { className: "mp4-setup" }, h(ComputersSetup, null)) : null,
 							row("电脑文件", "暂停、指定文件夹或全部文件，只读", () => setDialog(dialog === "macFiles" ? null : "macFiles")),
 							dialog === "macFiles" ? h("div", { className: "mp4-setup" }, h(MacFilesSetup, null), h(AskMira, { text: "帮我管理个人助理能读的电脑文件夹：" })) : null,
 							attention ? row("飞书主动提醒", ATTENTION_MODES[attention.mode] || attention.mode, () => setDialog(dialog === "attention" ? null : "attention")) : null,
@@ -4550,7 +4926,7 @@ window.__ModuleLoader__.load({
 		}
 
 		/** Tasks of the project on screen; a started task opens as its own Session, one not started yet shows its summary here. */
-		function TaskList({ project }) {
+		function TaskList({ project, sessionId }) {
 			const [peek, setPeek] = useState(null);
 			// Coming back from a task (or one of its sub-agents), its row is marked and brought into view.
 			const from = useRootSession(usePreviousSession()), box = useRef(null);
@@ -4562,10 +4938,11 @@ window.__ModuleLoader__.load({
 			if (thread) return h(React.Fragment, null,
 				h("button", { type: "button", className: "mp4-back-link", onClick: () => setPeek(null) }, "‹ 全部任务"),
 				h(TaskSummary, { project, thread }),
-				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : (!thread.sessionId ? h("p", { className: "mp4-muted" }, "还没开始执行") : null));
-			return h("div", { ref: box, style: { display: "contents" } }, h(ProjectTasks, { project, onOpen: open, activeId: cameFrom }));
+				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : h("p", { className: "mp4-muted" }, "还没开始执行"),
+				h("button", { type: "button", className: "mp4-link-btn", onClick: () => setPeek(null) }, "‹ 全部任务"));
+			return h("div", { ref: box, style: { display: "contents" } }, h(ProjectTasks, { project, onOpen: open, activeId: cameFrom, sessionId }));
 		}
-		const ProjectTasksTab = projectTab(project => h(TaskList, { key: project.id, project }));
+		const ProjectTasksTab = projectTab((project, sessionId) => h(TaskList, { key: project.id, project, sessionId }));
 		const ProjectMemoryTab = projectTab(project => h(ProjectMemory, { project }));
 		const ProjectFilesTab = projectTab(project => h(SharedFiles, { key: project.id, project }));
 		const ProjectSettingsTab = projectTab((project, sessionId) => h(React.Fragment, null,
@@ -4689,6 +5066,54 @@ window.__ModuleLoader__.load({
 			if (!open.length) return null;
 			return h("div", { className: "mp4-dock-asks" }, open.map(d => h(DecisionAsk, { key: d.id, project, decision: d, question: d.question, options: d.options || [], best: d.recommended })));
 		}
+		/**
+		 * The task's standing, pinned at the top of the composer's dock as Claude Projects pins a thread's status: what it waits
+		 * on now and who moves next. Nothing once the task is done or archived. Words come from the task's own summary.
+		 */
+		function taskStatusLine(project, thread) {
+			if (!thread || thread.resolved || thread.state === "done") return null;
+			const exp = thread.experience || {}, summary = exp.summary || {};
+			const asks = Object.values((project && project.decisions) || {}).filter(d => d.threadId === thread.id && d.chosen == null && !d.withdrawn).length;
+			const runner = thread.runner && thread.runner !== "dsh" ? EXECUTOR_NAMES[thread.runner] || thread.runner : "";
+			const worker = runner || thread.assigneeName || "执行者";
+			const now = (exp.execution?.active ? exp.execution.label : summary.progress || thread.summary) || "";
+			// The summary's 下一步 is the task's own next step, not the owner's: while it waits on a reply, it comes after that reply.
+			const [then, next] = thread.state === "review_ready" ? ["下一步 · 你", "查看交付并验收"]
+				: thread.state === "failed" ? ["下一步 · 你", "看看怎么恢复，在下面说重试或换个做法"]
+				: thread.state === "blocked" ? (asks ? ["下一步 · 你", `回答下面 ${asks} 个问题`] : [`你回复后 · ${worker}`, summary.next || ""])
+				: [`下一步 · ${worker}`, summary.next || ""];
+			return { head: taskPill(thread)[0], now, then, next, progress: taskProgress(thread) };
+		}
+		function TaskStatusDock({ sessionId }) {
+			const { project, thread } = useTaskOf(sessionId);
+			const line = taskStatusLine(project, thread);
+			if (!line) return null;
+			return h("div", { className: "mp4-dock-notes mp4-status", "data-mp4-status": thread.state },
+				h("div", { className: "mp4-status-row", title: [line.head, line.now].filter(Boolean).join("：") },
+					h(StatusIcon, { status: taskStatus(thread), size: 16 }), h("b", { className: "mp4-status-head" }, line.head),
+					line.now ? h("span", { className: "mp4-ell" }, line.now) : null,
+					line.progress ? h("span", { className: "mp4-row-progress" }, line.progress) : null),
+				line.next ? h("div", { className: "mp4-status-row mp4-status-next", title: `${line.then}：${line.next}` },
+					h("span", { className: "mp4-status-who" }, line.then), h("span", { className: "mp4-ell" }, line.next)) : null);
+		}
+		/**
+		 * Above the composer of a task's conversation, or the project conversation: the wakes its assistant set for itself
+		 * (schedule_wake), when each comes and why, with 取消. Claude Projects shows a scheduled check-in the same way.
+		 */
+		function WakesDock({ sessionId }) {
+			const task = useTaskOf(sessionId), chat = useProjectOfChat(sessionId);
+			const [busy, setBusy] = useState(null);
+			const project = task.project || chat.project;
+			const key = task.thread ? "w:" + task.thread.id : chat.project ? "coordinator" : null;
+			const wakes = project && key ? (project.wakes || []).filter(w => w.key === key).sort((a, b) => a.dueAt - b.dueAt) : [];
+			if (!wakes.length) return null;
+			const when = at => new Date(at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+			const cancel = async w => { setBusy(w.id); try { await act("cancelWake", { projectId: project.id, wakeId: w.id }); } catch (_e) { /* the next snapshot says */ } finally { setBusy(null); } };
+			return h("div", { className: "mp4-dock-notes mp4-wakes" }, wakes.map(w => h("div", { key: w.id, className: "mp4-dock-note", title: w.note },
+				h(Icon, { name: "clock", size: 16 }),
+				h("span", { className: "mp4-dock-note-text" }, `${when(w.dueAt)} 回来看：${w.note}`),
+				h("button", { type: "button", className: "mp4-mem-link", disabled: busy === w.id, "aria-label": `取消提醒：${w.note}`, onClick: () => cancel(w) }, "取消"))));
+		}
 		/** E2E #12: above the composer of a task's DSH conversation while another executor has the task: where typed words go. */
 		function TaskElsewhereDock({ sessionId }) {
 			const { project, thread } = useTaskOf(sessionId);
@@ -4791,7 +5216,7 @@ window.__ModuleLoader__.load({
 			const from = s => home && s.where !== "hub" ? `（来自「${(all.projects || []).find(p => p.id === s.where)?.name || "项目"}」）` : "";
 			const undoable = item => !(item.history?.length || item.kept);
 			return h("div", { ref: box, className: "mp4-dock-notes", role: "status" },
-				rows.slice(0, 3).map(({ item, kept }) => h("div", { key: item.id, className: "mp4-dock-note" },
+				rows.slice(0, 1).map(({ item, kept }) => h("div", { key: item.id, className: "mp4-dock-note" },
 					h("button", { type: "button", className: "mp4-dock-note-text", title: "点一下，在输入框里改正这条",
 						onClick: e => { if (!draftInto(e.currentTarget, kept ? `这条记忆不准确：「${item.text}」。正确的是：` : `这条不该去掉：「${item.text}」。`)) setError("没找到输入框"); } },
 						kept ? `已生成记忆：${item.text}${item.source.replacedText ? `（替换「${item.source.replacedText}」）` : ""}${from(item.source)}`
@@ -4923,7 +5348,7 @@ window.__ModuleLoader__.load({
 		 * The assistant's mark: no character, only the pixel feel. A 7 × 7 tile in the colour of what it is doing; the inner pixels
 		 * say the rest: running pixels cycle, waiting is one dot, done is a check, idle is a dim line.
 		 */
-		const MARK_FILL = { working: "#0090ff", waiting: "#eab308", done: "#30a46c", sleeping: "#8d8d8d" };
+		const MARK_FILL = { working: "#4176e6", waiting: "#4176e6", done: "#30a46c", sleeping: "#8d8d8d" };
 		const MARK_INNER = { working: [[2, 2], [3, 2], [4, 2], [4, 3], [4, 4], [3, 4], [2, 4], [2, 3]], waiting: [[3, 3]], done: [[1, 3], [2, 4], [3, 3], [4, 2], [5, 1]], sleeping: [[2, 3], [3, 3], [4, 3]] };
 		function PixelMark({ state = "sleeping", size = 44 }) {
 			const fill = MARK_FILL[state] || MARK_FILL.sleeping, inner = MARK_INNER[state] || MARK_INNER.sleeping;
@@ -5005,7 +5430,39 @@ window.__ModuleLoader__.load({
 			const raw = "kind" in block ? block.call?.argsRaw : block.phase === "start" ? block.argsRaw : "";
 			const text = usePacedText(toolArgs(block).text || partialTextField(raw || ""));
 			if (!text) return h(ToolLine, { icon: "reply" }, "正在写回复…");
-			return h("div", { className: "mp4-posted" }, h(RichText, { text, members: [] }));
+			// Once the turn is over the same words show below it (TurnPostsTail); inside the folded work they are one line.
+			return h("div", null, h("div", { className: "mp4-posted" }, h(RichText, { text, members: [] })),
+				h("div", { className: "mp4-posted-short" }, h(ToolLine, { icon: "reply" }, "回复了你，见这一轮末尾")));
+		}
+		/** What a turn said to the owner through post_message, in order. */
+		function turnPosts(turn) {
+			const out = [];
+			for (const step of (turn && turn.steps) || []) {
+				const data = step && step.data && typeof step.data.get === "function" ? step.data.get("assistant-step") : null;
+				for (const b of (data && data.blocks) || []) {
+					if (!b || b.kind !== "tool-call" || b.name !== "post_message") continue;
+					let a = {}; try { a = JSON.parse(b.argsRaw || "{}") || {}; } catch (_) { a = {}; }
+					const text = typeof a.text === "string" ? a.text.trim() : "";
+					if (text) out.push({ id: b.callId || String(out.length), text });
+				}
+			}
+			return out;
+		}
+		/**
+		 * As in a Claude Projects thread, an assistant speaks to the owner through post_message, and a turn that ends on a tool
+		 * has no "answer" for DSH: the whole turn, words included, folds under 「已完成，用时」. Its words are shown again here,
+		 * below the turn, and the copy inside the fold becomes one line.
+		 */
+		function TurnPostsTail({ turn }) {
+			if (!turn || turn.status !== "closed") return null;
+			const posts = turnPosts(turn);
+			if (!posts.length) return null;
+			const n = turn.turn, flow = `[data-chat-flow]:has([data-mp4-posts="${n}"]) [data-chat-turn="${n}"]`, scope = `${flow}[data-chat-flow-kind="tool-call"]`;
+			// Words it also wrote outside post_message became DSH's answer row: in a thread those were never for the owner, and
+			// they repeat the post, so only the post shows (the work above still holds every step).
+			return h("div", { className: "mp4-turnposts", "data-mp4-posts": n },
+				h("style", null, `${scope} .mp4-posted{display:none}${scope} .mp4-posted-short{display:block}${flow}[data-chat-flow-kind="assistant-step"]:not([data-turn-process-member]){display:none}`),
+				posts.map(p => h("div", { key: p.id, className: "mp4-posted" }, h(RichText, { text: p.text, members: [] }))));
 		}
 		// The project assistant's own tools, one line each in its conversation.
 		function OpenThreadView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "tasks" }, a.title ? `开了任务「${a.title}」` : "正在开任务…"); }
@@ -5241,8 +5698,23 @@ window.__ModuleLoader__.load({
 			focus(10);
 		}
 
+		/**
+		 * 2026-12-11 (the owner: 「科技感，甚至弱化形象，极简化」): outside the look studio the assistant is a small mark drawn
+		 * in DSH's own colours, not a character. A ring and a dot; the state shows only in the dot's colour and a quiet motion.
+		 */
+		const MARK_STATE = { ask: "neutral", neutral: "neutral", look: "working", working: "working", happy: "done", done: "done", waiting: "waiting", sleep: "idle", sleeping: "idle", idle: "idle", error: "error" };
+		function TacitMark({ size = 20, state = "neutral", title }) {
+			const st = MARK_STATE[state] || "neutral";
+			return h("svg", { className: "mp4-tmark mp4-tmark-" + st, width: size, height: size, viewBox: "0 0 20 20", role: title ? "img" : undefined, "aria-label": title || undefined, "aria-hidden": title ? undefined : true },
+				h("circle", { className: "mp4-tmark-ring", cx: 10, cy: 10, r: 8.25, fill: "none", strokeWidth: 1.5 }),
+				st === "working" ? h("path", { className: "mp4-tmark-arc", d: "M10 1.75A8.25 8.25 0 0 1 18.25 10", fill: "none", strokeWidth: 1.5, strokeLinecap: "round" }) : null,
+				h("circle", { className: "mp4-tmark-dot", cx: 10, cy: 10, r: st === "idle" ? 2.5 : 3.5 }));
+		}
 		function MiraPortrait({ size = 20, look, face = "ask" }) {
+			// The studio passes the look it is editing and still draws the pixel figure there; everywhere else is the mark.
+			if (!look) return h(TacitMark, { size, state: face });
 			const personal = usePersonal(), L = look || personal.look || null;
+			face = { neutral: "ask", working: "look", done: "happy", waiting: "ask", idle: "sleep", error: "ask" }[MARK_STATE[face]] || face;
 			return h("svg", { viewBox: "0 0 14 12", width: size, height: Math.round(size * 12 / 14), shapeRendering: "crispEdges", "aria-hidden": true, className: "mp4-portrait" },
 				lookPortrait(L, face).map(([x, y, w, c]) => h("rect", { key: x + "-" + y, x, y, width: w + 0.02, height: 1.02, fill: c })));
 		}
@@ -5286,8 +5758,8 @@ window.__ModuleLoader__.load({
 			const opt = (on, label, look, onClick, key, big) => h("button", { key, type: "button", className: "mp4-pick" + (big ? " mp4-pick-big" : "") + (on ? " mp4-pick-on" : ""), "aria-pressed": on, "aria-label": label, title: label, onClick }, h(MiraPortrait, { size: big ? 44 : 32, look }));
 			const group = (label, body) => h("div", { className: "mp4-studio-grp" }, h("p", { className: "mp4-studio-q" }, label), body);
 			const chip = (on, label, onClick, key) => h("button", { key: key || label, type: "button", className: "mp4-chip" + (on ? " mp4-chip-on" : ""), "aria-pressed": on, onClick }, label);
-			const allSteps = [
-				h("div", { key: 0, className: "mp4-studio-body" },
+			const steps = [
+				SHOW_AVATAR && h("div", { key: 0, className: "mp4-studio-body" },
 					group("样子", h("div", { className: "mp4-picks" }, LOOK_TEMPLATES.map(t => opt(isTemplate(draft, t), t.name, { ...t, template: null }, () => setLook({ template: t.id, color: t.color, shape: t.shape, eyes: t.eyes, accessory: t.accessory, name: draft.name === (LOOK_TEMPLATES.find(x => isTemplate(draft, x))?.name ?? "") ? t.name : draft.name }), t.id, true)))),
 					group("颜色", h("div", { className: "mp4-swatches", role: "radiogroup", "aria-label": "颜色" }, Object.keys(LOOK_FILLS).map(c => h("button", { key: c, type: "button", role: "radio", "aria-checked": draft.color === c, "aria-label": LOOK_LABELS.color[c], title: LOOK_LABELS.color[c],
 						className: "mp4-swatch" + (draft.color === c ? " mp4-swatch-on" : ""), style: { background: LOOK_FILLS[c], color: LOOK_FILLS[c] }, onClick: () => setLook({ color: c }) })))),
@@ -5306,19 +5778,17 @@ window.__ModuleLoader__.load({
 						h("div", { className: "mp4-chips" },
 							h("button", { type: "button", className: "mp4-key" + (recording ? " mp4-key-on" : ""), onClick: () => setRecording(true) }, recording ? "按下新的组合键…" : hotkeyLabel(draft.hotkey)),
 							draft.hotkey ? h("button", { type: "button", className: "mp4-mem-link", onClick: () => setDraft(d => ({ ...d, hotkey: null })) }, "不用") : h("button", { type: "button", className: "mp4-mem-link", onClick: () => setDraft(d => ({ ...d, hotkey: { ...DEFAULT_HOTKEY } })) }, "用默认")))),
-			];
-			// First run is one step: name and look are the only things that need a decision now.
-			const steps = first ? [allSteps[0]] : allSteps;
-			const titles = first ? ["开始"] : ["形象", "性格与呼出"];
+			].filter(Boolean);
+			const titles = SHOW_AVATAR ? ["形象", "性格与呼出"] : [];
 			return h("div", { className: "mp4-studio-veil", onClick: e => { if (e.target === e.currentTarget && !busy) onClose(); } },
-				h("div", { className: "mp4-studio", role: "dialog", "aria-modal": true, "aria-label": "捏一个你的助理" },
+				h("div", { className: "mp4-studio", role: "dialog", "aria-modal": true, "aria-label": "设置你的助理" },
 					h("div", { className: "mp4-studio-head" },
-						h("b", null, first ? "给你的助理起个名字" : "形象与快捷键"),
-						titles.length > 1 ? h("div", { className: "mp4-studio-steps" }, titles.map((t, i) => h("button", { key: t, type: "button", className: "mp4-studio-step" + (i === step ? " mp4-studio-step-on" : ""), onClick: () => setStep(i) }, t))) : h("span", { style: { flex: 1 } }),
+						h("b", null, first ? (SHOW_AVATAR ? "捏一个你的助理" : "设置你的助理") : SHOW_AVATAR ? "形象与快捷键" : "名字、性格与快捷键"),
+						h("div", { className: "mp4-studio-steps" }, titles.map((t, i) => h("button", { key: t, type: "button", className: "mp4-studio-step" + (i === step ? " mp4-studio-step-on" : ""), onClick: () => setStep(i) }, t))),
 						h("button", { type: "button", className: "mp4-dock-x", "aria-label": "关闭", onClick: onClose, disabled: !!busy }, h(Icon, { name: "close", size: 14 }))),
 					h("div", { className: "mp4-studio-main" },
 						h("div", { className: "mp4-studio-stage" },
-							h(MiraPortrait, { look: draft, size: 112 }),
+							SHOW_AVATAR ? h(MiraPortrait, { look: draft, size: 112 }) : null,
 							h("input", { className: "mp4-studio-name", value: draft.name, maxLength: 12, placeholder: "名字", onChange: e => setDraft(d => ({ ...d, name: e.target.value })), "aria-label": "助理的名字" }),
 							draft.traits.length ? h("span", { className: "mp4-muted" }, draft.traits.join("、")) : null),
 						steps[step]),
@@ -5328,7 +5798,7 @@ window.__ModuleLoader__.load({
 						h("span", { className: "mp4-studio-acts" },
 							step > 0 ? h("button", { type: "button", className: "mp4-sug", disabled: !!busy, onClick: () => setStep(step - 1) }, "上一步") : null,
 							step < steps.length - 1 ? h("button", { type: "button", className: "mp4-sug mp4-sug-strong", disabled: !!busy, onClick: () => setStep(step + 1) }, "下一步")
-								: h("button", { type: "button", className: "mp4-sug mp4-sug-strong", disabled: !!busy || !draft.name.trim(), onClick: () => save({ ...draft, name: draft.name.trim() }) }, busy === "save" ? "正在保存…" : (first ? "开始使用" : "完成"))))));
+								: h("button", { type: "button", className: "mp4-sug mp4-sug-strong", disabled: !!busy || !draft.name.trim(), onClick: () => save({ ...draft, name: draft.name.trim() }) }, busy === "save" ? "正在保存…" : "完成")))));
 		}
 		/** Shows the studio when asked, and once on first run when the assistant has no look yet. */
 		/**
@@ -5455,12 +5925,12 @@ window.__ModuleLoader__.load({
 --selected:var(--fill-active);--brand:var(--accent);--attention:var(--accent);--attention-strong:var(--accent);--attention-soft:var(--accent-soft);
 --danger-strong:var(--dsw-alias-state-error-primary,rgb(236,19,19));--float:0 0 0 1px var(--hair),0 12px 32px -12px rgba(15,17,21,.24);
 --s-cyan:var(--accent);--s-cyan-soft:var(--accent-soft);
---s-pink:var(--dsw-alias-state-warn-primary,rgb(245,158,11));--s-pink-soft:var(--dsw-alias-state-warn-tertiary,rgb(254,245,231));
+--s-pink:var(--dsw-alias-label-primary,rgb(15,17,21));--s-pink-soft:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));
 --s-lav:var(--dsw-alias-state-success-primary,rgb(34,197,94));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(230,250,237));
 --s-lime:var(--s-lav);--s-lime-soft:var(--s-lav-soft);
 --s-orange:var(--dsw-alias-state-error-secondary,rgb(242,90,90));--s-orange-soft:rgba(242,90,90,.1);
 --s-stone:rgb(173,178,184);--s-stone-soft:var(--fill-muted);
---s-yellow:rgb(247,173,49);--s-yellow-soft:var(--s-pink-soft);
+--s-yellow:var(--dsw-alias-state-business-primary,#4176e6);--s-yellow-soft:var(--s-pink-soft);
 --lavender:var(--fill-muted)}
 @media (prefers-color-scheme:dark){html:not([data-theme="light"]) :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
 --canvas:var(--dsw-alias-bg-base,rgb(21,21,23));--card:var(--dsw-alias-bg-layer-1,rgb(35,35,36));--popover:var(--dsw-alias-bg-layer-3,rgb(53,54,56));--sidebar:rgb(27,27,28);
@@ -5468,14 +5938,14 @@ window.__ModuleLoader__.load({
 --hair:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--seam:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--strong:var(--dsw-alias-border-l4,rgba(255,255,255,.2));
 --accent:var(--dsw-alias-state-business-primary,rgb(103,158,254));--accent-soft:var(--dsw-alias-state-business-tertiary,rgb(52,65,91));
 --danger-strong:var(--dsw-alias-state-error-primary,rgb(242,90,90));--float:0 0 0 1px var(--hair),0 16px 40px -12px rgba(0,0,0,.8);
---s-pink-soft:var(--dsw-alias-state-warn-tertiary,rgb(39,36,31));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}}
+--s-pink-soft:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}}
 html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog),html.dark :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
 --canvas:var(--dsw-alias-bg-base,rgb(21,21,23));--card:var(--dsw-alias-bg-layer-1,rgb(35,35,36));--popover:var(--dsw-alias-bg-layer-3,rgb(53,54,56));--sidebar:rgb(27,27,28);
 --fill-muted:var(--dsw-alias-markdown-tag,rgb(44,44,46));--fill-subtle:rgba(255,255,255,.03);--fill-medium:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--fill-active:var(--dsw-alias-interactive-bg-active,rgba(255,255,255,.14));
 --hair:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--seam:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--strong:var(--dsw-alias-border-l4,rgba(255,255,255,.2));
 --accent:var(--dsw-alias-state-business-primary,rgb(103,158,254));--accent-soft:var(--dsw-alias-state-business-tertiary,rgb(52,65,91));
 --danger-strong:var(--dsw-alias-state-error-primary,rgb(242,90,90));--float:0 0 0 1px var(--hair),0 16px 40px -12px rgba(0,0,0,.8);
---s-pink-soft:var(--dsw-alias-state-warn-tertiary,rgb(39,36,31));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}
+--s-pink-soft:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}
 .mp-page{display:grid;grid-template-columns:248px minmax(0,1fr);width:100%;height:100%;min-width:0;min-height:0;overflow:hidden;color:var(--fg);background:var(--canvas);font-family:var(--sans);font-size:14px;line-height:24px;position:relative;-webkit-font-smoothing:antialiased}
 .mp-page.mp-with-thread{grid-template-columns:minmax(300px,360px) minmax(0,1fr)}
 .mp-page.mp-no-list{grid-template-columns:minmax(0,1fr)}
@@ -5583,16 +6053,14 @@ html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp
 .mp-workspace-group-label,.mp-workspace-archive>summary{padding:8px 8px 4px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary)}.mp-workspace-archive>summary{cursor:pointer}
 .mp-workspace-dot{width:6px;height:6px;background:var(--dsw-alias-label-caption,var(--rx-gray-9));border-radius:50%;flex:none}
 .mp-workspace-working{background:var(--dsw-alias-state-business-primary,var(--rx-blue-9))}
-.mp-workspace-blocked{background:var(--dsw-alias-state-warn-primary,var(--rx-amber-9))}
+.mp-workspace-blocked{background:var(--mp4-attn-dot)}
 .mp-workspace-review_ready,.mp-workspace-done{background:var(--dsw-alias-state-success-primary,var(--rx-green-9))}
 .mp-workspaces .mp-workspace-project>span{flex:1}
 .mp-workspace-meta{flex:none;font-size:14px;color:var(--dsw-alias-label-tertiary);line-height:24px}
-.mp-workspace-meta-wait{color:var(--rx-yellow-11)}
-.mp-workspaces .mp-workspace-recent{align-items:flex-start;padding:8px 8px}
-.mp-workspace-recent .mp-workspace-dot{margin-top:8px}
-.mp-workspace-recent>span{display:flex;flex-direction:column;min-width:0}
-.mp-workspace-recent-title,.mp-workspace-recent-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mp-workspace-recent-meta{font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary)}
+.mp-workspace-meta-wait{color:var(--mp4-attn)}
+.mp-workspaces .mp-workspace-recent{align-items:center;padding:4px 8px}
+.mp-workspace-recent>.mp-workspace-recent-title{flex:1;min-width:0}
+.mp-workspace-recent-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp-workspaces .mp-workspaces-head:not(:first-of-type){padding-top:16px}
 .mp-task-tab{padding:16px;display:flex;flex-direction:column;gap:16px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-primary);overflow:auto;height:100%;box-sizing:border-box}
 .mp-task-tab-head{display:flex;align-items:center;gap:8px;font-size:14px;line-height:24px}
@@ -5868,9 +6336,9 @@ html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp
 .mp-composer .mp-error{padding:0}
 .mp-offline{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);font-size:14px;padding:8px 12px;border-radius:8px;background:oklch(0.2634 0.0093 294.92);color:oklch(0.9647 0.0027 286.35);line-height:24px}
 /* ---------------------------------------------------------------- v4: DSH-session frame */
-:root{--rx-gray-1:#fcfcfc;--rx-gray-2:#f9f9f9;--rx-gray-3:#f0f0f0;--rx-gray-4:#e8e8e8;--rx-gray-5:#e0e0e0;--rx-gray-6:#d9d9d9;--rx-gray-7:#cecece;--rx-gray-8:#bbbbbb;--rx-gray-9:#8d8d8d;--rx-gray-10:#838383;--rx-gray-11:#646464;--rx-gray-12:#202020;--rx-blue-3:#e6f4fe;--rx-blue-6:#acd8fc;--rx-blue-9:#0090ff;--rx-blue-11:#0d74ce;--rx-green-3:#e6f6eb;--rx-green-6:#adddc0;--rx-green-9:#30a46c;--rx-green-11:#218358;--rx-red-3:#feebec;--rx-red-6:#fdbdbe;--rx-red-9:#e5484d;--rx-red-11:#ce2c31;--rx-orange-3:#ffefd6;--rx-orange-6:#ffc182;--rx-orange-9:#f76b15;--rx-orange-11:#cc4e00;--rx-amber-3:#fff7c2;--rx-amber-6:#f3d673;--rx-amber-9:#ffc53d;--rx-amber-11:#ab6400;--rx-yellow-11:#9e6c00;--rx-teal-3:#e0f8f3;--rx-teal-6:#a1ded2;--rx-teal-9:#12a594;--rx-teal-11:#008573;--rx-purple-3:#f7edfe;--rx-purple-6:#e0c4f4;--rx-purple-9:#8e4ec6;--rx-purple-11:#8145b5;--rx-pink-3:#fee9f5;--rx-pink-6:#efbfdd;--rx-pink-9:#d6409f;--rx-pink-11:#c2298a;--rx-violet-3:#f4f0fe;--rx-violet-6:#d4cafe;--rx-violet-9:#6e56cf;--rx-violet-11:#6550b9}
-@media (prefers-color-scheme:dark){html:not([data-theme="light"]){--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-orange-3:#331e0b;--rx-orange-6:#66350c;--rx-orange-9:#f76b15;--rx-orange-11:#ffa057;--rx-amber-3:#302008;--rx-amber-6:#5c3d05;--rx-amber-9:#ffc53d;--rx-amber-11:#ffca16;--rx-yellow-11:#f5e147;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}}
-html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-orange-3:#331e0b;--rx-orange-6:#66350c;--rx-orange-9:#f76b15;--rx-orange-11:#ffa057;--rx-amber-3:#302008;--rx-amber-6:#5c3d05;--rx-amber-9:#ffc53d;--rx-amber-11:#ffca16;--rx-yellow-11:#f5e147;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}
+:root{--rx-gray-1:#fcfcfc;--rx-gray-2:#f9f9f9;--rx-gray-3:#f0f0f0;--rx-gray-4:#e8e8e8;--rx-gray-5:#e0e0e0;--rx-gray-6:#d9d9d9;--rx-gray-7:#cecece;--rx-gray-8:#bbbbbb;--rx-gray-9:#8d8d8d;--rx-gray-10:#838383;--rx-gray-11:#646464;--rx-gray-12:#202020;--rx-blue-3:#e6f4fe;--rx-blue-6:#acd8fc;--rx-blue-9:#0090ff;--rx-blue-11:#0d74ce;--rx-green-3:#e6f6eb;--rx-green-6:#adddc0;--rx-green-9:#30a46c;--rx-green-11:#218358;--rx-red-3:#feebec;--rx-red-6:#fdbdbe;--rx-red-9:#e5484d;--rx-red-11:#ce2c31;--rx-teal-3:#e0f8f3;--rx-teal-6:#a1ded2;--rx-teal-9:#12a594;--rx-teal-11:#008573;--rx-purple-3:#f7edfe;--rx-purple-6:#e0c4f4;--rx-purple-9:#8e4ec6;--rx-purple-11:#8145b5;--rx-pink-3:#fee9f5;--rx-pink-6:#efbfdd;--rx-pink-9:#d6409f;--rx-pink-11:#c2298a;--rx-violet-3:#f4f0fe;--rx-violet-6:#d4cafe;--rx-violet-9:#6e56cf;--rx-violet-11:#6550b9}
+@media (prefers-color-scheme:dark){html:not([data-theme="light"]){--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}}
+html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}
 .mp4-frame,.mp4-index,.mp4-tabpane,.mp4-ask,.mp4-toolline,.mp4-inbox,.mp4-trig,.mp4-posted,.mp4-ball-wrap,.mp4-sugs,.mp4-dock-asks,.mp4-dock-notes,.mp4-filepane,.mp4-crumb,.mp4-studio-veil{--mp4-fg:var(--rx-gray-12);--mp4-fg2:var(--rx-gray-11);--mp4-fg3:var(--rx-gray-11);--mp4-hair:var(--mp4-t-line);--mp4-hair2:var(--mp4-t-border);--mp4-bg:var(--dsw-alias-bg-base,#FFFFFF);--mp4-fill:var(--dsw-alias-bg-secondary,var(--rx-gray-2));--mp4-hover:var(--mp4-t-hover);--mp4-on:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));font-family:var(--dsw-font-family,-apple-system,"PingFang SC",sans-serif);color:var(--mp4-fg)}
 .mp4-frame{display:flex;flex-direction:row;width:100%;height:100%;min-height:0;background:var(--mp4-bg)}
 .mp4-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;min-height:0}
@@ -5912,8 +6380,11 @@ html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-g
 /* Above the composer the row sits in DSH's composer seat, whose fade is still see-through at its top: give it its own solid ground. DSH caps the composer card's width and centres it, so the side inset follows the card (16px only when the column is narrower than the cap); a fixed 16px left the row at the far left on a wide window. */
 .mp4-dock-notes{display:flex;flex-direction:column;gap:4px;padding:10px max(var(--dsh-composer-side-clearance,16px),calc((100% - var(--dsh-composer-card-max-width,712px))/2)) 2px;background:linear-gradient(to bottom,transparent,var(--mp4-bg) 10px);font-size:14px;line-height:1.6;color:var(--mp4-fg2)}
 .mp4-dock-note{display:flex;align-items:center;gap:4px;min-width:0}
+.mp4-status-row{display:flex;align-items:center;gap:8px;min-width:0;line-height:24px}.mp4-status-head{flex:none;font-weight:500;color:var(--mp4-fg)}.mp4-status-next{padding-left:24px}.mp4-status-who{flex:none;color:var(--mp4-fg)}
 .mp4-shot-q{flex:none;margin-right:4px}.mp4-shot-alt{all:unset;box-sizing:border-box;cursor:pointer;min-width:0;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 8px;height:22px;line-height:24px;border:.5px solid var(--mp4-hair2);border-radius:8px;color:var(--mp4-fg);background:var(--mp4-bg);transition:background 250ms ease-out}.mp4-shot-alt:hover{background:var(--mp4-hover)}.mp4-shot-alt:focus-visible{outline:2px solid var(--mp4-fg3);outline-offset:1px}.mp4-dock-note .mp4-dock-x{margin-left:auto}.mp4-dock-note-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mp4-dock-note .mp4-mem-link{flex:none}
 .mp4-dock-sugs{padding:12px max(var(--dsh-composer-side-clearance,16px),calc((100% - var(--dsh-composer-card-max-width,712px))/2)) 8px;background:linear-gradient(to bottom,transparent,var(--mp4-bg) 12px)}
+/* 2026-12-11: one row that scrolls sideways, so the suggestions never stack four high over the last reply */
+.mp4-sugs.mp4-dock-sugs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent)}.mp4-dock-sugs::-webkit-scrollbar{display:none}.mp4-dock-sugs .mp4-sug{flex:none;white-space:nowrap}
 .mp4-dock-sugs .mp4-sug{background:var(--mp4-bg)}.mp4-dock-sugs .mp4-sug:hover{background:linear-gradient(var(--mp4-hover),var(--mp4-hover)),var(--mp4-bg)}
 .mp4-sug{all:unset;box-sizing:border-box;cursor:pointer;font-size:14px;line-height:24px;padding:4px 12px;border-radius:var(--mp4-r-ctl);border:.5px solid var(--mp4-hair2);color:var(--mp4-fg)}.mp4-sug:hover{background:var(--mp4-hover)}.mp4-sug:disabled{opacity:.5;cursor:default}.mp4-sug-on{border-color:var(--mp4-fg2);background:var(--mp4-fill);font-weight:500}
 .mp4-link-btn{all:unset;cursor:pointer;font-size:14px;color:var(--mp4-fg2);padding:4px 0;align-self:flex-start;line-height:24px}.mp4-link-btn:hover{color:var(--mp4-fg);text-decoration:underline}
@@ -5936,9 +6407,9 @@ html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-g
 .mp4-crumb-who{flex:none;box-sizing:border-box;max-width:120px;height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 8px;border-radius:8px;line-height:24px;color:var(--mp4-fg2);background:var(--rx-gray-3)}
 /* state: one semantic colour channel */
 .mp4-pill{display:inline-flex;align-items:center;font-size:14px;line-height:24px;font-weight:500;padding:0 8px;border-radius:var(--mp4-r-ctl);white-space:nowrap}
-.mp4-wait{color:var(--rx-yellow-11);background:var(--rx-amber-3)}.mp4-run{color:var(--rx-blue-11);background:var(--rx-blue-3)}.mp4-done{color:var(--rx-green-11);background:var(--rx-green-3)}.mp4-fail{color:var(--rx-red-11);background:var(--rx-red-3)}.mp4-idle{color:var(--rx-gray-11);background:var(--rx-gray-3)}
+.mp4-wait{color:var(--mp4-attn);background:var(--rx-gray-3)}.mp4-run{color:var(--rx-blue-11);background:var(--rx-blue-3)}.mp4-done{color:var(--rx-green-11);background:var(--rx-green-3)}.mp4-fail{color:var(--rx-red-11);background:var(--rx-red-3)}.mp4-idle{color:var(--rx-gray-11);background:var(--rx-gray-3)}
 .mp4-dot{display:inline-block;flex:none;width:6px;height:6px;border-radius:4px;background:var(--rx-gray-8)}
-.mp4-dot-wait{background:var(--rx-amber-9)}.mp4-dot-run{background:var(--rx-blue-9)}.mp4-dot-done{background:var(--rx-green-9)}.mp4-dot-fail{background:var(--rx-red-9)}.mp4-dot-idle{background:var(--rx-gray-8)}
+.mp4-dot-wait{background:var(--mp4-attn-dot)}.mp4-dot-run{background:var(--rx-blue-9)}.mp4-dot-done{background:var(--rx-green-9)}.mp4-dot-fail{background:var(--rx-red-9)}.mp4-dot-idle{background:var(--rx-gray-8)}
 /* right panel */
 .mp4-panel{flex:none;width:420px;max-width:46%;border-left:.5px solid var(--mp4-hair);display:flex;flex-direction:column;min-height:0;background:var(--mp4-bg)}
 .mp4-panel-wide{width:640px;max-width:60%}
@@ -6034,7 +6505,7 @@ button.mp4-tl-chip{cursor:pointer;color:var(--mp4-fg)}button.mp4-tl-chip:hover{b
 .mp4-wgroup-note{margin:0 8px 4px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}
 .mp4-wrow{all:unset;box-sizing:border-box;cursor:pointer;display:flex;gap:12px;align-items:flex-start;width:100%;padding:8px 8px;border-radius:8px}.mp4-wrow:hover{background:var(--mp4-hover)}.mp4-wrow:focus-visible{outline:2px solid var(--rx-blue-9);outline-offset:-2px}
 .mp4-wrow-lead{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;height:20px}.mp4-wrow-lead .mp4-app{border-radius:4px}
-.mp4-wmark{display:inline-flex}.mp4-status{display:block;flex:none}.mp4-row>.mp4-status{margin-top:4px}.mp4-tree-row .mp4-row>.mp4-status{margin-top:0}.mp-workspace-recent>.mp4-status{margin-top:4px}
+.mp4-wmark{display:inline-flex}.mp4-status{display:block;flex:none}.mp4-row>.mp4-status{margin-top:4px}.mp4-tree-row .mp4-row>.mp4-status{margin-top:0}.mp-workspace-recent>.mp4-status{margin-top:0}
 .mp4-pmark{display:inline-flex;align-items:center;justify-content:center;flex:none;border-radius:8px;line-height:1;font-style:normal}.mp4-pmark-plain{border-radius:0;background:none;box-shadow:none}
 .mp-workspaces .mp-workspace-project>.mp4-pmark{flex:none;overflow:visible}.mp4-pmark svg{display:block}.mp4-project-card .mp4-pmark{border-radius:8px}
 .mp4-wgroup-name{display:inline-flex;align-items:center;gap:8px}.mp4-crumb-up .mp4-pmark{margin-right:4px}
@@ -6082,7 +6553,7 @@ button.mp4-dock-note-text{all:unset;box-sizing:border-box;cursor:pointer;min-wid
 .mp4-scene-sleeping .mp4-scene-a,.mp4-scene-sleeping .mp4-scene-b{animation-duration:2.4s}
 @media (prefers-reduced-motion:reduce){.mp4-scene .mp4-scene-a{animation:none}.mp4-scene .mp4-scene-b{animation:none;visibility:hidden}}
 .mp4-kanban-name{cursor:default;display:inline-flex;align-items:center;gap:8px;flex:none!important}.mp4-wrow-state.mp4-krow-lane{color:var(--mp4-fg3)}.mp4-kanban-head-acts{margin-left:auto;display:inline-flex;gap:12px}.mp4-krow{cursor:default}.mp4-krow-acts{margin-left:auto;flex:none;display:inline-flex;gap:12px;font-size:14px;color:var(--mp4-fg3)}.mp4-krow-done .mp4-wrow-top b{color:var(--mp4-fg3);font-weight:400}
-.mp4-skill-diff{display:flex;flex-direction:column;gap:8px;padding:12px 0 12px 60px}.mp4-skills .mp4-skill-diff{padding-left:0}.mp4-skill-why{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-skill-lines{display:flex;flex-direction:column;gap:4px;font-size:14px;line-height:24px;background:var(--mp4-fill);border-radius:8px;padding:8px 12px}.mp4-skill-gone{color:var(--rx-red-11);text-decoration:line-through;text-decoration-color:color-mix(in srgb,currentColor 40%,transparent)}.mp4-skill-came{color:var(--rx-green-11)}.mp4-skill-kept{color:var(--mp4-fg3);font-size:14px}.mp4-skill-k{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-skill-ref{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg2)}.mp4-setup.mp4-skills{display:flex;flex-direction:column;align-items:stretch;gap:0}.mp4-skill-head,.mp4-skill-row,.mp4-skill-open{width:100%;box-sizing:border-box}.mp4-skill-head,.mp4-skill-row{display:grid;grid-template-columns:minmax(0,1fr) 48px 48px 96px;gap:8px;align-items:center;font-size:14px;line-height:24px}.mp4-skill-head{font-size:14px;color:var(--mp4-fg3);padding:0 0 8px}.mp4-skill-row{all:unset;box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr) 48px 48px 96px;gap:8px;padding:8px 0;border-top:.5px solid var(--mp4-hair);cursor:pointer;color:var(--mp4-fg)}.mp4-skill-flag{color:var(--rx-yellow-11);font-weight:500}.mp4-skill-open{display:flex;flex-direction:column;gap:8px;padding:4px 0 12px}.mp4-skill-now{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg);white-space:pre-wrap}.mp4-skill-ver{display:flex;justify-content:space-between;gap:12px;font-size:14px;line-height:24px;color:var(--mp4-fg2);padding:4px 0}
+.mp4-skill-diff{display:flex;flex-direction:column;gap:8px;padding:12px 0 12px 60px}.mp4-skills .mp4-skill-diff{padding-left:0}.mp4-skill-why{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-skill-lines{display:flex;flex-direction:column;gap:4px;font-size:14px;line-height:24px;background:var(--mp4-fill);border-radius:8px;padding:8px 12px}.mp4-skill-gone{color:var(--rx-red-11);text-decoration:line-through;text-decoration-color:color-mix(in srgb,currentColor 40%,transparent)}.mp4-skill-came{color:var(--rx-green-11)}.mp4-skill-kept{color:var(--mp4-fg3);font-size:14px}.mp4-skill-k{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-skill-ref{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg2)}.mp4-setup.mp4-skills{display:flex;flex-direction:column;align-items:stretch;gap:0}.mp4-skill-head,.mp4-skill-row,.mp4-skill-open{width:100%;box-sizing:border-box}.mp4-skill-head,.mp4-skill-row{display:grid;grid-template-columns:minmax(0,1fr) 48px 48px 96px;gap:8px;align-items:center;font-size:14px;line-height:24px}.mp4-skill-head{font-size:14px;color:var(--mp4-fg3);padding:0 0 8px}.mp4-skill-row{all:unset;box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr) 48px 48px 96px;gap:8px;padding:8px 0;border-top:.5px solid var(--mp4-hair);cursor:pointer;color:var(--mp4-fg)}.mp4-skill-flag{color:var(--mp4-attn);font-weight:500}.mp4-skill-open{display:flex;flex-direction:column;gap:8px;padding:4px 0 12px}.mp4-skill-now{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg);white-space:pre-wrap}.mp4-skill-ver{display:flex;justify-content:space-between;gap:12px;font-size:14px;line-height:24px;color:var(--mp4-fg2);padding:4px 0}
 .mp4-banner{display:flex;align-items:center;gap:12px;padding:12px;border:.5px solid var(--mp4-hair2);border-radius:8px;background:var(--mp4-fill)}.mp4-banner-icon{flex:none;display:inline-flex;width:20px;height:20px}
 .mp4-banner-line{margin:0;display:flex;align-items:center;gap:8px;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-banner-line>svg{flex:none}.mp4-banner-line>.mp4-muted{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp4-banner-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}.mp4-banner-text b{font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg)}.mp4-banner-text span{font-size:14px;line-height:24px;color:var(--mp4-fg3);overflow-wrap:anywhere}
@@ -6142,9 +6613,15 @@ button.mp4-dock-note-text{all:unset;box-sizing:border-box;cursor:pointer;min-wid
 .mp4-swatches{display:flex;flex-wrap:wrap;gap:8px}.mp4-swatch{all:unset;box-sizing:border-box;cursor:pointer;width:24px;height:24px;border-radius:50%;box-shadow:0 0 0 .5px rgba(0,0,0,.12);transition:box-shadow 250ms ease-out}.mp4-swatch-on{box-shadow:0 0 0 2px var(--rx-gray-1,#fff),0 0 0 3.5px currentColor}.mp4-swatch:focus-visible{outline:2px solid var(--rx-gray-8);outline-offset:3px}
 .mp4-entry-dot{display:inline-grid;place-items:center;flex:none}
 .mp4-head-avatar{display:inline-flex;align-items:center;margin-right:8px}.mp4-portrait{display:block;flex:none}
+.mp4-tmark{display:block;flex:none;color:var(--dsw-alias-label-primary,#0f1115)}.mp4-tmark-ring{stroke:var(--dsw-alias-border-l3,rgba(0,0,0,.12))}.mp4-tmark-dot{fill:currentColor}
+.mp4-tmark-idle .mp4-tmark-dot{fill:var(--dsw-alias-label-caption,#adb2b8)}.mp4-tmark-done .mp4-tmark-dot{fill:var(--dsw-alias-state-success-primary,#22c55e)}.mp4-tmark-waiting .mp4-tmark-dot{fill:var(--dsw-alias-state-business-primary,#4176e6)}.mp4-tmark-error .mp4-tmark-dot{fill:var(--dsw-alias-state-error-primary,#ec1313)}
+.mp4-tmark-arc{stroke:var(--dsw-alias-state-business-primary,#4176e6);transform-origin:10px 10px;animation:mp4-tmark-spin 1.2s linear infinite}.mp4-tmark-waiting .mp4-tmark-dot{animation:mp4-tmark-pulse 1.6s ease-in-out infinite}
+@keyframes mp4-tmark-spin{to{transform:rotate(360deg)}}@keyframes mp4-tmark-pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.mp4-tmark-arc,.mp4-tmark-waiting .mp4-tmark-dot{animation:none}}
 /* A task link opens the task here, not a web page: no globe in front of it. */
 a[href^="https://task.local/"]>svg:first-child{display:none}
 /* DESIGN.md: one set of tokens and components for 待你决定, 时间线 and 项目与任务 (direction 2: white, hairline cards). Lines and hover are mixed from the text colour, so dark mode follows by itself. */
+:root{--mp4-attn:var(--dsw-alias-label-primary,var(--rx-gray-12));--mp4-attn-dot:var(--dsw-alias-state-business-primary,#4176e6)}
 :root{--mp4-t-line:color-mix(in srgb,var(--rx-gray-12) 8%,transparent);--mp4-t-border:color-mix(in srgb,var(--rx-gray-12) 14%,transparent);--mp4-t-hover:color-mix(in srgb,var(--rx-gray-12) 4%,transparent);--mp4-r-card:12px;--mp4-r-ctl:8px;--mp4-r-mark:4px}
 .mp4-bd{display:flex;flex-direction:column;gap:24px;padding:4px 0 24px;color:var(--mp4-fg)}
 .mp4-bd-sec{display:flex;flex-direction:column;gap:12px}
@@ -6163,6 +6640,15 @@ a[href^="https://task.local/"]>svg:first-child{display:none}
 .mp4-bd-msg-b{flex:1;min-width:0;display:flex;flex-direction:column}.mp4-bd-msg-b>b{font-size:14px;line-height:24px;font-weight:500}.mp4-bd-msg-b>span{font-size:14px;line-height:24px;color:var(--mp4-fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp4-bd-msg:hover>time{visibility:hidden}.mp4-bd-msg>.mp4-kb-x{opacity:0}.mp4-bd-msg:hover>.mp4-kb-x,.mp4-bd-msg>.mp4-kb-x:focus-visible{opacity:1}
 .mp4-bd-msg>.mp4-kb-x{top:12px;right:12px;background:var(--mp4-bg)}
+/* 2026-12-14 助理的信箱 in DSH's own look: a plain list on the panel, quiet section labels, hairlines between rows, unread as a blue dot and a stronger title */
+.mp4-bd{gap:16px;--mp4-fg:var(--dsw-alias-label-primary,var(--rx-gray-12));--mp4-fg2:var(--dsw-alias-label-secondary,var(--rx-gray-11));--mp4-t-hover:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));--mp4-t-line:var(--dsw-alias-border-l1,rgba(0,0,0,.04))}
+.mp4-bd-sec{gap:4px}.mp4-bd-head{padding:0 8px}.mp4-bd-head>b{font-size:14px;font-weight:500;color:var(--dsw-alias-label-tertiary,var(--rx-gray-10))}.mp4-bd-count{color:var(--dsw-alias-label-tertiary,var(--rx-gray-10))}
+.mp4-bd-proj,.mp4-bd-card{border:0;border-radius:0;padding:0}.mp4-bd-proj{padding:8px 0}.mp4-bd-proj+.mp4-bd-proj{border-top:1px solid var(--mp4-t-line)}
+.mp4-bd-proj-h{padding:0 8px}.mp4-bd-story{margin:0 8px 4px 32px;color:var(--mp4-fg2)}.mp4-bd-rows{margin:0;padding:0;border-top:0}.mp4-bd-row{padding:0 8px 0 32px;min-height:32px}.mp4-bd-more{padding:4px 8px 4px 32px;min-height:32px}
+.mp4-bd-msg{padding:8px 8px 8px 24px}.mp4-bd-msg+.mp4-bd-msg::before{left:24px;right:8px;border-top:1px solid var(--mp4-t-line)}
+.mp4-bd-msg-b>b{font-weight:400;color:var(--mp4-fg2)}.mp4-bd-unread .mp4-bd-msg-b>b{font-weight:600;color:var(--mp4-fg)}
+.mp4-bd-unread::after{content:"";position:absolute;left:8px;top:16px;width:8px;height:8px;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4176e6)}
+.mp4-bd-msg-ic{color:var(--dsw-alias-label-tertiary,var(--rx-gray-10))}.mp4-bd-msg>.mp4-kb-x{top:8px;right:8px}
 .mp4-tabpane.mp4-core{padding:16px 16px 24px;gap:16px;font-size:14px;line-height:24px;background:var(--mp4-bg)}.mp4-panel-body.mp4-core{gap:16px;font-size:14px;line-height:24px}
 .mp4-core .mp4-sec{gap:0}.mp4-core .mp4-sec>.mp4-k{margin:0 0 12px;padding:0 4px;font-size:16px;line-height:24px;font-weight:600;color:var(--mp4-fg)}
 .mp4-core .mp4-judge{font-size:14px;line-height:24px;padding:0 4px}
@@ -6227,7 +6713,7 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-swatch{all:unset;cursor:pointer;width:20px;height:20px;border-radius:999px;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.2)}.mp4-swatch-on{box-shadow:0 0 0 2px var(--rx-gray-1,#fff),0 0 0 3px var(--rx-gray-9)}
 .mp4-tpls{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}.mp4-tpl{all:unset;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 4px;border-radius:8px;border:.5px solid var(--mp4-hair);font-size:14px;line-height:24px}.mp4-tpl:hover{background:var(--mp4-hover)}.mp4-tpl-on{border-color:var(--rx-gray-12);background:var(--rx-gray-3)}
 .mp4-studio-gen{display:flex;gap:8px}.mp4-studio-gen input,.mp4-studio-input{flex:1;min-width:0;font:inherit;padding:4px 8px;border-radius:8px;border:.5px solid var(--mp4-hair2);background:var(--rx-gray-1,#fff);color:var(--mp4-fg)}
-.mp4-key{all:unset;cursor:pointer;padding:4px 12px;border-radius:8px;border:.5px solid var(--mp4-hair2);font-family:"SF Mono",Menlo,monospace;font-size:14px;line-height:24px}.mp4-key-on{border-color:var(--rx-amber-9);color:var(--rx-yellow-11)}
+.mp4-key{all:unset;cursor:pointer;padding:4px 12px;border-radius:8px;border:.5px solid var(--mp4-hair2);font-family:"SF Mono",Menlo,monospace;font-size:14px;line-height:24px}.mp4-key-on{border-color:var(--mp4-attn-dot);color:var(--mp4-attn)}
 .mp4-studio-foot{display:flex;align-items:center;justify-content:space-between;gap:8px}.mp4-studio-acts{display:flex;gap:8px}
 .mp4-sug-strong{background:var(--rx-gray-12);color:var(--rx-gray-1);border-color:var(--rx-gray-12)}.mp4-sug-strong:hover{background:var(--rx-gray-11)}
 .mp4-portrait{display:block}
@@ -6237,7 +6723,7 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-prow{all:unset;box-sizing:border-box;cursor:pointer;display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:12px;align-items:start;padding:12px 8px;border-bottom:.5px solid var(--mp4-hair)}.mp4-prow:hover{background:var(--mp4-hover)}.mp4-prow .mp4-pmark{margin-top:4px}
 .mp4-prow-main{display:flex;flex-direction:column;gap:4px;min-width:0}.mp4-prow-name{font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
 .mp4-prow-desc{font-size:14px;line-height:24px;color:var(--mp4-fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mp4-prow-meta{display:flex;align-items:center;gap:12px;font-size:14px;line-height:24px;color:var(--mp4-fg3);white-space:nowrap}.mp4-prow-meta>span{display:inline-flex;align-items:center;gap:4px}.mp4-prow-wait{color:var(--rx-yellow-11)}
+.mp4-prow-meta{display:flex;align-items:center;gap:12px;font-size:14px;line-height:24px;color:var(--mp4-fg3);white-space:nowrap}.mp4-prow-meta>span{display:inline-flex;align-items:center;gap:4px}.mp4-prow-wait{color:var(--mp4-attn)}
 .mp4-time{font-variant-numeric:tabular-nums;font-size:14px;line-height:24px}
 .mp4-check-mark{display:inline-flex;align-items:center;justify-content:center;height:20px}.mp4-check-todo{width:8px;height:8px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--mp4-fg3)}
 .mp4-setlist{display:flex;flex-direction:column;border:.5px solid var(--mp4-hair2);border-radius:8px;overflow:hidden}.mp4-setlist>*+*{border-top:.5px solid var(--mp4-hair)}.mp4-setlist,.mp4-setlist>*,.mp4-setlist>.mp4-setrow{flex-shrink:0}.mp4-setlist>:not(.mp4-setrow){padding:12px}
@@ -6251,7 +6737,7 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-fold>summary{list-style:none;display:flex;align-items:center;gap:4px;font-weight:500}.mp4-fold>summary::-webkit-details-marker{display:none}
 .mp4-fold>summary::before{content:"";flex:none;width:12px;height:12px;background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E") center/12px no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E") center/12px no-repeat;transition:transform 250ms ease-out}.mp4-fold[open]>summary::before{transform:rotate(90deg)}
 .mp4-agent-select,.mp4-studio-gen input,.mp4-studio-input,.mp4-btn,.mp4-key{border-color:var(--rx-gray-7)}
-.mp4-wrow-state{flex:none;font-weight:500;color:var(--rx-yellow-11);margin-right:8px}.mp4-wrow-state-failed{color:var(--rx-red-11)}
+.mp4-wrow-state{flex:none;font-weight:500;color:var(--mp4-attn);margin-right:8px}.mp4-wrow-state-failed{color:var(--rx-red-11)}
 .mp4-wgroup-n{margin-left:auto}.mp4-wgroup-head .mp4-wgroup-name{font-weight:500}
 .mp4-plist{border-top:none}
 .mp4-tree-row .mp4-more{opacity:0;transition:opacity 250ms ease-out}.mp4-tree-row:hover .mp4-more,.mp4-tree-row:focus-within .mp4-more,.mp4-more:has([aria-expanded=true]){opacity:1}
@@ -6265,7 +6751,7 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-index-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:8px}
 .mp4-index-head h1{margin:0;font-size:16px;line-height:24px}.mp4-index-head p{margin:4px 0 0;color:var(--mp4-fg3);font-size:14px;line-height:24px}
 .mp4-tile{flex:none;width:34px;height:34px;border-radius:8px;background:var(--mp4-fill);display:inline-flex;align-items:center;justify-content:center;color:var(--mp4-fg2)}
-.mp4-count{font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-count-wait{color:var(--rx-yellow-11);font-weight:500}
+.mp4-count{font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-count-wait{color:var(--mp4-attn);font-weight:500}
 /* inside a task's DSH Session */
 .mp4-tabpane{padding:16px 16px 24px;display:flex;flex-direction:column;gap:16px;font-size:14px;line-height:24px;height:100%;overflow:auto;box-sizing:border-box}
 .mp4-tab-title{margin:0;font-size:16px;line-height:24px;font-weight:600}
@@ -6278,17 +6764,17 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-inbox-item .mp4-inbox-chev{margin-top:4px;color:var(--mp4-fg3)}.mp4-inbox-item[aria-expanded="true"] .mp4-inbox-chev{transform:rotate(90deg)}
 .mp4-trig-button{background:none;border:0;font:inherit;text-align:left;cursor:pointer;color:inherit}.mp4-trig-button:hover .mp4-trig-title{color:var(--mp4-fg)}.mp4-trig-chev{flex:none;display:inline-flex;color:var(--mp4-fg3);transition:transform 250ms ease-out}.mp4-trig-button[aria-expanded="true"] .mp4-trig-chev{transform:rotate(90deg)}
 .mp4-trig-more{margin:0 0 8px 20px}.mp4-trig-list{margin:4px 0 0;padding-left:12px}.mp4-trig-item{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;min-width:0}.mp4-trig-item .mp4-clampbox{flex:1;min-width:0}.mp4-trig-files{flex-basis:100%;font-size:14px;color:var(--mp4-fg3);overflow-wrap:anywhere}
-.mp4-posted{font-size:14px;line-height:1.75;padding:4px 0}
+.mp4-posted{font-size:14px;line-height:1.75;padding:4px 0}.mp4-posted-short{display:none}.mp4-turnposts{display:flex;flex-direction:column;gap:12px;margin-bottom:8px}
 .mp4-ask{border:.5px solid var(--mp4-hair2);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;max-width:560px;font-size:14px;background:var(--mp4-bg);line-height:24px}
 .mp4-ask-done{border-color:var(--mp4-hair);font-size:14px;color:var(--mp4-fg2);display:block;line-height:24px}
 .mp4-dock-asks{display:flex;flex-direction:column;gap:8px;padding:12px max(var(--dsh-composer-side-clearance,16px),calc((100% - var(--dsh-composer-card-max-width,712px))/2)) 8px;background:linear-gradient(to bottom,transparent,var(--mp4-bg) 12px)}.mp4-dock-asks .mp4-ask{max-width:none;box-shadow:none}
-.mp4-ask-k{font-size:14px;font-weight:500;color:var(--rx-yellow-11);line-height:24px}.mp4-ask-q{font-weight:500}
+.mp4-ask-k{font-size:14px;font-weight:500;color:var(--mp4-attn);line-height:24px}.mp4-ask-q{font-weight:500}
 .mp4-opt{all:unset;box-sizing:border-box;cursor:pointer;display:flex;gap:12px;align-items:flex-start;padding:8px 12px;border:.5px solid var(--mp4-hair);border-radius:8px;font-size:14px;line-height:24px}.mp4-opt:hover{background:var(--mp4-hover)}.mp4-opt:disabled{opacity:.6;cursor:default}
 .mp4-opt-mark{flex:none;width:12px;height:12px;margin-top:4px;border:1.5px solid var(--mp4-fg3);border-radius:50%}
 /* left column additions */
 .mp4-entry{position:relative;display:inline-flex}
 
-.mp-workspace-recent .mp4-dot{margin-top:8px}
+.mp-workspace-recent .mp4-dot{margin-top:0}
 /* Our cards on DSH's 开始 page: DSH's own guide card, and the cell of a card that belongs to another level hidden */
 .mp4-guide-entry{box-sizing:border-box;width:100%;min-height:40px;display:flex;align-items:center;gap:12px;padding:8px 20px;color:var(--dsw-alias-label-primary,var(--rx-gray-12));font:inherit;text-align:left;background:var(--dsw-alias-bg-layer-1,#fff);border:.5px solid var(--dsw-alias-border-l3,var(--rx-gray-6));border-radius:var(--dsl-guide-entry-radius,12px);cursor:pointer}
 .mp4-guide-entry:hover{background:var(--dsw-alias-interactive-bg-hover,var(--rx-gray-3))}
@@ -6309,6 +6795,16 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-setline-k{min-width:0;font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg);overflow-wrap:anywhere}.mp4-setline-plain{font-weight:400}
 .mp4-setline-v{flex:none;max-width:60%;text-align:right;font-size:14px;line-height:24px;color:var(--mp4-fg3);overflow-wrap:anywhere}
 .mp4-setline-select.mp4-agent-select{width:auto;max-width:100%;min-width:180px}
+.mp4-join{display:flex;flex-direction:column;gap:12px;border:.5px solid var(--mp4-hair2);border-radius:12px;padding:16px}
+.mp4-join-who{display:flex;flex-direction:column;font-size:14px;line-height:24px}.mp4-join-who b{font-weight:500;overflow-wrap:anywhere}.mp4-join-who small,.mp4-join-digits span{font-size:14px;line-height:24px;opacity:.75}
+.mp4-join-digits{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}.mp4-join-digits strong{font-size:16px;line-height:24px;font-weight:600;letter-spacing:.12em;font-variant-numeric:tabular-nums}
+.mp4-join-acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
+.mp4-pc-v{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px 12px;max-width:70%}
+.mp4-pc .mp4-setline-k>span{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.mp4-pc .mp4-setline{flex-wrap:wrap}.mp4-pc .mp4-setline-k{flex:1 1 140px}.mp4-pc .mp4-setline-v{max-width:100%;justify-content:flex-start}
+.mp4-pc-dot{flex:none;width:6px;height:6px;border-radius:4px;background:var(--rx-gray-8)}.mp4-pc-on{background:var(--rx-green-9)}
+.mp4-pc-name{font:inherit;color:inherit;background:var(--mp4-bg);border:.5px solid var(--mp4-hair2);border-radius:8px;padding:4px 8px;width:100%;max-width:220px}
+.mp4-mem-link.mp4-danger{color:var(--rx-red-11)}
 .mp4-setlist>.mp4-setfold{padding:0}.mp4-setfold>summary{list-style:none;cursor:pointer}.mp4-setfold>summary::-webkit-details-marker{display:none}.mp4-setfold>summary:hover{background:var(--mp4-hover)}.mp4-setfold[open]>summary{border-bottom:.5px solid var(--mp4-hair)}.mp4-setfold>.mp4-prompt{margin:0;padding:12px;max-height:320px;overflow:auto;border:0;border-radius:0}
 div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){display:none}
 /* Below 768px DSH always fills the window with its right panel (RightbarSeat's autoFullscreen): its "exit fullscreen" button can only close the panel, like the collapse button, and a split leaves two columns too narrow to use, while its icon is all but the collapse one. Keep the one way out. Wider windows keep all three; a split stays on its shortcut and on dragging a tab. */
@@ -6361,7 +6857,38 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-mark{display:block;image-rendering:pixelated}.mp4-mark-working rect:nth-child(n+46){animation:mp4-mark-blink 960ms steps(1,end) infinite}@keyframes mp4-mark-blink{50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.mp4-mark-working rect{animation:none}}
 .mp4-letter-av{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;border-radius:8px;font-weight:600;line-height:1;color:color-mix(in srgb,var(--av-tint) 70%,var(--rx-gray-12));background-color:color-mix(in srgb,var(--av-tint) 16%,var(--rx-gray-1));background-image:repeating-conic-gradient(color-mix(in srgb,var(--av-tint) 10%,transparent) 0 25%,transparent 0 50%);background-size:4px 4px}
 .mp4-file-filter{height:32px;border-radius:8px;background:var(--mp4-fill);border-color:transparent}.mp4-file-filter:focus{background:var(--rx-gray-1);border-color:var(--rx-gray-7);box-shadow:none}.mp4-file-filter::-webkit-search-cancel-button{filter:grayscale(1);opacity:.45;cursor:pointer}
-.mp4-row.mp4-row-line{display:flex;align-items:center;gap:8px;min-height:32px;padding:8px 8px;border-radius:8px}.mp4-row-line .mp4-row-title{flex:1;min-width:0;font-size:14px;line-height:24px;font-weight:400;color:var(--mp4-fg)}.mp4-row-line .mp4-time{flex:none;font-size:14px;line-height:24px}.mp4-row-line.mp4-row-on{background:var(--rx-gray-3)}
+.mp4-row.mp4-row-line{display:flex;align-items:center;gap:8px;min-height:32px;padding:8px 8px;border-radius:8px}.mp4-row-line .mp4-row-title{flex:1;min-width:0;font-size:14px;line-height:24px;font-weight:400;color:var(--mp4-fg)}.mp4-row-line .mp4-time{flex:none;font-size:14px;line-height:24px}.mp4-row-line.mp4-row-on{background:var(--rx-gray-3)}.mp4-row-line .mp4-row-main{flex:1;min-width:0;display:flex;flex-direction:column}.mp4-row-line .mp4-row-main .mp4-row-title{flex:none}.mp4-row-line .mp4-row-now{font-size:14px;line-height:24px;color:var(--rx-gray-11)}.mp4-row.mp4-row-line:has(.mp4-row-now){align-items:flex-start}
+[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="turn-tail"]:has(~ [data-chat-flow-kind="turn-tail"]):not(:has(.mp4-turnposts)){opacity:0;transition:opacity 150ms ease-out}[data-chat-flow]:has(.mp4-trig) [data-chat-flow-kind="turn-tail"]:has(~ [data-chat-flow-kind="turn-tail"]):not(:has(.mp4-turnposts)){max-height:0;margin-top:0!important;overflow:hidden;transition:opacity 150ms ease-out,max-height 150ms ease-out,margin-top 150ms ease-out}[data-chat-flow]:has(.mp4-trig) [data-chat-flow-kind="assistant-step"]:hover + [data-chat-flow-kind="turn-tail"]:not(:has(.mp4-turnposts)),[data-chat-flow]:has(.mp4-trig) [data-chat-flow-kind="turn-tail"]:not(:has(.mp4-turnposts)):is(:hover,:focus-within){max-height:48px;margin-top:12px!important}[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="assistant-step"]:hover + [data-chat-flow-kind="turn-tail"],[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="turn-tail"]:hover,[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="turn-tail"]:focus-within{opacity:1}.mp4-row-progress{flex:none;font-size:14px;line-height:24px;padding:0 8px;border-radius:8px;background:var(--rx-gray-3);color:var(--rx-gray-11);font-variant-numeric:tabular-nums}
+.mp4-tgroups{display:flex;flex-direction:column;gap:16px}.mp4-tgroups .mp4-sec{gap:0}.mp4-tgroups .mp4-sec>.mp4-k{margin:0 0 4px;padding:0 8px;font-size:14px;line-height:24px;font-weight:500;color:var(--rx-gray-11)}
+/* 2026-12-11 Claude Projects' structure in DSH's own look: DSH's label, border, hover and state tokens (they follow its light and dark themes), DSH's radii, no colour of our own */
+.mp4-tabpane .mp4-tgroups{--mp4-fg:var(--dsw-alias-label-primary,var(--rx-gray-12));--mp4-fg2:var(--dsw-alias-label-secondary,var(--rx-gray-11));--mp4-fg3:var(--dsw-alias-label-tertiary,var(--rx-gray-10));--mp4-hover:var(--dsw-alias-interactive-bg-hover,var(--mp4-t-hover));--mp4-on:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));--mp4-hair:var(--dsw-alias-border-l1,var(--mp4-t-line));--mp4-hair2:var(--dsw-alias-border-l2,var(--mp4-t-border))}
+.mp4-tsearch{display:flex;align-items:center;gap:8px;padding:4px 12px;border-radius:var(--dsw-radius-sm,8px);background:var(--mp4-hover);color:var(--mp4-fg3)}.mp4-tsearch:focus-within{box-shadow:0 0 0 1px var(--dsw-alias-state-business-primary,#4176e6)}.mp4-tsearch input{all:unset;flex:1;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-tsearch input::placeholder{color:var(--mp4-fg3)}
+.mp4-tsearch-none{margin:0;padding:8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}
+.mp4-outs{display:flex;flex-direction:column;gap:4px}
+.mp4-recent{display:flex;gap:8px;overflow-x:auto;scrollbar-width:thin;padding:0 0 4px}.mp4-recent>.mp4-fcard{flex:none;width:160px}
+.mp4-fcard{all:unset;box-sizing:border-box;cursor:pointer;display:flex;flex-direction:column;min-width:0;overflow:hidden;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg))}.mp4-fcard:hover{background:var(--mp4-hover)}.mp4-fcard:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px}
+.mp4-fcard-foot{display:flex;align-items:center;gap:8px;min-width:0;padding:4px 12px 8px}.mp4-fcard-name{flex:1;font-size:14px;line-height:24px;color:var(--mp4-fg);min-width:0}.mp4-fcard-time{flex:none;font-size:14px;line-height:24px;color:var(--mp4-fg3)}
+.mp4-fcard-pic{position:relative;display:block;margin:8px 8px 0}.mp4-fcard-pic>.mp4-thumb{height:80px;border-radius:var(--dsw-radius-sm,8px) var(--dsw-radius-sm,8px) 0 0;border-bottom:0}
+.mp4-new{position:absolute;left:4px;top:4px;padding:0 4px;border-radius:var(--dsw-radius-xs,4px);background:var(--dsw-alias-state-business-primary,#4176e6);color:#fff;font-size:14px;line-height:24px;transform:scale(.75);transform-origin:0 0;pointer-events:none}
+.mp4-thumb-none{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:0 8px;color:var(--mp4-fg3);font-size:14px;line-height:24px}.mp4-thumb-none>.mp4-ell{max-width:100%}
+.mp4-fcard-all{align-items:center;justify-content:center;min-height:120px;font-size:14px;line-height:24px;color:var(--mp4-fg2)}
+.mp4-thumb{position:relative;display:block;overflow:hidden;height:72px;border-radius:var(--dsw-radius-sm,8px);background:var(--mp4-hover);border:1px solid var(--mp4-hair)}.mp4-thumb img{display:block;width:100%;height:100%;object-fit:cover}
+.mp4-thumb-text{position:absolute;left:8px;top:4px;width:calc(200% - 32px);font-size:14px;line-height:24px;color:var(--mp4-fg2);white-space:pre-wrap;word-break:break-all;transform:scale(.5);transform-origin:0 0;pointer-events:none}
+.mp4-thumb-kind{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-family:var(--dsh-font-family-code-default,monospace);font-size:14px;line-height:24px;color:var(--mp4-fg3)}
+.mp4-tgroup{display:flex;flex-direction:column}
+.mp4-tgroup-head{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:4px;padding:4px 8px;border-radius:var(--dsw-radius-sm,8px);font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-tgroup-head:hover{background:var(--mp4-hover);color:var(--mp4-fg2)}.mp4-tgroup-head:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6)}
+.mp4-trow{display:flex;flex-direction:column;border-radius:var(--dsw-radius-sm,8px)}.mp4-trow-on>.mp4-row{background:var(--mp4-on)}.mp4-trow .mp4-row-now{color:var(--mp4-fg3)}
+.mp4-row-head{display:flex;align-items:center;gap:8px;min-width:0}.mp4-row-head .mp4-row-title{flex:0 1 auto}
+.mp4-row-pc{position:relative;flex:none;display:inline-flex;color:var(--mp4-fg3)}.mp4-row-pc-dot{position:absolute;right:-4px;top:-4px;width:8px;height:8px;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4176e6);box-shadow:0 0 0 2px var(--dsw-alias-bg-base,#fff)}
+.mp4-trow-outs{position:relative;display:flex;gap:8px;margin:4px 8px 12px 36px}.mp4-trow-outs::before{content:"";position:absolute;left:-21px;top:-16px;width:16px;height:56px;border-left:1px solid var(--mp4-hair2);border-bottom:1px solid var(--mp4-hair2);border-bottom-left-radius:8px}
+.mp4-trow-out{all:unset;box-sizing:border-box;cursor:pointer;position:relative;display:block;flex:0 1 128px;min-width:64px;margin:0;padding:0;overflow:hidden;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg))}.mp4-trow-out:hover{background:var(--mp4-hover)}.mp4-trow-out:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6)}
+.mp4-trow-out .mp4-thumb{height:80px;border:0;border-radius:0;background:transparent}.mp4-trow-out .mp4-thumb-none{background:var(--mp4-hover)}
+.mp4-trow-out .mp4-thumb-none{align-items:flex-start;justify-content:space-between;padding:8px}.mp4-thumb-none>.mp4-ell{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-trow-out-more>.mp4-thumb{opacity:.35}.mp4-trow-out-more>.mp4-thumb>*{visibility:hidden}.mp4-trow-out-plus{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
+.mp4-task-manage{display:flex;flex-direction:column;gap:4px;padding:8px 0}.mp4-task-manage-acts{display:flex;gap:16px}.mp4-task-rename{display:flex;gap:8px;align-items:center}.mp4-task-rename .mp4-input{flex:1;min-width:0}
+.mp-lead{all:unset;box-sizing:border-box;display:flex;align-items:flex-end;gap:4px;max-width:100%;margin:0 0 4px -4px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary,var(--rx-gray-10))}.mp-lead-line{flex:none;margin-bottom:4px;color:var(--dsw-alias-border-l3,var(--rx-gray-7))}.mp-lead-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-secondary,var(--rx-gray-11))}button.mp-lead:hover .mp-lead-title{text-decoration:underline;text-underline-offset:4px}button.mp-lead:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px;border-radius:var(--dsw-radius-xs,4px)}.mp-lead-off{color:var(--dsw-alias-label-caption,var(--rx-gray-8))}
+.mp4-empty{display:flex;flex-direction:column;align-items:center;gap:4px;margin:48px auto 0;max-width:280px;text-align:center}.mp4-empty-icon{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin-bottom:8px;border-radius:12px;background:var(--rx-gray-3);color:var(--rx-gray-11)}.mp4-empty-title{margin:0;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}.mp4-empty-body{margin:0;font-size:14px;line-height:24px;color:var(--rx-gray-11)}
 .mp-retention-dialog .mp-handoff-form>label{margin:0;padding:12px 16px;border:.5px solid var(--rx-gray-6);background:var(--rx-gray-1)}.mp-retention-dialog .mp-handoff-form>label+label{margin-top:-16px;border-top-width:0}.mp-retention-dialog .mp-handoff-form>label:first-of-type{border-radius:12px 12px 0 0}.mp-retention-dialog .mp-handoff-form>label:last-of-type{border-radius:0 0 12px 12px}.mp-retention-dialog .mp-handoff-form>label:first-of-type:last-of-type{border-radius:12px}
 .mp4-seg{flex:none;display:inline-flex;gap:4px;padding:4px;border-radius:8px;background:var(--rx-gray-3)}.mp4-seg>button{all:unset;cursor:pointer;padding:4px 12px;border-radius:8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-seg>button.mp4-seg-on{background:var(--rx-gray-1,#fff);color:var(--mp4-fg);font-weight:500;box-shadow:0 0 0 .5px var(--rx-gray-6)}.mp4-seg>button:disabled{opacity:.45;cursor:default}.mp4-seg>button:focus-visible{outline:2px solid var(--rx-blue-9);outline-offset:1px}
 .mp4-kb{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;align-items:start}
@@ -6709,8 +7236,10 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 			for (const tab of MIRA_TABS) { tabType(tab.id, tab.kind, tab.title, { id: tab.id, order: tab.order, description: () => tab.desc }, tab.quiet ? "quiet" : "mira"); tabBody(tab.id, tab.body); }
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-suggestions", order: 5, locale: NS, inject: (sessionId) => ({ sessionId }) }, MiraSuggestions)), "mira-projects: Mira suggestions");
 			// Inside a task: what it waits on the owner to decide, above the composer.
+			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-task-status", order: -1, locale: NS, inject: (sessionId) => ({ sessionId }) }, TaskStatusDock)), "mira-projects: task status");
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-task-decisions", order: 4, locale: NS, inject: (sessionId) => ({ sessionId }) }, TaskDecisionDock)), "mira-projects: task decisions");
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-task-elsewhere", order: 3.5, locale: NS, inject: (sessionId) => ({ sessionId }) }, TaskElsewhereDock)), "mira-projects: task elsewhere");
+			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-wakes", order: 3.6, locale: NS, inject: (sessionId) => ({ sessionId }) }, WakesDock)), "mira-projects: self-set wakes");
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-shot", order: 2, locale: NS, inject: (sessionId) => ({ sessionId }) }, ShotDock)), "mira-projects: screenshot dock");
 			ctx.effect(() => { const on = () => { void takeShot(); }; on(); window.addEventListener("hashchange", on); return () => window.removeEventListener("hashchange", on); }, "mira-projects: screenshot ask");
 			ctx.effect(() => {
@@ -6752,11 +7281,12 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 			// The plugin's own tools read as cards in the conversation instead of raw calls.
 			const views = { request_decision: DecisionToolView, update_card: UpdateCardView, inbox_read: InboxReadView, post_message: PostMessageView, message_coordinator: MessageCoordinatorView, withdraw_decision: WithdrawDecisionView,
 				open_thread: OpenThreadView, add_member: AddMemberView, message_thread: MessageThreadView, list_threads: ListThreadsView, read_thread: ReadThreadView, no_reply: NoReplyView };
+			ctx.effect(() => ctx.slots.inject("conversation.chat.turnTail", () => ctx.slots.register({ name: "conversation.chat.turnTail", id: "mira-projects-posts", order: -10, priority: 10, locale: NS }, TurnPostsTail)), "mira-projects: replies below a finished turn");
 			for (const [tool, View] of Object.entries(views)) ctx.effect(() => ctx.slots.inject("tool.call.toolview", () => ctx.slots.register({ name: "tool.call.toolview", key: tool, locale: NS, inject: (sessionId) => ({ sessionId }) }, View)), `mira-projects: ${tool} view`);
 			// No floating pet (the owner, 2026-11-18 night: 「右下角的悬浮球这个功能就关掉」): the pixel figure is the assistant's
 			// avatar only. MiraBall stays in the code, unregistered.
 			// The assistant's avatar at the head of its own conversation.
-			ctx.effect(() => ctx.slots.inject("conversation.session.header.actions", () => ctx.slots.register({ name: "conversation.session.header.actions", id: "mira-avatar", order: 0, locale: NS, inject: (sessionId) => ({ sessionId }) }, MiraHeaderAvatar)), "mira-projects: assistant avatar in its conversation");
+			if (SHOW_AVATAR) ctx.effect(() => ctx.slots.inject("conversation.session.header.actions", () => ctx.slots.register({ name: "conversation.session.header.actions", id: "mira-avatar", order: 0, locale: NS, inject: (sessionId) => ({ sessionId }) }, MiraHeaderAvatar)), "mira-projects: assistant avatar in its conversation");
 			ctx.effect(() => ctx.slots.inject("shell.overlay", () => ctx.slots.register({ name: "shell.overlay", id: "mira-studio", order: 60 }, LookStudioHost)), "mira-projects: look studio");
 			// The summon key (⌥M unless the owner picked another or none): a capture listener, as DSH's shortcut service refuses some combinations.
 			ctx.effect(() => {
@@ -6826,9 +7356,9 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.apply = apply;
 		exports.inject = inject;
 		exports.executionRows = executionRows;
-		exports.livePosts = livePosts;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
-		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
+		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;

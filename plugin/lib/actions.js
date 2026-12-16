@@ -3,20 +3,29 @@
  * Each command appends events with their recipients and wakes those recipients.
  */
 
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { CARD_ACTIONS, CARD_KINDS, COORDINATOR, MEMORY_SECTIONS, MIRA, PRIORITIES, THREAD_STATES, THREAD_INPUTS_MAX, dayKey, workerKey, EXECUTOR_ID, EXECUTOR_MEMBER } from './store.js'
 import { ThreadWorkspaces, workspaceAt, workspaceChanges } from './worktrees.js'
 import { ownerIcon } from './project-icons.js'
-import { RUNTIME_LABELS } from './external-runtime.js'
+import { EXTERNAL_PROVIDERS, RUNTIME_LABELS, runnerSlot } from './external-runtime.js'
+import { COMPUTER_PLATFORMS, HOST, placeOf } from './computers.js'
 import { normalizeGitlab } from './gitlab.js'
 import { normalizeMembers, pickModel, sameModelSelection } from './members.js'
 import { dedupeMaterials, sharedMaterial } from './materials.js'
 
 const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
+/** Self-set wakes (schedule_wake): how soon, how far, how many waiting, how many fired in a day. */
+export const WAKE_MIN_MS = 2 * 60_000
+const WAKE_MAX_MS = 30 * 24 * 3600_000
+const WAKE_PENDING = 3
+const WAKE_DAILY = 12
+/** Project notes (memory_note): how many subjects, how long one write and one note may be. */
+export const NOTE_LIMITS = { subjects: 40, write: 2000, note: 4000 }
 const MAX_OPEN_CARDS = 6
 const DAILY_CARDS = 3
 /** Earlier owner messages whose pictures/files may be carried into a task opened from the current turn. */
@@ -516,12 +525,16 @@ export class Actions {
    */
   setTaskRunner({ projectId, threadId, provider }) {
     const { project, thread, key, open } = this.ownedTask(projectId, threadId)
-    if (!Object.hasOwn(RUNTIME_LABELS, provider)) throw new Error('执行者只能是 dsh、claude 或 codex')
+    if (!Object.hasOwn(RUNTIME_LABELS, provider)) throw new Error('执行者只能是 DSH，或这台机器上装了的 Claude Code、Codex、Kimi Code 这类编程助手')
     const from = this.runnerOf(project, key)
     if (provider === from) return { ok: true, unchanged: true, runner: from }
     if (provider !== 'dsh') {
       if (!this.driver.external) throw new Error('当前环境未开启外部执行')
-      if (!this.driver.external.available()[provider]) throw new Error(`这台机器没装 ${RUNTIME_LABELS[provider]}`)
+      const place = placeOf(project, key)
+      if (place !== null) {
+        const record = this.driver.computers?.get(place)
+        if (!this.driver.computers?.info(place)?.executors[provider]) throw new Error(`「${record?.name ?? '那台电脑'}」上没有 ${RUNTIME_LABELS[provider]}`)
+      } else if (!this.driver.external.available()[provider]) throw new Error(`这台机器没装 ${RUNTIME_LABELS[provider]}`)
     }
     // The incoming executor is told what happened since it last had this task; one that never had it, since the task began.
     const last = project.events.findLast(e => e.type === 'thread.runner' && e.threadId === threadId && e.from === provider)
@@ -561,6 +574,111 @@ export class Actions {
   }
 
   /**
+   * Pick the model one task's outside runner uses, from that runner's menu; `model: "default"` goes back to the configured
+   * one. Kept per runner, so switching runners keeps each one's pick. No wake: the runner's next round opens on it.
+   */
+  setTaskRunnerModel({ projectId, threadId, runner, model }) {
+    const { project, thread, key } = this.ownedTask(projectId, threadId)
+    if (!EXTERNAL_PROVIDERS.includes(runner)) throw new Error('这里只给外部执行者选模型')
+    // The same runner on another computer is another installation with its own models, so its pick is kept apart.
+    const place = placeOf(project, key), slot = runnerSlot(runner, place)
+    let value = null
+    if (model !== 'default') {
+      const menu = this.driver.external?.modelMenu?.(runner, place)
+      if (typeof model !== 'string' || !menu?.choices.some(choice => choice.id === model)) throw new Error(`${RUNTIME_LABELS[runner]} 没有这个模型：${model}`)
+      value = model
+    }
+    if ((thread.runnerModels?.[slot] ?? null) === value) return { ok: true, unchanged: true, runner, model: value }
+    this.store.append(projectId, { type: 'thread.runner_model', threadId, runner: slot, model: value, by: { kind: 'human', id: 'owner' } })
+    // A switch of executor was just made and has not gone out yet: give the owner time for this choice too.
+    this.driver.settle?.(projectId, key)
+    return { ok: true, runner, model: value }
+  }
+
+  // ------------------------------------------------------------- v4 computers: where a task runs (computers.js)
+
+  computersOnly() {
+    if (!this.driver.computers) throw new Error('当前环境没有开启电脑')
+    return this.driver.computers
+  }
+
+  /**
+   * Which computer one task runs on: null is this machine. No wake: its next round goes there. A task that was waiting for
+   * another computer is looked at again.
+   */
+  setTaskComputer({ projectId, threadId, computerId }) {
+    const { project, thread, key } = this.ownedTask(projectId, threadId), computers = this.computersOnly()
+    const next = typeof computerId === 'string' && computerId ? computers.owned(computerId).id : null
+    if (thread.computer !== undefined && thread.computer === next) return { ok: true, unchanged: true, computerId: next }
+    const from = placeOf(project, key)
+    this.store.append(projectId, { type: 'thread.computer', threadId, computerId: next, from, by: { kind: 'human', id: 'owner' } })
+    if (this.store.unread(project, key).length) this.driver.schedule(projectId, key, 'handoff')
+    return { ok: true, computerId: next }
+  }
+
+  /** Whether a project may use a computer, and which of that computer's folders it works in (null: its own folder there). */
+  setProjectComputer({ projectId, computerId, use, folderId }) {
+    const project = this.store.get(projectId), computers = this.computersOnly()
+    if (project.hub) throw new Error('没有这个项目')
+    const record = computers.owned(computerId)
+    if (use === false) {
+      if (project.defaultComputer === computerId) this.store.append(projectId, { type: 'project.computer.default', computerId: null, by: { kind: 'human', id: 'owner' } })
+      if (project.computers.has(computerId)) this.store.append(projectId, { type: 'project.computer', computerId, use: false, by: { kind: 'human', id: 'owner' } })
+      return { ok: true }
+    }
+    const folder = typeof folderId === 'string' && folderId ? folderId : null
+    if (folder !== null && !computers.info(computerId)?.folders.some(f => f.id === folder)) throw new Error(`「${record.name}」上没有这个文件夹`)
+    const before = project.computers.get(computerId)
+    if (before && before.folderId === folder) return { ok: true, unchanged: true }
+    this.store.append(projectId, { type: 'project.computer', computerId, use: true, folderId: folder, by: { kind: 'human', id: 'owner' } })
+    return { ok: true }
+  }
+
+  /** The computer a project's new tasks run on; null is this machine. Choosing one also opens it to the project. */
+  setProjectDefaultComputer({ projectId, computerId }) {
+    const project = this.store.get(projectId), computers = this.computersOnly()
+    if (project.hub) throw new Error('没有这个项目')
+    const next = typeof computerId === 'string' && computerId ? computers.owned(computerId).id : null
+    if (next !== null && !project.computers.has(next)) this.setProjectComputer({ projectId, computerId: next, use: true })
+    if ((project.defaultComputer ?? null) !== next) this.store.append(projectId, { type: 'project.computer.default', computerId: next, by: { kind: 'human', id: 'owner' } })
+    return { ok: true, computerId: next }
+  }
+
+  /**
+   * The computer an assistant asked a new task to run on. It needs a mark from the owner: the project is opened to that
+   * computer, or one of the owner's own cited messages names it. A name in anyone else's text is not one.
+   */
+  computerFor(project, ref, cited) {
+    const computers = this.computersOnly(), record = computers.find(ref)
+    if (record === undefined) {
+      const names = computers.view().map(c => c.name)
+      throw new Error(names.length ? `没有这台电脑：${ref}；可选：${names.join('、')}` : '他还没有接上任何电脑：页面「助理设置 → 电脑」里可以添加')
+    }
+    const kind = (COMPUTER_PLATFORMS[record.platform] ?? '').toLowerCase(), only = computers.view().length === 1
+    const named = cited.map(id => project.messages.get(id)).some(m => {
+      if (m?.author?.kind !== 'human') return false
+      const said = String(m.text ?? '').toLowerCase()
+      return said.includes(record.name.toLowerCase()) || (kind && said.includes(kind)) || (only && said.includes('电脑'))
+    })
+    if (!named && !project.computers.has(record.id) && computers.here()?.computer?.id !== record.id) throw new Error(`他没有在引用的原话里点名「${record.name}」，现在也没在用它，这个项目也没有打开它。把他点名这台电脑的那句原话放进 cite_message_ids；没有这句话就不要派到他的电脑上，照常开任务。`)
+    return record.id
+  }
+
+  /** An assistant puts a task on one of the owner's computers, or back on this machine. It is told, and its next round runs there. */
+  moveTask(project, { threadId, computer, by }) {
+    const thread = project.threads.get(threadId), computers = this.computersOnly()
+    if (thread === undefined) throw new Error('没有这个任务')
+    if (thread.resolved || thread.state === 'done') throw new Error('这个任务已经结束了，换不了地方。要接着做就新开一个任务')
+    const key = workerKey(threadId), from = placeOf(project, key), record = computers.find(computer)
+    if (record === undefined) throw new Error(`没有这台电脑：${computer ?? ''}；可选：${[...computers.view().map(c => c.name), ...(computers.host ? [computers.host.name] : [])].join('、')}`)
+    if (!computers.allows(project, record.id)) throw new Error(`这个项目没有打开「${record.name}」。要用，请他在项目设置的「电脑」里打开`)
+    const next = record.id === HOST ? null : record.id
+    if (next === from) return { unchanged: true, name: record.name, computerId: next }
+    this.commit(project.id, { type: 'thread.computer', threadId, computerId: next, from, by: { kind: 'assistant', id: by }, to: [key] }, 'computer')
+    return { name: record.name, computerId: next }
+  }
+
+  /**
    * The owner takes the task: from now on nothing is dispatched to its executor, and what arrives waits in its inbox.
    * A turn already running is not cut off; `busy` says so, and it is the last one until the task is handed back.
    */
@@ -584,6 +702,106 @@ export class Actions {
     return { ok: true }
   }
 
+  /**
+   * Claude Projects reopens a finished thread when someone writes in it. A done or archived task goes back to work when the
+   * owner writes in it, when the project assistant or another task passes something to it, or when its own executor takes
+   * it up again. Done still needs the owner's acceptance afterwards. A GitLab task whose MR is merged stays closed: its
+   * branch is gone into the project, and the follow-up is a new task.
+   */
+  reopenable(project, thread) {
+    return !(project.gitlab && thread.gitlab?.status === 'merged')
+  }
+
+  reopenThread(project, threadId, by, why) {
+    const thread = project.threads.get(threadId)
+    if (thread === undefined || (thread.state !== 'done' && thread.resolved !== true)) return false
+    if (!this.reopenable(project, thread)) throw new Error(`任务「${thread.title.slice(0, 24)}」的改动已经合并，不能重新打开；后续请开新任务`)
+    this.commit(project.id, {
+      type: 'thread.reopened', threadId, from: thread.state, archived: thread.resolved === true, by, why,
+      // The project assistant hears of it at once only when it did not do it itself.
+      ...(by?.id === COORDINATOR ? {} : { digest: true }), to: [],
+    }, 'thread_state')
+    return true
+  }
+
+  /**
+   * An assistant asks to be woken later, as Claude can schedule its own check-in: after a delay or at a time, with a note
+   * it will read then. Bounded so it cannot poll: at least WAKE_MIN_MS ahead, at most 30 days, three waiting at a time,
+   * and no more than WAKE_DAILY fired for the same assistant in a day.
+   */
+  scheduleWake(project, key, { delay_minutes, at, note } = {}) {
+    if (key !== COORDINATOR && !key.startsWith('w:')) throw new Error('只有项目助理和任务能给自己定提醒')
+    const words = typeof note === 'string' ? note.trim() : ''
+    if (!words || words.length > 200) throw new Error('note 写一句到时候要看什么，200 字以内')
+    if ((delay_minutes === undefined) === (at === undefined)) throw new Error('delay_minutes 和 at 填一个')
+    const now = Date.now()
+    const dueAt = delay_minutes !== undefined ? now + Number(delay_minutes) * 60_000 : Date.parse(String(at))
+    if (!Number.isFinite(dueAt)) throw new Error('时间看不懂：at 写成 2026-12-15T09:00:00+08:00 这样，或者用 delay_minutes')
+    if (dueAt < now + WAKE_MIN_MS) throw new Error(`最早 ${WAKE_MIN_MS / 60_000} 分钟以后`)
+    if (dueAt > now + WAKE_MAX_MS) throw new Error('最多定到 30 天以后')
+    const mine = [...project.wakes.values()].filter(w => w.key === key)
+    if (mine.filter(w => w.status === 'pending').length >= WAKE_PENDING) throw new Error(`已经有 ${WAKE_PENDING} 个提醒在等：先 cancel_wake 不要的那个`)
+    if (mine.filter(w => w.status === 'fired' && w.closedAt > now - 24 * 3600_000).length >= WAKE_DAILY) throw new Error('今天给自己定的提醒已经够多了：别轮询，等事情有了动静你会被叫醒')
+    const wakeId = 'k_' + randomUUID().replaceAll('-', '').slice(0, 10)
+    this.store.append(project.id, { type: 'wake.scheduled', wakeId, key, threadId: key.startsWith('w:') ? key.slice(2) : null, dueAt, note: words, by: this.author(project, key), to: [] })
+    return { wakeId, dueAt }
+  }
+
+  /**
+   * A task (or any assistant) writes project memory itself, as a Claude Projects thread can: one note per subject. append
+   * adds to it; replace and delete need the version the writer read, so two writers never silently overwrite each other.
+   * The memory assistant's own sections are separate and untouched.
+   */
+  writeMemoryNote(project, key, { subject, text: body, mode = 'append', expected_version } = {}) {
+    const name = typeof subject === 'string' ? subject.replace(/\s+/g, ' ').trim() : ''
+    if (!name || name.length > 40) throw new Error('subject 写一个主题名，一行，40 字以内（比如「发布会安排」「代码约定」）')
+    if (!['append', 'replace', 'delete'].includes(mode)) throw new Error('mode 只能是 append、replace 或 delete')
+    const current = project.memoryNotes.get(name)
+    const version = current?.version ?? 0
+    if (expected_version !== undefined && expected_version !== version) throw new Error(`「${name}」已经是第 ${version} 版（别人刚改过）：先 memory_read 读最新的，合并后再写`)
+    if (mode !== 'append' && expected_version === undefined) throw new Error(`${mode} 要带 expected_version（你读到的版本号，新主题填 0）`)
+    const by = this.author(project, key)
+    if (mode === 'delete') {
+      if (!current) throw new Error('没有这个主题')
+      this.store.append(project.id, { type: 'memory.note.removed', subject: name, version, by, to: [] })
+      return { subject: name, version: 0 }
+    }
+    const words = typeof body === 'string' ? body.trim() : ''
+    if (!words || words.length > NOTE_LIMITS.write) throw new Error(`text 一次最多 ${NOTE_LIMITS.write} 字`)
+    const next = mode === 'append' && current ? `${current.text}\n${words}` : words
+    if (next.length > NOTE_LIMITS.note) throw new Error(`「${name}」会超过 ${NOTE_LIMITS.note} 字：读出来精简合并后用 replace 重写`)
+    if (!current && project.memoryNotes.size >= NOTE_LIMITS.subjects) throw new Error(`项目笔记已经有 ${NOTE_LIMITS.subjects} 个主题：写进相近的主题，或删掉过时的`)
+    this.store.append(project.id, { type: 'memory.note.written', subject: name, text: next, version: version + 1, mode, by, to: [] })
+    return { subject: name, version: version + 1 }
+  }
+
+  /** The assistant takes back its own wake; the owner may take back any. */
+  cancelWake(project, by, wakeId, key) {
+    const wake = project.wakes.get(wakeId)
+    if (wake === undefined || wake.status !== 'pending') throw new Error('没有这个还在等的提醒')
+    if (key !== undefined && wake.key !== key) throw new Error('只能取消你自己定的提醒')
+    this.store.append(project.id, { type: 'wake.cancelled', wakeId, by, to: [] })
+    return { ok: true }
+  }
+
+  ownerCancelWake({ projectId, wakeId }) {
+    return this.cancelWake(this.store.get(projectId), { kind: 'human', id: 'owner' }, wakeId)
+  }
+
+  /** Called on a clock: every wake that is due goes into its assistant's inbox and wakes it. */
+  fireDueWakes(now = Date.now()) {
+    let fired = 0
+    for (const project of this.store.projects.values()) {
+      if (project.hub || !project.wakes) continue
+      for (const wake of [...project.wakes.values()]) {
+        if (wake.status !== 'pending' || wake.dueAt > now) continue
+        this.commit(project.id, { type: 'wake.fired', wakeId: wake.id, key: wake.key, threadId: wake.threadId, note: wake.note, scheduledAt: wake.at, to: [wake.key] }, 'wake')
+        fired++
+      }
+    }
+    return fired
+  }
+
   ownerPost({ projectId, threadId, text: body, file_paths = [], media, typed, interrupt = false }, context = {}) {
     const project = this.store.get(projectId)
     const pictures = Array.isArray(media) ? media.filter(item => item && typeof item.id === 'string').slice(0, 32) : []
@@ -605,6 +823,7 @@ export class Actions {
     // carries an acceptance or a closing he must relay; the inbox item says Mira answers the memory part.
     const miraFirst = onlyMira && thread === undefined && (asksToClose(content) || asksToDrop(project, content))
     const retiredAssignee = thread && project.members.find(m => m.id === thread.assignee)?.active === false
+    if (thread && !retiredAssignee && this.reopenable(project, thread)) this.reopenThread(project, thread.id, { kind: 'human', id: 'owner' }, 'owner_wrote')
     const to = retiredAssignee ? [COORDINATOR] : thread === undefined
       ? (onlyMira && !miraFirst ? [] : [COORDINATOR])
       : [workerKey(thread.id), ...(mentions.includes('coordinator') ? [COORDINATOR] : [])]
@@ -613,6 +832,8 @@ export class Actions {
     const event = this.commit(projectId, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId: thread?.id ?? null,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions, to, ...(miraFirst ? { miraFirst: true } : {}),
+      // Words to a task reach the project assistant too, in its next digest, unless it was named and gets them now.
+      ...(thread && !to.includes(COORDINATOR) ? { digest: true } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(pictures.length ? { media: pictures } : {}),
       ...(context.handoff ? { handoff: context.handoff } : {}),
@@ -777,15 +998,17 @@ export class Actions {
    * v4: the owner typed straight into a task's DSH Session. The worker already has those words as an ordinary turn,
    * so nobody is woken (`to: []`); the thread records them so acceptance and the timeline see the owner's own words.
    */
-  mirrorNativeMessage({ projectId, threadId, text: body, nativeId, media }) {
+  mirrorNativeMessage({ projectId, threadId, text: body, nativeId, media, attachments = [] }) {
     const project = this.store.get(projectId)
     if (!project?.threads.has(threadId)) return null
     // A picture sent on its own has no words: it is still the owner saying something, and the media are the message.
-    const content = nativeText(body, media)
+    const content = nativeText(body, media?.length ? media : attachments)
+    if (this.reopenable(project, project.threads.get(threadId))) this.reopenThread(project, threadId, { kind: 'human', id: 'owner' }, 'owner_wrote')
     const event = this.commit(projectId, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId,
-      author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true,
+      author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true, digest: true,
       ...(media?.length ? { media } : {}),
+      ...(attachments.length ? { attachments } : {}),
       ...(typeof nativeId === 'string' ? { nativeId } : {}),
     }, 'message')
     return { messageId: event.messageId }
@@ -796,15 +1019,41 @@ export class Actions {
    * assistant already has those words as an ordinary turn, so nobody is woken; the project chat records them so memory,
    * search and citations see the owner's own words.
    */
-  mirrorNativeChat({ projectId, text: body, nativeId, media }) {
-    const content = nativeText(body, media)
+  mirrorNativeChat({ projectId, text: body, nativeId, media, attachments = [] }) {
+    const content = nativeText(body, media?.length ? media : attachments)
     const event = this.commit(projectId, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId: null,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true,
       ...(media?.length ? { media } : {}),
+      ...(attachments.length ? { attachments } : {}),
       ...(typeof nativeId === 'string' ? { nativeId } : {}),
     }, 'message')
     return { messageId: event.messageId }
+  }
+
+  /**
+   * Files the owner attached to words typed straight into a DSH conversation (DSH keeps them in its own attachment store)
+   * become project files under uploads/, so the message records them and a task the words are passed to can read them.
+   * `hostPath(part)` gives DSH's file for one attachment part; parts it cannot place are skipped.
+   */
+  async importNativeFiles(projectId, parts, hostPath) {
+    if (!this.files?.blobs) return []
+    const out = []
+    for (const part of (Array.isArray(parts) ? parts : []).filter(p => (p?.type === 'file' || p?.type === 'image') && p.attachment).slice(0, 8)) {
+      const where = hostPath(part)
+      if (!where) continue
+      const bytes = await readFile(where)
+      const sha256 = await this.files.blobs.put(projectId, bytes)
+      const raw = String(part.attachment.name || (part.type === 'image' ? 'image' : 'file')).split(/[\\/]/).pop().replace(/[\\/\u0000-\u001f]+/g, '_').replace(/^\.+/, '').slice(-80) || 'file'
+      const ext = part.type === 'image' ? ({ 'image/webp': 'webp', 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif' })[part.attachment.mediaType] : undefined
+      const name = ext ? raw.replace(/\.[A-Za-z0-9]{1,5}$/, '') + '.' + ext : raw
+      const stamp = new Date().toISOString().slice(0, 10)
+      const path = `uploads/${stamp}/${sha256.slice(0, 8)}-${name}`
+      const existing = this.store.get(projectId).files?.get(path)?.versions.at(-1)
+      const file = existing?.sha256 === sha256 ? existing : await this.files.publishBlob(projectId, 'owner', { path, sha256, expected_revision: existing?.revision ?? 0 })
+      out.push({ fileId: file.id, path: file.path, revision: file.revision })
+    }
+    return out
   }
 
   /**
@@ -818,6 +1067,20 @@ export class Actions {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId: null,
       author: { kind: 'assistant', id: COORDINATOR }, trust: 'relay', text: content,
       mentions: this.store.mentions(project, content), to: [], native: true,
+    }, 'message')
+    return { messageId: event.messageId }
+  }
+
+  /**
+   * The executor answered in its own task conversation, which is what the owner reads there. The task records it like a
+   * posted message, so other tasks (read_thread), memory and search see it; it is already shown, so nobody is woken.
+   */
+  mirrorWorkerText({ projectId, threadId, text: body }) {
+    const project = this.store.get(projectId)
+    if (!project?.threads.has(threadId)) return null
+    const event = this.commit(projectId, {
+      type: 'message.posted', messageId: this.store.newMessageId(), threadId,
+      author: this.author(project, 'w:' + threadId), trust: 'relay', text: text(body, '消息'), mentions: [], to: [], native: true, digest: true,
     }, 'message')
     return { messageId: event.messageId }
   }
@@ -888,7 +1151,7 @@ export class Actions {
     return { ok: true, projectId, name: project.name, pausedAutomations: [...project.automations.values()].filter(task => task.status === 'paused').length }
   }
 
-  ownerUpdateThread({ projectId, threadId, resolved, state }) {
+  ownerUpdateThread({ projectId, threadId, resolved, state, title }) {
     const project = this.store.get(projectId)
     if (!project.threads.has(threadId)) throw new Error('没有这个线程')
     const thread = project.threads.get(threadId)
@@ -897,6 +1160,12 @@ export class Actions {
     )) throw new Error('这位成员已移出项目；需要继续工作请新开线程交给在职成员')
     const patch = {}
     if (typeof resolved === 'boolean') patch.resolved = resolved
+    // The owner may rename a task (Claude Projects: rename a thread). One line, at most 80 characters.
+    if (title !== undefined) {
+      const name = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : ''
+      if (!name || name.length > 80) throw new Error('任务名要写一行字，最多 80 个字')
+      if (name !== thread.title) patch.title = name
+    }
     if (state !== undefined) {
       if (!THREAD_STATES.includes(state)) throw new Error('状态无效')
       patch.state = state
@@ -975,7 +1244,7 @@ export class Actions {
     return { kind: 'assistant', id: binding?.assignee ?? thread?.assignee ?? 'worker' }
   }
 
-  assistantPost(project, key, body, { file_paths = [] } = {}) {
+  assistantPost(project, key, body, { file_paths = [], thread_id, wokenBy = [] } = {}) {
     const content = text(body, 'text')
     if (file_paths.length && !this.files) throw new Error('项目文件服务尚未就绪')
     const attachments = this.files?.attachments(project.id, file_paths) ?? []
@@ -996,9 +1265,20 @@ export class Actions {
     if (key === COORDINATOR && /归\s*(?:Mira|记忆助理)|(?:Mira|记忆助理|她)\s*(?:已(?:经)?)?被(?:点|@)名?|得\s*@\s*(?:Mira|记忆助理)|(?:让|由|交给)\s*(?:Mira|记忆助理)\s*(?:来)?(?:答|记|回)/i.test(content) && this.lastOwnerChatMentionedMira(project)) {
       throw new Error('用户已经 @记忆助理了，她会答；「这归记忆助理、她已被点名」这句多余，还会让用户以为她没收到。这条消息里有归你管的（验收要转达、新活要派）就只说那部分，没有就 no_reply。')
     }
+    // A coordinator post about one task carries it, so the chat shows that task above the words: the task the assistant named,
+    // or, when it named none, the one task whose news woke the turn. Nothing is guessed beyond that.
+    let about = null
+    if (key === COORDINATOR) {
+      if (thread_id !== undefined && thread_id !== null && thread_id !== '') {
+        if (!project.threads.has(thread_id)) throw new Error('thread_id 必须是这个项目里的任务；讲的不是某一个任务就不填')
+        about = thread_id
+      } else if (Array.isArray(wokenBy) && wokenBy.length === 1 && project.threads.has(wokenBy[0])) about = wokenBy[0]
+    }
     const event = this.commit(project.id, {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId,
       author: this.author(project, key), trust: 'relay', text: content,
+      ...(about ? { about, aboutTitle: project.threads.get(about).title } : {}),
+      ...(threadId !== null ? { digest: true } : {}),
       ...(attachments.length ? { attachments } : {}),
       mentions: this.store.mentions(project, content), to: [],
     }, 'message')
@@ -1010,7 +1290,7 @@ export class Actions {
     this.store.append(project.id, { type: 'reaction.added', messageId, emoji: text(emoji, 'emoji', 16), by: this.author(project, key) })
   }
 
-  openThread(project, { title, brief, note, assignee, priority, cite_message_ids, related_thread_id }, { agentId } = {}) {
+  openThread(project, { title, brief, note, assignee, priority, cite_message_ids, related_thread_id, computer }, { agentId } = {}) {
     title = plain(title); brief = plain(brief); note = plain(note)
     if (related_thread_id !== undefined && !project.threads.has(related_thread_id)) throw new Error('来源线程必须属于当前项目')
     // An executor named on purpose (an older task's, or one the owner set up) still takes the task; otherwise the project's.
@@ -1029,6 +1309,8 @@ export class Actions {
       ? this.contextMaterials(project, { agentId, citedIds: new Set(cited.map(item => item.id)), cue: [title, brief, note].filter(value => typeof value === 'string').join('\n'), useTurnOwner: ids.includes('latest') })
       : []
     const materials = dedupeMaterials([...citedMaterials, ...context])
+    // Which of the owner's computers this task runs on, if the caller asked for one and the owner's words allow it.
+    const place = typeof computer === 'string' && computer.trim() !== '' ? this.computerFor(project, computer, cited.map(item => item.id)) : undefined
     let member
     if (named) {
       member = this.store.memberByName(project, text(assignee, 'assignee', 40))
@@ -1049,6 +1331,7 @@ export class Actions {
       // The working copy this task was opened under: a later change to the project setting does not move it.
       workspacePlan: project.workspace ?? { mode: 'shared' },
       ...(related_thread_id ? { relatedThreadId: related_thread_id } : {}),
+      ...(place !== undefined ? { computerId: place } : {}),
       to: [workerKey(threadId)],
     }, 'spawn')
     this.store.append(project.id, {
@@ -1058,7 +1341,7 @@ export class Actions {
       mentions: named ? [member.id] : [], card: { kind: 'thread', threadId }, to: [],
     })
     // Counts let the caller tell the model when a citation it asked for did not exist: silence there reads as success.
-    return { threadId, assignee: member.name, cited: cited.length, materials: materials.length, context: materials.length - citedMaterials.length }
+    return { threadId, assignee: member.name, cited: cited.length, materials: materials.length, context: materials.length - citedMaterials.length, ...(place !== undefined ? { computer: this.driver.computers?.get(place)?.name ?? place } : {}) }
   }
 
   updateCard(project, key, args) {
@@ -1096,13 +1379,17 @@ export class Actions {
       delete patch.state
       ignored.push('state')
     }
-    // A closed thread stays closed (cloud-run-23 #438): the coordinator relayed 「加 screenshot 字段…置回待验收」 into the
+    // Since 2026-12-14 a closed thread is reopened above when its executor takes it up again (Claude Projects); what follows
+    // is left for a GitLab task whose MR is merged, which stays closed. The history (cloud-run-23 #438): the coordinator relayed 「加 screenshot 字段…置回待验收」 into the
     // thread the owner had accepted at #401, the engineer set working → review_ready → done again, and the history read
     // one thread accepted twice while Mira's memory and the retired cards said it was over. Follow-up work on an accepted
     // or archived thread is a new thread for the same assignee; the dropped state stays on the record as `ignored` +
     // `closed` so the timeline, the inbox and the worker's tool result all say so. failed is not closed: a retry goes
     // back to work (r26).
     let closed = false
+    if (patch.state !== undefined && patch.state !== 'done' && (thread.state === 'done' || thread.resolved === true) && this.reopenable(project, thread)) {
+      this.reopenThread(project, threadId, this.author(project, key), 'worker')
+    }
     if (patch.state !== undefined && patch.state !== thread.state && (thread.state === 'done' || thread.resolved === true)) {
       wanted = patch.state
       delete patch.state
@@ -1148,6 +1435,7 @@ export class Actions {
     const event = this.commit(project.id, {
       type: 'thread.updated', threadId, patch, ...(ignored.length ? { ignored, wanted, ...(repeat ? { repeat: true } : {}), ...(closed ? { closed: true } : {}) } : {}), by: this.author(project, key),
       to: changedState && NOTIFY_COORDINATOR.has(patch.state) ? [COORDINATOR] : [],
+      ...(changedState && !NOTIFY_COORDINATOR.has(patch.state) ? { digest: true } : {}),
     }, 'thread_state')
     // Delivered, finished or failed: nothing in this thread waits for the owner any more, and Mira's
     // cards about its earlier phase ("等你拍板", "卡住了") are out of date.
@@ -1200,7 +1488,9 @@ export class Actions {
       label: text(option?.label, 'options.label', 40),
       consequence: typeof option?.consequence === 'string' ? option.consequence.slice(0, 200) : '',
     }))
-    const best = Number.isInteger(recommended) && recommended >= 0 && recommended < clean.length ? recommended : 0
+    // Owner 2026-12-01: no recommendation given means none. Defaulting to the first option made the card say 「推荐」
+    // on an option nobody recommended: code must not make up what the model did not say.
+    const best = Number.isInteger(recommended) && recommended >= 0 && recommended < clean.length ? recommended : null
     const decisionId = this.store.newDecisionId()
     const author = this.author(project, key)
     const messageId = this.store.newMessageId()
@@ -1288,13 +1578,10 @@ export class Actions {
     const toThreadId = toKey === COORDINATOR ? undefined : toKey.slice(2)
     if (toThreadId !== undefined && !project.threads.has(toThreadId)) throw new Error('没有这个线程')
     if (toThreadId !== undefined) {
-      // cloud-run-23 #431 (r26): a relay into an accepted thread reopened it. Closed is closed; the follow-up is a new thread.
+      // r26 kept a closed thread closed; since 2026-12-14 (owner: work like Claude Projects) a relay into it reopens it.
       const target = project.threads.get(toThreadId)
       if (project.members.find(m => m.id === target.assignee)?.active === false) throw new Error('这位成员已移出项目，这条话没有转发；请新开线程交给在职成员')
-      if (target.state === 'done' || target.resolved === true) {
-        const name = target.title.slice(0, 24)
-        throw new Error(`线程「${name}」${target.resolved === true ? '已归档' : '已经完成（用户验收过）'}，关了的线程不重开，这条话没转。用户要在它基础上改或补：open_thread 新开一条给同一负责人（note 写明是「${name}」的后续，cite 用户原话 id）；只是问它的情况：read_thread 自己看，在群聊里答。`)
-      }
+      if (target.state === 'done' || target.resolved === true) this.reopenThread(project, toThreadId, from, 'relay')
     }
     const current = agentId === undefined ? null : this.driver.currentOwnerMessage?.(agentId)
     const ids = cite_message_ids ?? (current?.projectId === project.id ? ['latest'] : [])
