@@ -8,7 +8,7 @@
  * A directory handle cannot be fsynced on Windows either (EPERM): the file
  * system keeps the entry itself, so the call is skipped rather than failed.
  */
-import { closeSync, fsyncSync, openSync } from 'node:fs'
+import { closeSync, constants, fsyncSync, openSync } from 'node:fs'
 
 export const POSIX = typeof process.getuid === 'function'
 export const currentUid = () => (POSIX ? process.getuid() : null)
@@ -20,5 +20,11 @@ export const privateOwner = stat => !POSIX || (stat.uid === process.getuid() && 
 /** Make a written entry durable. Windows cannot sync a directory handle. */
 export function syncDir(path) {
   const fd = openSync(path, 'r')
+  try { fsyncSync(fd) } catch (error) { if (process.platform !== 'win32') throw error } finally { closeSync(fd) }
+}
+
+/** Flush an already-written file. Windows rejects fsync on a read-only handle, so open it for update there; a caller checking a private journal can keep POSIX O_NOFOLLOW so a swapped symlink is never opened. */
+export function syncFile(path, { nofollow = false } = {}) {
+  const fd = openSync(path, process.platform === 'win32' ? 'r+' : nofollow ? constants.O_RDONLY | constants.O_NOFOLLOW : 'r')
   try { fsyncSync(fd) } catch (error) { if (process.platform !== 'win32') throw error } finally { closeSync(fd) }
 }

@@ -444,7 +444,10 @@ test('a task executor answers through one outlet, while the memory assistant kee
   const { MIRA } = await import('../lib/store.js')
   const taskKey = workerKey(threadId), task = rolePrompt(project, taskKey), memory = rolePrompt(project, MIRA)
   const live = projectLiveContext(project, taskKey)
-  assert.match(live, /这个任务会话的正文只显示你写的文字/)
+  // The per-turn context must not revive the old two-outlet instruction: a woken task posts once and ends on a tool.
+  assert.doesNotMatch(live, /以本条为准|不要用 no_reply 收尾/)
+  assert.match(task, /以一次平台工具调用收尾/)
+  assert.match(task, /最后调用 no_reply/)
   assert.match(live, /右侧「交付文件」只列已经明确发布的共享文件（这个任务目前 0 份）/)
   assert.match(live, /工作目录里的文件、消息里写的本地路径都不算交付/)
   assert.match(live, /单条最多16份；超过16份时全部发布，消息只附最关键的16份/)

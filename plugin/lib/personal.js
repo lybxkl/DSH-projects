@@ -39,6 +39,9 @@ export class PersonalMira {
   close() { this.index.close();this.retention?.detach(this) }
 
   searchable(project, event) {
+    if (event.removed === true) return false
+    // A withdrawn queued chat message is removed from the projection: the raw event remains only as history.
+    if (event.type === 'message.posted' && !project.messages?.has(event.messageId)) return false
     if (event.sourceExpired || project.hub && this.retention?.isExpired(event)) return false
     if (event.type === 'connector.record' && this.connectors && !this.connectors.isCurrent(event)) return false
     if (event.type === 'observation.summary' && this.observations?.summaries.get(event.windowId)?.seq !== event.seq) return false
@@ -55,7 +58,7 @@ export class PersonalMira {
     const extra = typeof context === 'string' && context.trim() !== '' ? context.trim().slice(0, 8000) : undefined
     // `typed`: the part of `text` the owner typed themself (the page may add a prefix); only that part can become memory.
     const own = typeof typed === 'string' && typed.trim() !== '' && body.includes(typed.trim()) ? typed.trim() : undefined
-    let event = this.hub.events.find(e => e.type === 'message.posted' && e.personalRequestId === key)
+    let event = this.hub.events.find(e => e.removed !== true && e.type === 'message.posted' && e.personalRequestId === key)
     if (event && event.text !== body) throw new Error('同一请求的重试内容不一致')
     if (!event) event = this.hubStore.append(HUB_ID, { type: 'message.posted', messageId: this.hubStore.newMessageId(),
       personalRequestId: key, threadId: null, author: { kind: 'human', id: 'owner' }, trust: 'principal', text: body, mentions: [MIRA], to: [MIRA], ...(own ? { typed: own } : {}),
@@ -88,6 +91,7 @@ export class PersonalMira {
 
   /** A source is an immutable domain record; bookkeeping and raw tool logs are never search results. */
   materialize(project, event) {
+    if (event.removed === true) return null
     let text, trust = 'system', title = event.type, threadId = event.threadId ?? null
     switch (event.type) {
       case 'connector.record':
@@ -98,6 +102,7 @@ export class PersonalMira {
       case 'observation.summary':
         text = event.text;trust = event.trust;title = event.title;break
       case 'message.posted':
+        if (event.removed === true || !project.messages?.has(event.messageId)) return null
         if (project.hub && event.author?.kind !== 'human') return null
         text = event.text;trust = event.trust ?? 'relay';title = event.author?.kind === 'human' ? '用户消息' : '项目回复';break
       case 'thread.opened': text = `${event.title}\n${event.brief || ''}\n${event.note || ''}`.trim();title = event.title;break
@@ -262,13 +267,15 @@ export class PersonalMira {
     if (intent && intent.fingerprint !== fingerprint) throw new Error('同一交接请求的重试内容不一致')
     if (!intent) this.hubStore.append(HUB_ID, { type: 'personal.handoff.requested', handoffId: id, requestId: key, fingerprint,
       projectRef: projectId, sourceMessageId: messageId, text: body, refs: sources.map(s => s.ref), ...(extra ? { note: extra } : {}) })
-    let target = project.events.find(e => e.type === 'message.posted' && e.handoff?.id === id)
+    let target = project.events.find(e => e.removed !== true && e.type === 'message.posted' && e.handoff?.id === id)
     if (!target) {
       const result = this.projectActions.ownerPost({ projectId, text: body, ...(media.length ? { media } : {}), ...(typed && body ? { typed: body } : {}) }, { handoff: { id, sourceMessageId: messageId,
         sourceRef: `hub#${original.seq}`, sourceText: original.text, context: sources, ...(extra ? { note: extra } : {}) } })
       target = project.events.find(e => e.messageId === result.messageId)
     } else this.projectActions.driver.deliver(target, 'personal-handoff')
-    let receipt = this.hub.events.find(e => e.type === 'personal.handoff.completed' && e.handoffId === id)
+    // A withdrawn project message is not a live handoff. Repeating the call after an explicit withdrawal posts anew and
+    // gets a receipt that points to the live message, never the withdrawn one.
+    let receipt = this.hub.events.find(e => e.type === 'personal.handoff.completed' && e.handoffId === id && e.targetRef === `${projectId}#${target.seq}`)
     if (!receipt) receipt = this.hubStore.append(HUB_ID, { type: 'personal.handoff.completed', handoffId: id,
       projectRef: projectId, sourceMessageId: messageId, messageId: target.messageId, targetRef: `${projectId}#${target.seq}` })
     return { ok: true, handoffId: id, projectId, messageId: target.messageId, targetRef: receipt.targetRef }
@@ -279,7 +286,7 @@ export class PersonalMira {
   /** The owner's own message in this conversation; every action Mira takes cites one. */
   ownerWords(messageId) {
     // v4: words typed straight into Mira's own Session reach her without an id; she cites them as "latest".
-    if (messageId === 'latest') messageId = this.hub.events.findLast(e => e.type === 'message.posted' && e.native === true && e.author?.kind === 'human')?.messageId
+    if (messageId === 'latest') messageId = this.hub.events.findLast(e => e.removed !== true && e.type === 'message.posted' && e.native === true && e.author?.kind === 'human')?.messageId
     const message = this.hub.messages.get(messageId)
     if (!message || message.author?.kind !== 'human' || message.trust !== 'principal') throw new Error('需要引用个人对话里用户本人的原话（user_message_id）')
     return message
@@ -298,7 +305,7 @@ export class PersonalMira {
 
   /** v4: Mira answered in text in her own Session, which is what the owner reads; the conversation records it. */
   mirrorReply({ text }) {
-    const replyTo = this.hub.events.findLast(e => e.type === 'message.posted' && e.native === true && e.author?.kind === 'human')?.messageId ?? null
+    const replyTo = this.hub.events.findLast(e => e.removed !== true && e.type === 'message.posted' && e.native === true && e.author?.kind === 'human')?.messageId ?? null
     const event = this.hubStore.append(HUB_ID, { type: 'message.posted', messageId: this.hubStore.newMessageId(), threadId: null,
       author: { kind: 'assistant', id: MIRA }, trust: 'relay', text: required(text, '回复'), mentions: [], to: [], native: true, refs: [], replyTo })
     return { ok: true, messageId: event.messageId }
@@ -589,7 +596,9 @@ function listed(projects) {
  * DSH's own tools personal Mira may use besides hers: look things up on the web and arrange her own later turns.
  * Commands and file writes stay with project executors, since she reads untrusted Feishu and screen text.
  */
-export const PERSONAL_NATIVE_TOOLS = ['web_search', 'web_fetch', 'schedule_list', 'schedule_create', 'schedule_update', 'schedule_delete']
+// DSH 0.2.3 names the schedule tools schedule_view/schedule_edit (edit covers update and delete); older names stay
+// allow-listed for installations on the earlier tool surface, and absent names simply never appear in registrations.
+export const PERSONAL_NATIVE_TOOLS = ['web_search', 'web_fetch', 'schedule_list', 'schedule_view', 'schedule_create', 'schedule_edit', 'schedule_update', 'schedule_delete']
 
 /** True when `filePath` is an absolute path to an existing file inside `root`, after resolving `..` and symlinks. */
 function insideRoot(filePath, root) {

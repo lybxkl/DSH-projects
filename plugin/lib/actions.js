@@ -281,7 +281,7 @@ export class Actions {
   citations(project, ids, { agentId, requireLatest = false } = {}) {
     const latest = () => {
       if (agentId !== undefined) return this.turnOwnerMessage(project, agentId)?.id
-      return project.events.findLast(e => e.type === 'message.posted' && e.native === true && e.threadId === null && e.author?.kind === 'human')?.messageId
+      return project.events.findLast(e => e.type === 'message.posted' && e.removed !== true && e.native === true && e.threadId === null && e.author?.kind === 'human')?.messageId
     }
     const resolved = []
     let unresolvedLatest = false
@@ -310,8 +310,10 @@ export class Actions {
 
   /** The project file version a message pinned when it was sent. */
   fileVersion(project, item) {
+    // Legacy attachments without a revision were pinned to revision 1; never resolve them to a newer version.
+    const revision = Number.isSafeInteger(item?.revision) && item.revision > 0 ? item.revision : 1
     const file = [...(project.files?.values() ?? [])].find(entry => entry.id === item.fileId)
-    return file?.versions?.find(version => version.revision === item.revision) ?? file?.versions?.at(-1)
+    return file?.versions?.find(version => version.revision === revision)
   }
 
   /** Every material the cited words carried, pinned to the version that was current when the task opened. */
@@ -661,7 +663,8 @@ export class Actions {
       return said.includes(record.name.toLowerCase()) || (kind && said.includes(kind)) || (only && said.includes('电脑'))
     })
     if (!named && !project.computers.has(record.id) && computers.here()?.computer?.id !== record.id) throw new Error(`他没有在引用的原话里点名「${record.name}」，现在也没在用它，这个项目也没有打开它。把他点名这台电脑的那句原话放进 cite_message_ids；没有这句话就不要派到他的电脑上，照常开任务。`)
-    return record.id
+    // The host (总台) is this machine. Return null explicitly so an open task overrides any project default elsewhere.
+    return record.id === HOST ? null : record.id
   }
 
   /** An assistant puts a task on one of the owner's computers, or back on this machine. It is told, and its next round runs there. */
@@ -712,14 +715,20 @@ export class Actions {
     return !(project.gitlab && thread.gitlab?.status === 'merged')
   }
 
-  reopenThread(project, threadId, by, why) {
+  reopenThread(project, threadId, by, why, { notifyWorker = why !== 'worker', cause } = {}) {
     const thread = project.threads.get(threadId)
     if (thread === undefined || (thread.state !== 'done' && thread.resolved !== true)) return false
     if (!this.reopenable(project, thread)) throw new Error(`任务「${thread.title.slice(0, 24)}」的改动已经合并，不能重新打开；后续请开新任务`)
+    // Keep exactly what a withdrawable relay/message would have to put back. The store uses it only while this reopen
+    // is still the latest surviving change; a later message or state transition means the task legitimately moved on.
+    const restore = { state: thread.state, resolved: thread.resolved === true, blockedFrom: thread.blockedFrom ?? null, ...(typeof thread.updatedAt === 'number' ? { updatedAt: thread.updatedAt } : {}), ...(thread.workspace?.landed !== undefined ? { landed: thread.workspace.landed } : {}) }
     this.commit(project.id, {
-      type: 'thread.reopened', threadId, from: thread.state, archived: thread.resolved === true, by, why,
-      // The project assistant hears of it at once only when it did not do it itself.
-      ...(by?.id === COORDINATOR ? {} : { digest: true }), to: [],
+      type: 'thread.reopened', threadId, from: thread.state, archived: thread.resolved === true, by, why, restore,
+      ...(cause ? { cause } : {}),
+      // The project assistant hears of it at once only when it did not do it itself. The executor is woken by another
+      // person's message/relay; a worker reopening its own card must not wake itself. Native owner turns already reach
+      // their DSH session directly, so that caller opts out rather than queueing a second wake beside the owner's turn.
+      ...(by?.id === COORDINATOR ? {} : { digest: true }), to: notifyWorker ? [workerKey(threadId)] : [],
     }, 'thread_state')
     return true
   }
@@ -823,14 +832,15 @@ export class Actions {
     // carries an acceptance or a closing he must relay; the inbox item says Mira answers the memory part.
     const miraFirst = onlyMira && thread === undefined && (asksToClose(content) || asksToDrop(project, content))
     const retiredAssignee = thread && project.members.find(m => m.id === thread.assignee)?.active === false
-    if (thread && !retiredAssignee && this.reopenable(project, thread)) this.reopenThread(project, thread.id, { kind: 'human', id: 'owner' }, 'owner_wrote')
+    const messageId = this.store.newMessageId()
+    if (thread && !retiredAssignee && this.reopenable(project, thread)) this.reopenThread(project, thread.id, { kind: 'human', id: 'owner' }, 'owner_wrote', { cause: { kind: 'message', id: messageId } })
     const to = retiredAssignee ? [COORDINATOR] : thread === undefined
       ? (onlyMira && !miraFirst ? [] : [COORDINATOR])
       : [workerKey(thread.id), ...(mentions.includes('coordinator') ? [COORDINATOR] : [])]
     // Mira is addressed, never a default recipient: she sees everything anyway.
     if (mentions.includes(MIRA)) to.push(MIRA)
     const event = this.commit(projectId, {
-      type: 'message.posted', messageId: this.store.newMessageId(), threadId: thread?.id ?? null,
+      type: 'message.posted', messageId, threadId: thread?.id ?? null,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions, to, ...(miraFirst ? { miraFirst: true } : {}),
       // Words to a task reach the project assistant too, in its next digest, unless it was named and gets them now.
       ...(thread && !to.includes(COORDINATOR) ? { digest: true } : {}),
@@ -1003,9 +1013,10 @@ export class Actions {
     if (!project?.threads.has(threadId)) return null
     // A picture sent on its own has no words: it is still the owner saying something, and the media are the message.
     const content = nativeText(body, media?.length ? media : attachments)
-    if (this.reopenable(project, project.threads.get(threadId))) this.reopenThread(project, threadId, { kind: 'human', id: 'owner' }, 'owner_wrote')
+    const messageId = this.store.newMessageId()
+    if (this.reopenable(project, project.threads.get(threadId))) this.reopenThread(project, threadId, { kind: 'human', id: 'owner' }, 'owner_wrote', { notifyWorker: false, cause: { kind: 'message', id: messageId } })
     const event = this.commit(projectId, {
-      type: 'message.posted', messageId: this.store.newMessageId(), threadId,
+      type: 'message.posted', messageId, threadId,
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true, digest: true,
       ...(media?.length ? { media } : {}),
       ...(attachments.length ? { attachments } : {}),
@@ -1036,7 +1047,7 @@ export class Actions {
    * become project files under uploads/, so the message records them and a task the words are passed to can read them.
    * `hostPath(part)` gives DSH's file for one attachment part; parts it cannot place are skipped.
    */
-  async importNativeFiles(projectId, parts, hostPath) {
+  async importNativeFiles(projectId, parts, hostPath, onImported = () => {}) {
     if (!this.files?.blobs) return []
     const out = []
     for (const part of (Array.isArray(parts) ? parts : []).filter(p => (p?.type === 'file' || p?.type === 'image') && p.attachment).slice(0, 8)) {
@@ -1052,6 +1063,9 @@ export class Actions {
       const existing = this.store.get(projectId).files?.get(path)?.versions.at(-1)
       const file = existing?.sha256 === sha256 ? existing : await this.files.publishBlob(projectId, 'owner', { path, sha256, expected_revision: existing?.revision ?? 0 })
       out.push({ fileId: file.id, path: file.path, revision: file.revision })
+      // Tell the caller which opaque attachment now has a durable project copy, so any sibling that could not be
+      // imported (no host path, over the per-message cap, or another unsupported part) stays on the message as-is.
+      onImported(part)
     }
     return out
   }
@@ -1093,10 +1107,15 @@ export class Actions {
     const project = this.store.get(projectId)
     const thread = project?.threads.get(threadId)
     if (thread === undefined) throw new Error('没有这个任务')
-    if (thread.resolved || thread.state === 'done') throw new Error('这个任务已经完成或归档，后续请开新任务')
+    // Validate everything before changing task state: a refused empty relay must not leave a finished task reopened.
     const content = text(body, '消息')
+    if (project.members.find(member => member.id === thread.assignee)?.active === false) throw new Error('这位成员已移出项目，这条话没有转发；请新开线程交给在职成员')
+    const messageId = this.store.newMessageId()
+    // An owner asking the personal assistant to pass a follow-up to a finished task follows the same reopen rule as
+    // a direct post or a coordinator relay. A merged task is still refused by reopenThread (its branch is final).
+    if (thread.resolved || thread.state === 'done') this.reopenThread(project, threadId, { kind: 'assistant', id: MIRA }, 'relay', { cause: { kind: 'message', id: messageId } })
     const event = this.commit(projectId, {
-      type: 'message.posted', messageId: this.store.newMessageId(), threadId,
+      type: 'message.posted', messageId, threadId,
       author: { kind: 'assistant', id: MIRA }, trust: 'relay', text: content, mentions: [], to: [workerKey(threadId)],
       via: 'personal', ...(sourceRef ? { sourceRef } : {}),
     }, 'message')
@@ -1482,6 +1501,7 @@ export class Actions {
     const threadId = key.slice(2)
     const thread = project.threads.get(threadId)
     if (thread === undefined) throw new Error('只有线程里的执行者能发起决策')
+    if (thread.state === 'done' || thread.resolved === true) throw new Error('这个任务已经完成或归档了，不能再发起拍板；有后续请让协调员重新打开或新开任务')
     const wasReview = thread.state === 'review_ready'
     if (!Array.isArray(options) || options.length < 2 || options.length > 4) throw new Error('options 需要 2 到 4 个')
     const clean = options.map(option => ({
@@ -1577,12 +1597,7 @@ export class Actions {
     const fromThreadId = key.startsWith('w:') ? key.slice(2) : undefined
     const toThreadId = toKey === COORDINATOR ? undefined : toKey.slice(2)
     if (toThreadId !== undefined && !project.threads.has(toThreadId)) throw new Error('没有这个线程')
-    if (toThreadId !== undefined) {
-      // r26 kept a closed thread closed; since 2026-12-14 (owner: work like Claude Projects) a relay into it reopens it.
-      const target = project.threads.get(toThreadId)
-      if (project.members.find(m => m.id === target.assignee)?.active === false) throw new Error('这位成员已移出项目，这条话没有转发；请新开线程交给在职成员')
-      if (target.state === 'done' || target.resolved === true) this.reopenThread(project, toThreadId, from, 'relay')
-    }
+    // Resolve words and citations before reopening: a bad or unresolvable relay must leave a finished task finished.
     const current = agentId === undefined ? null : this.driver.currentOwnerMessage?.(agentId)
     const ids = cite_message_ids ?? (current?.projectId === project.id ? ['latest'] : [])
     const cited = this.citations(project, ids, { agentId, requireLatest: Array.isArray(ids) && ids.includes('latest') })
@@ -1595,8 +1610,15 @@ export class Actions {
       ? this.contextMaterials(project, { agentId, citedIds: new Set(cited.map(item => item.id)), cue: content, useTurnOwner: ids.includes('latest') })
       : []
     const materials = dedupeMaterials([...citedMaterials, ...context])
+    const relayId = this.store.newMessageId()
+    if (toThreadId !== undefined) {
+      // r26 kept a closed thread closed; since 2026-12-14 (owner: work like Claude Projects) a relay into it reopens it.
+      const target = project.threads.get(toThreadId)
+      if (project.members.find(m => m.id === target.assignee)?.active === false) throw new Error('这位成员已移出项目，这条话没有转发；请新开线程交给在职成员')
+      if (target.state === 'done' || target.resolved === true) this.reopenThread(project, toThreadId, from, 'relay', { cause: { kind: 'relay', id: relayId } })
+    }
     const event = this.commit(project.id, {
-      type: 'relay.sent', relayId: this.store.newMessageId(), from, fromThreadId, toThreadId,
+      type: 'relay.sent', relayId, from, fromThreadId, toThreadId,
       text: content, cited, materials, to: [toKey],
     }, 'relay')
     return { relayId: event.relayId, cited: cited.length, materials: event.materials.length, context: materials.length - citedMaterials.length }
@@ -1677,6 +1699,7 @@ export class Actions {
   lastOwnerChatMentionedMira(project) {
     for (let i = project.events.length - 1; i >= 0; i--) {
       const e = project.events[i]
+      if (e.removed === true) continue
       if (e.type === 'message.posted' && e.author?.kind === 'human' && !e.threadId) return Array.isArray(e.mentions) && e.mentions.includes(MIRA)
     }
     return false

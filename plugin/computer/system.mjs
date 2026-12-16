@@ -70,8 +70,12 @@ export function launch(file, args) {
   try { text = readFileSync(file, 'utf8').slice(0, 20_000) } catch { /* unreadable */ }
   const script = /"%(?:~dp0|dp0%)\\([^"]+?\.(?:c|m)?js)"/i.exec(text) ?? /"%~dp0\\?([^"]+?\.(?:c|m)?js)"/i.exec(text)
   if (script) return { file: process.execPath, args: [resolve(dirname(file), script[1]), ...args] }
-  const program = /"%(?:~dp0|dp0%)\\([^"]+?\.exe)"/i.exec(text)
-  if (program) return { file: resolve(dirname(file), program[1]), args }
+  // An npm shim starts its CLI through `%_prog%` (Node) and a relative script; newer packages drop the .js suffix.
+  const nodeScript = /"%_prog%"\s+"%dp0%\\([^"]+)"/i.exec(text)
+  if (nodeScript && !/\.exe$/i.test(nodeScript[1])) return { file: process.execPath, args: [resolve(dirname(file), nodeScript[1]), ...args] }
+  // A wrapper that starts a native tool: never mistake `IF EXIST ...\node.exe` for the program being wrapped.
+  const programs = [...text.matchAll(/"%(?:~dp0|dp0%)\\([^"]+?\.exe)"/gi)].map(match => match[1]).filter(path => !/(^|[\\/])node\.exe$/i.test(path))
+  if (programs.length) return { file: resolve(dirname(file), programs[0]), args }
   throw new Error(`没法安全地启动 ${file}`)
 }
 
@@ -117,11 +121,22 @@ export async function commandLine(pid) {
 /** Stop a program by its number, with everything it started. */
 export const killPid = pid => stopAll(pid)
 
-/** Names a started agent must not inherit: they would tie it to the session this was itself started from. */
-const NEVER = /^(CLAUDECODE|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_ID|SSE_PORT)|DSH_)/
-export function childEnv(path) {
-  const env = {}
-  for (const [key, value] of Object.entries(process.env)) if (!NEVER.test(key) && !/^path$/i.test(key)) env[key] = value
+/** Names a started agent or command may inherit. This is an allow-list: unrelated terminal secrets must not reach a sandboxed agent or a model-run shell. Kept in step with the hub's runnerEnv whitelist. */
+const CHILD_ENV_NAMES = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TERM', 'TMPDIR', 'TZ', 'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY', 'NODE_USE_ENV_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'SystemRoot', 'SystemDrive', 'windir', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'CommonProgramFiles', 'CommonProgramFiles(x86)', 'ProgramW6432', 'TEMP', 'TMP', 'PATHEXT', 'ComSpec', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USERDOMAIN', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'OS', 'PSModulePath']
+const CHILD_ENV_NAMES_UPPER = CHILD_ENV_NAMES.map(name => name.toUpperCase())
+const CHILD_ENV_PREFIXES = ['LC_', 'XDG_', 'ANTHROPIC_', 'CLAUDE_', 'OPENAI_', 'CODEX_', 'KIMI_', 'OPENCODE_', 'QWEN_', 'GROK_', 'FACTORY_', 'QODER_', 'CODEBUDDY_']
+const CHILD_ENV_PREFIXES_UPPER = CHILD_ENV_PREFIXES.map(prefix => prefix.toUpperCase())
+/** Names that tie a run to the harness session that launched the computer program; never forwarded. */
+const NEVER = /^(CLAUDECODE(_|$)|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_ID|SSE_PORT)(_|$)|DSH_)/i
+export function childEnv(path, source = process.env, platform = process.platform) {
+  const windows = platform === 'win32', env = {}, names = windows ? CHILD_ENV_NAMES_UPPER : CHILD_ENV_NAMES, prefixes = windows ? CHILD_ENV_PREFIXES_UPPER : CHILD_ENV_PREFIXES
+  for (const [key, value] of Object.entries(source)) {
+    const name = windows ? key.toUpperCase() : key
+    // PATH is rebuilt from the user's own settings (searchPath) below, not copied from the launching shell.
+    if (/^path$/i.test(key) || NEVER.test(name)) continue
+    if (names.includes(name) || prefixes.some(prefix => name.startsWith(prefix))) env[key] = value
+  }
   return { ...env, PATH: path }
 }
 

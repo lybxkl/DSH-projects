@@ -13,7 +13,7 @@ import { registerGeminiSearch } from './gemini-search.js'
 
 import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { mkdirSync, realpathSync } from 'node:fs'
 import { HandsProcess } from '../computer/hands.mjs'
 import { baseFor } from '../computer/paths.mjs'
@@ -22,6 +22,7 @@ import { createUserMessage, BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { COORDINATOR, MIRA, ProjectStore } from './store.js'
 import { Driver, defaultFolder } from './driver.js'
+import { projectLiveContext } from './protocol.js'
 import { Actions, finalText, toolPaths } from './actions.js'
 import { MiraService } from './mira.js'
 import { createTools, visibleTo, maskPluginTools } from './tools.js'
@@ -83,7 +84,7 @@ export function apply(ctx, config = {}) {
   // Every plugin tool and who may see it. DSH's tools.register has no visibility option, so a project Session masks the
   // ones that are not its role's when it is set up (Mira's Session keeps her own allow-list).
   const pluginTools = []
-  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
+  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, liveContext: (project, key) => [projectLiveContext(project, key), key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : ''].filter(Boolean).join('\n\n'), toolPolicy: agent => {
     try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
   } })
   // Warm the catalog so a new executor can inherit the coordinator's model only after it is known to be valid.
@@ -167,8 +168,8 @@ export function apply(ctx, config = {}) {
       // call (defined below, called only later) picks the conversation it belongs to.
       hub.shots = new Shots({ hubStore, projects: store, root: join(root, '_shots'), logger: ctx.logger, complete: call => sideCall('mira-shot-match', 3000)(call), personal: () => hub.personal })
       // The owner's own computers as places to run (computers.js): they come in through the same entrance, with their own keys.
-      hub.computers = new Computers({ hubStore, logger: ctx.logger })
-      hub.computers.program = new ComputerProgram({ url: config.computersUrl })
+      hub.computers = new Computers({ hubStore, projects: store, logger: ctx.logger })
+      hub.computers.program = new ComputerProgram({ url: config.computersUrl, port: Number(config.devicePort ?? process.env.MIRA_DEVICE_PORT ?? 18199) })
       hub.computers.noteText = (project, key) => computerNote(hub.computers, project, key)
       hub.computers.hereText = role => hereNote(hub.computers, role)
       hub.computers.onReady = id => driver.computerReady(id)
@@ -176,7 +177,7 @@ export function apply(ctx, config = {}) {
       driver.computers = hub.computers
       // This machine is one more place the tasks on the other computers can look at: the project's folder here, and the
       // folders listed in the plugin's settings (hostFolders: [{ label, path }]), read-only.
-      const hostFolders = (Array.isArray(config.hostFolders) ? config.hostFolders : []).filter(f => typeof f?.path === 'string' && f.path.startsWith('/')).slice(0, 20).map((f, i) => ({ id: `h${i + 1}`, label: String(f.label || f.path).slice(0, 80), path: f.path, write: false }))
+      const hostFolders = (Array.isArray(config.hostFolders) ? config.hostFolders : []).filter(f => typeof f?.path === 'string' && isAbsolute(f.path)).slice(0, 20).map((f, i) => ({ id: `h${i + 1}`, label: String(f.label || f.path).slice(0, 80), path: f.path, write: false }))
       const hostHands = new HandsProcess({ value: { folders: hostFolders, level: 'folder', screen: false, path: '', projects: {}, workspace: join(root, '_folders') }, save() {} })
       hostHands.here.base = args => {
         if (args?.base?.folder) return baseFor(hostHands.settings, args.base)
@@ -190,7 +191,7 @@ export function apply(ctx, config = {}) {
       const gateway = new DeviceGateway({ observations: hub.observations, files: hub.macFiles, shots: hub.shots, computers: hub.computers, program: hub.computers.program, devices: loadDeviceTokens(deviceTokenFile), logger: ctx.logger })
       const port = Number(config.devicePort ?? process.env.MIRA_DEVICE_PORT ?? 18199)
       ctx.effect(() => {
-        gateway.listen(port).then(bound => ctx.logger.info?.(`mira-projects: device entrance on 127.0.0.1:${bound}`), error => ctx.logger.warn('mira-projects: device entrance did not start', error))
+        gateway.listen(port).then(bound => { if (hub.computers?.program && !hub.computers.program.url) hub.computers.program.localPort = bound;ctx.logger.info?.(`mira-projects: device entrance on 127.0.0.1:${bound}`) }, error => ctx.logger.warn('mira-projects: device entrance did not start', error))
         return () => { void gateway.close() }
       }, 'mira-projects: device entrance')
     }
@@ -347,9 +348,11 @@ export function apply(ctx, config = {}) {
       }
     } catch (error) { ctx.logger.warn('mira-projects: checking a typed message failed', error) }
     // The project conversation is the project assistant's own Session; a task is its executor's.
-    const mirror = (attachments = []) => {
+    const mirror = (attachments = [], convertedMedia = media) => {
       const said = body || ((attachments.length || carried) ? '（发了附件）' : '')
-      const carriedMedia = attachments.length ? [] : media
+      // Only attachments that actually became project files leave the opaque-media list. A message can mix both:
+      // imported files ride in `attachments`, while anything skipped or failed earlier stays available as `media`.
+      const carriedMedia = attachments.length ? convertedMedia : media
       if (binding.key === COORDINATOR) actions.mirrorNativeChat({ projectId: binding.projectId, text: said, nativeId: message.id, media: carriedMedia, attachments })
       else actions.mirrorNativeMessage({ projectId: binding.projectId, threadId, text: said, nativeId: message.id, media: carriedMedia, attachments })
     }
@@ -361,10 +364,14 @@ export function apply(ctx, config = {}) {
     // another computer can fetch them; when that is unavailable, the opaque native attachment refs still ride along.
     const service = ctx.get('attachments')
     const hostPath = part => { try { return part.type === 'image' ? service?.imageHostPath?.(part.attachment) : service?.fileHostPath?.(part.attachment) } catch { return undefined } }
-    actions.importNativeFiles(binding.projectId, parts, hostPath)
+    const convertedIds = new Set()
+    actions.importNativeFiles(binding.projectId, parts, hostPath, part => convertedIds.add(part.attachment.attachmentId))
       .catch(error => { ctx.logger.warn('mira-projects: keeping typed attachments as project files failed', error); return [] })
       .then(attachments => {
-        try { mirror(attachments) } catch (error) { ctx.logger.warn('mira-projects: recording a typed message failed', error) }
+        // A rejected import may have copied earlier files before failing; with no attachments returned, `mirror` keeps
+        // the complete opaque media list rather than trusting the partial set.
+        const unconverted = media.filter(item => !convertedIds.has(item.attachmentId))
+        try { mirror(attachments, unconverted) } catch (error) { ctx.logger.warn('mira-projects: recording a typed message failed', error) }
       })
   })
 

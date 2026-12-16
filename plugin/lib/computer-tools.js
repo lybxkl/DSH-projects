@@ -154,7 +154,7 @@ export function addComputerTools({ add, caller, platform, turnOf = () => undefin
         return `${c.name}（${c.kind}）：${c.online ? (c.paused ? '在线，已暂停' : '在线') : '没连上'}；执行者：${['DSH', ...Object.keys(c.executors).map(id => AGENTS[id])].join('、')}；${open ? `能看的文件夹：${['这个项目在上面的文件夹', ...foldersOf(computers, c.id)].join('、')}` : '这个项目没有打开它'}${project.defaultComputer === c.id ? '；新任务默认在它上面做' : ''}`
       })
       if (computers.host) lines.push(`${computers.host.name}（总台，一直在线）：能看的文件夹：${['这个项目在上面的文件夹', ...foldersOf(computers, HOST)].join('、')}`)
-      return rows.length ? lines.join('\n') : '他还没有接上任何电脑。页面「助理设置 → 电脑」里可以添加。'
+      return lines.length ? lines.join('\n') : '他还没有接上任何电脑。页面「助理设置 → 电脑」里可以添加。'
     },
   }, LOOK)
 

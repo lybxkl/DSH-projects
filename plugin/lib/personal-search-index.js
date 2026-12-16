@@ -112,7 +112,10 @@ export class PersonalSearchIndex {
   }
 
   metadata(project) {
-    return hash({ name: project.name, threads: [...project.threads].map(([id, t]) => [id, t.title]),
+    // Edits and withdrawals mutate the original raw event in place. Their appended events are not independent rows,
+    // so include a change counter in the metadata: when it moves, rescan the log and reconcile the original refs.
+    const revisions = project.events.reduce((n, e) => n + (e.type === 'message.edited' || e.type === 'message.removed' ? 1 : 0), 0)
+    return hash({ name: project.name, revisions, threads: [...project.threads].map(([id, t]) => [id, t.title]),
       decisions: [...project.decisions].map(([id, d]) => [id, d.threadId, d.question, d.options?.map(o => o.label)]),
       ...(project.hub ? { names: [...this.personal.projects.projects].map(([id, p]) => [id, p.name]),
         observations: Boolean(this.personal.observations), connectors: Boolean(this.personal.connectors) } : {}) })

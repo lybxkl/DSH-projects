@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chats } from './chats.mjs'
 import { sandboxProfile } from './limits.mjs'
-import { Refused, baseFor, holdsKeys, homeOff, masked, within } from './paths.mjs'
+import { Refused, baseFor, holdsKeys, homeOff, inKeyPlace, masked, within } from './paths.mjs'
 import { MAC, WINDOWS, act, childEnv, killTree, look, searchPath, start } from './system.mjs'
 
 const TEXT_MAX = 4 * 1024 * 1024, OUT_MAX = 60_000, PIECE = 1024 * 1024, FILE_MAX = 2 * 1024 * 1024 * 1024
@@ -22,6 +22,36 @@ function textOf(file) {
   let text
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { throw new Refused('这不是 UTF-8 文本') }
   return { text, sha256: sha(bytes), size: bytes.length }
+}
+
+/**
+ * Whether the head of a large regular file is text (UTF-8 or UTF-16, with or without NUL bytes). Under whole-home or
+ * mask mode anything text-like must not fall through to the raw binary stream: a UTF-16LE log or an ASCII log with
+ * one leading NUL would otherwise hand out its API keys unmasked.
+ */
+function largeFileIsText(file, size) {
+  const handle = openSync(file, 'r')
+  try {
+    const length = Math.min(size, 64 * 1024), sample = Buffer.alloc(length)
+    const got = readSync(handle, sample, 0, length, 0)
+    if (got <= 0) return false
+    const head = sample.subarray(0, got)
+    // NUL is valid UTF-8. Decode only up to a possibly incomplete trailing character (at most four bytes).
+    try { new TextDecoder('utf-8', { fatal: true }).decode(head.subarray(0, Math.max(0, got > 4 ? got - 4 : got))); return true } catch { /* try UTF-16 */ }
+    // UTF-16 text can be invalid as UTF-8 (CJK in particular) and does not need a BOM. Decode an even sample both ways
+    // and accept it only when almost every code point is printable.
+    const usable = got >= 8 ? got - (got % 2) : 0
+    if (usable >= 8) {
+      const printable = /[\p{L}\p{N}\p{P}\p{S}\p{Z}\s]/u
+      for (const encoding of ['utf-16le', 'utf-16be']) {
+        try {
+          const text = new TextDecoder(encoding, { fatal: true }).decode(head.subarray(0, usable))
+          if (text.length >= 4 && [...text].filter(ch => printable.test(ch)).length / text.length >= 0.9) return true
+        } catch { /* not this encoding */ }
+      }
+    }
+    return false
+  } finally { closeSync(handle) }
 }
 
 /** A big file is summed piece by piece. */
@@ -70,9 +100,22 @@ export class Hands {
   }
 
   /** A path to look at: inside the folder, and not one that holds keys. */
+  protectedPath(base, at) { return holdsKeys(at.rel) || inKeyPlace(at.full) || (base.whole && homeOff(at.rel)) }
+
   looked(args) {
     const base = this.base(args), at = within(base.path, args.path)
-    if (holdsKeys(at.rel) || (base.whole && homeOff(at.rel))) throw new Refused('这里可能有密钥或登录信息，不给看')
+    if (this.protectedPath(base, at)) throw new Refused('这里可能有密钥或登录信息，不给看')
+    return { ...at, base }
+  }
+
+  /** A path a write-side operation may touch: inside a writable folder and never a key vault/credentials file. */
+  writableAt(args, materialCopy = false) {
+    const base = this.writable(args), at = within(base.path, args.path)
+    // A task material is an explicit user upload; only the platform-owned material directory may carry a key-like
+    // name (for example an attached certificate.pem). The put request must also carry the internal material flag,
+    // so ordinary computer_fetch/copy cannot write credentials by renaming the destination.
+    const internalMaterial = materialCopy && args.material === true && /^\.mira-materials\/[^/]+$/.test(at.rel)
+    if (!internalMaterial && (holdsKeys(at.rel) || inKeyPlace(at.full))) throw new Refused('这里可能有密钥或登录信息，不能写入或修改')
     return { ...at, base }
   }
 
@@ -159,7 +202,7 @@ export class Hands {
   }
 
   write(args) {
-    const { full, rel } = within(this.writable(args).path, args.path)
+    const { full, rel } = this.writableAt(args)
     if (typeof args.text !== 'string' || Buffer.byteLength(args.text) > TEXT_MAX) throw new Refused('内容太大，或者不是文字')
     if (existsSync(full)) {
       const now = textOf(full).sha256
@@ -172,7 +215,7 @@ export class Hands {
   }
 
   edit(args) {
-    const { full, rel } = within(this.writable(args).path, args.path), { text } = textOf(full)
+    const { full, rel } = this.writableAt(args), { text } = textOf(full)
     const before = String(args.old ?? ''), after = String(args.new ?? '')
     if (!before) throw new Refused('old 不能是空的')
     const count = text.split(before).length - 1
@@ -184,7 +227,7 @@ export class Hands {
   }
 
   run(args) {
-    const base = this.writable(args), { full } = within(base.path, args.path), command = String(args.command ?? '')
+    const { full, base } = this.writableAt(args), command = String(args.command ?? '')
     if (!command.trim()) throw new Refused('没有命令')
     if (!commandsAllowed(this.settings)) throw new Refused('这台电脑现在只允许读写文件，不允许跑命令。要跑命令，请用户在「助理设置 → 电脑」里把它改成「不限制」，并在那台电脑上点同意')
     const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 60_000, 1000), 600_000)
@@ -212,8 +255,11 @@ export class Hands {
   bytes(args) {
     const { full, base } = this.looked(args), most = Math.min(PIECE, Number(args.length) > 0 ? Math.trunc(args.length) : PIECE)
     if (base.whole || args.mask === true) {
-      // A text goes with its keys taken out, like when it is read; anything else goes as it is.
+      // A text goes with its keys taken out, like when it is read; anything else goes as it is. A text too large for
+      // the masking reader is refused rather than streamed raw: otherwise a >4 MB log would bypass mask/whole mode.
       let text = null
+      const info = statSync(full)
+      if (info.isFile() && info.size > TEXT_MAX && largeFileIsText(full, info.size)) throw new Refused('这不是小于 4 MB 的文本，不能在整目录只读或打码查看时直接返回；请读取需要的片段')
       try { text = textOf(full).text } catch { /* not text */ }
       if (text !== null) { const out = masked(text), bytes = Buffer.from(out, 'utf8'), from = Number(args.offset) || 0; return { size: bytes.length, data: bytes.subarray(from, from + most).toString('base64'), ...(out !== text ? { masked: true } : {}) } }
     }
@@ -231,7 +277,7 @@ export class Hands {
   }
 
   put(args) {
-    const { full, rel } = within(this.writable(args).path, args.path), id = String(args.id ?? '')
+    const { full, rel } = this.writableAt(args, true), id = String(args.id ?? '')
     if (!/^[a-f0-9]{16}$/.test(id) || !Number.isSafeInteger(args.size) || args.size < 0 || args.size > FILE_MAX) throw new Refused('文件清单无效')
     const temp = join(tmpdir(), `dshc-put-${id}`)
     if (args.offset === 0) {

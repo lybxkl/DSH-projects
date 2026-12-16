@@ -89,7 +89,7 @@ export function computerLook({ computers, store, files, hubStore }) {
       const before = Number.isSafeInteger(body.before) ? body.before : Infinity, most = Math.min(Math.max(Number.isSafeInteger(body.limit) ? body.limit : 40, 1), CHAT_MAX)
       // In a task, what was passed on to it or from it belongs to the story too.
       const passed = e => thread && e.type === 'relay.sent' && (e.toThreadId === thread.id || e.fromThreadId === thread.id), titleOf = id => id ? `任务「${p.threads.get(id)?.title ?? id}」` : '项目对话'
-      const all = p.events.filter(e => e.seq < before && ((e.type === 'message.posted' && (e.threadId ?? null) === (thread?.id ?? null)) || passed(e))), shown = []
+      const all = p.events.filter(e => e.removed !== true && e.seq < before && ((e.type === 'message.posted' && (e.threadId ?? null) === (thread?.id ?? null)) || passed(e))), shown = []
       let size = 0
       for (const e of all.slice(-most).reverse()) {
         const text = String(e.text ?? ''), files = (e.attachments ?? []).map(a => a?.path ?? a?.name).filter(Boolean)

@@ -4,9 +4,10 @@ import { mkdtempSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:f
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
 import { ProjectStore, COORDINATOR, MIRA, workerKey } from '../lib/store.js'
 import { Actions } from '../lib/actions.js'
-import { Materials, attachmentMaterial, dedupeMaterials, findMaterial, materialId, messageMedia, projectMaterials } from '../lib/materials.js'
+import { Materials, attachmentMaterial, dedupeMaterials, findMaterial, materialId, materialLeaf, messageMedia, projectMaterials } from '../lib/materials.js'
 import { createTools } from '../lib/tools.js'
 import { renderItem } from '../lib/protocol.js'
 import { registerRoutes, MATERIAL_PATH } from '../lib/http.js'
@@ -335,4 +336,148 @@ test('reading a material that first appeared in another task copies it into the 
   assert.equal(value.text, 'hello')
   assert.match(value.path, /mine/)
   assert.doesNotMatch(value.path, /theirs/)
+})
+
+test('open_thread respects an explicit empty citation list and still binds an omitted list to the claimed owner turn', async t => {
+  const f = fixture(t)
+  f.driver.turnOf = () => undefined
+  f.store.append(f.projectId, { type: 'session.bound', key: COORDINATOR, sessionId: 'c-cite', node: 'local', assignee: 'coordinator', generation: 1 })
+  const tools = createTools({ defineTool: d => d, store: f.store, driver: f.driver, actions: f.actions, materials: materialService(f) })
+  const open = args => tools.find(tool => tool.definition.name === 'open_thread').definition.execute(args, { agent: { id: 'c-cite' } })
+  const late = f.say({ text: '这句是刚说的，但与任务无关', media: [attachmentMaterial(IMAGE)] })
+  const receipt = await open({ title: '无关任务', brief: '与刚才无关', cite_message_ids: [] })
+  const unrelated = [...f.project.threads.values()].find(thread => thread.title === '无关任务')
+  assert.deepEqual(unrelated.cited, [], 'an explicit [] is not replaced by recent conversation')
+  assert.deepEqual(unrelated.materials, [])
+  assert.doesNotMatch(receipt, /带上了/)
+  f.store.append(f.projectId, { type: 'message.removed', messageId: late, threadId: null })
+  // The claimed turn is older than the tool's 30-minute recent-message window: with no citation argument at all, Actions
+  // must still receive undefined and bind its currentOwnerMessage automatically.
+  const earlier = f.store.append(f.projectId, { type: 'message.posted', messageId: f.store.newMessageId(), threadId: null, at: Date.now() - 31 * 60_000,
+    author: { kind: 'human', id: 'owner' }, trust: 'principal', text: '31 分钟前的原话', mentions: [], to: [], media: [attachmentMaterial(FILE)] }).messageId
+  f.claimed.set('c-cite', { projectId: f.projectId, messageId: earlier })
+  const automatic = await open({ title: '早先原话的任务', brief: '按这句做' })
+  const bound = [...f.project.threads.values()].find(thread => thread.title === '早先原话的任务')
+  assert.equal(bound.cited[0]?.text ?? f.project.messages.get(earlier).text, '31 分钟前的原话')
+  assert.deepEqual(bound.materials.map(item => item.name), ['brief.md'])
+  assert.match(automatic, /带上了 1 条用户原话/)
+  assert.notEqual(bound.openedAt, undefined)
+})
+
+
+test('withdrawn and edited messages update the raw event that inboxes, summaries and readers see', t => {
+  const f = fixture(t)
+  const id = f.say({ text: '原始内容', to: [COORDINATOR] })
+  const raw = () => f.project.events.find(event => event.type === 'message.posted' && event.messageId === id)
+  assert.match(renderItem(f.project, raw()), /原始内容/)
+  assert.ok(f.store.unread(f.project, COORDINATOR).some(event => event.messageId === id))
+  f.store.append(f.projectId, { type: 'message.edited', messageId: id, threadId: null, text: '改后的内容' })
+  assert.equal(raw().text, '改后的内容')
+  assert.match(renderItem(f.project, raw()), /改后的内容/)
+  assert.doesNotMatch(renderItem(f.project, raw()), /原始内容/)
+  f.store.append(f.projectId, { type: 'message.removed', messageId: id, threadId: null })
+  assert.equal(raw().removed, true)
+  assert.equal(renderItem(f.project, raw()), '')
+  assert.equal(f.store.unread(f.project, COORDINATOR).some(event => event.messageId === id), false)
+  assert.equal(f.store.unread(f.project, MIRA).some(event => event.messageId === id), false)
+  assert.equal(f.project.messages.has(id), false)
+})
+
+test('shared attachments mirrored or posted without an addressed worker are still listed and readable as project materials', t => {
+  const f = fixture(t)
+  f.store.append(f.projectId, { type: 'file.published', fileId: 'f_native', path: 'uploads/chart.png', revision: 1, sha256: 'b'.repeat(64), size: 12, mime: 'image/png', by: { kind: 'human', id: 'owner' } })
+  const { messageId } = f.actions.mirrorNativeMessage({ projectId: f.projectId, threadId: f.threadId, text: '（发了附件）', attachments: [{ fileId: 'f_native', path: 'uploads/chart.png', revision: 1 }] })
+  const message = f.project.messages.get(messageId), material = f.project.threads.get(f.threadId).materials[0]
+  assert.equal(message.attachments.length, 1)
+  assert.deepEqual([material.source, material.kind, material.fileId, material.revision, material.path, material.bytes], ['shared', 'image', 'f_native', 1, 'uploads/chart.png', 12])
+  assert.equal(findMaterial(f.project, material.id).material.fileId, 'f_native')
+  assert.equal(projectMaterials(f.project).get(material.id).kind, 'image')
+  // A project-chat post is attached to no worker yet its shared file is still part of the project's material index.
+  const chat = f.say({ thread: null, to: [], text: '聊天里的附件', attachments: [{ fileId: 'f_native', path: 'uploads/chart.png', revision: 1 }] })
+  f.store.append(f.projectId, { type: 'file.published', fileId: 'f_chat', path: 'docs/only-chat.md', revision: 1, sha256: 'c'.repeat(64), size: 9, mime: 'text/markdown', by: { kind: 'human', id: 'owner' } })
+  f.say({ thread: null, to: [], text: '第二份附件', attachments: [{ fileId: 'f_chat', path: 'docs/only-chat.md', revision: 1 }] })
+  const listed = new Map([...projectMaterials(f.project).values()].map(item => [item.fileId, item]))
+  assert.equal(listed.get('f_chat').source, 'shared'); assert.equal(listed.get('f_chat').kind, 'file')
+  assert.equal(f.project.messages.get(chat).attachments[0].fileId, 'f_native')
+})
+
+test('the coordinator reading a task-owned material copies it into the project workspace, never another task worktree', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'mira-coord-material-'))
+  const projectDir = join(base, 'project'), taskDir = join(base, 'task')
+  mkdirSync(projectDir); mkdirSync(taskDir)
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const f = fixture(t)
+  f.project.cwd = projectDir
+  f.store.append(f.projectId, { type: 'thread.workspace.ready', threadId: f.threadId, workspace: { status: 'ready', cwd: taskDir, branch: 'task/m', baseCommit: 'c0' } })
+  f.say({ to: [workerKey(f.threadId)], media: [attachmentMaterial(FILE)] })
+  f.store.append(f.projectId, { type: 'session.bound', key: COORDINATOR, sessionId: 'coord-reader', node: 'local', assignee: 'coordinator', generation: 1 })
+  const material = f.project.threads.get(f.threadId).materials[0]
+  const tools = createTools({ defineTool: d => d, store: f.store, driver: f.driver, actions: f.actions, materials: materialService(f) })
+  const read = await tools.find(tool => tool.definition.name === 'project_material_read').definition.execute({ material_id: material.id }, { agent: { id: 'coord-reader' }, callId: 'c1' })
+  const value = JSON.parse(/<untrusted[^>]*>([\s\S]*)<\/untrusted>/.exec(read.text)[1])
+  assert.equal(value.text, 'hello')
+  assert.equal(existsSync(join(projectDir, '.mira-materials')), true)
+  assert.equal(existsSync(join(taskDir, '.mira-materials')), false, 'reading through the coordinator must not touch the task worktree')
+  assert.match(value.path, /project/)
+})
+
+
+test('a remote computer runner receives material bytes in its own project folder instead of a host-only path', async t => {
+  const f = fixture(t)
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(f.threadId), sessionId: 'w-remote', node: 'c1', assignee: 'executor', generation: 1 })
+  f.store.append(f.projectId, { type: 'thread.computer', threadId: f.threadId, computerId: 'c1', from: null })
+  f.say({ to: [workerKey(f.threadId)], media: [attachmentMaterial(FILE)] })
+  const material = f.project.threads.get(f.threadId).materials[0], recorded = []
+  const fake = {
+    hostName: '总台', host: null, any: () => true, view: () => [{ id: 'c1', name: '我的电脑', kind: 'Windows', online: true, paused: false, executors: { claude: {} } }],
+    get: id => id === 'c1' ? { id, name: '我的电脑', platform: 'win32' } : undefined, connected: () => true, allows: () => true, info: () => ({ folders: [] }),
+    find: () => ({ id: 'c1', name: '我的电脑', platform: 'win32' }),
+    request: async (id, op, args) => { recorded.push({ id, op, args }); return op === 'put' ? { ok: true, data: { path: args.path, done: true } } : { ok: true, data: {} } },
+  }
+  const tools = createTools({ defineTool: d => d, store: f.store, driver: f.driver, actions: f.actions, materials: materialService(f), computers: fake })
+  const read = await tools.find(tool => tool.definition.name === 'project_material_read').definition.execute({ material_id: material.id }, { agent: { id: 'w-remote' }, callId: 'remote-read-1' })
+  const value = JSON.parse(/<untrusted[^>]*>([\s\S]*)<\/untrusted>/.exec(read.text)[1])
+  assert.equal(value.path, '.mira-materials/' + materialLeaf(material)); assert.equal(value.text, 'hello')
+  const put = recorded.find(item => item.op === 'put')
+  assert.equal(put.id, 'c1'); assert.equal(put.args.path, value.path); assert.equal(put.args.offset, 0); assert.equal(put.args.size, 5)
+  assert.equal(Buffer.from(put.args.data, 'base64').toString(), 'hello'); assert.equal(put.args.sha256, createHash('sha256').update('hello').digest('hex'))
+  assert.equal(put.args.base.project.id, f.projectId); assert.equal(put.args.base.project.name, '材料')
+})
+
+
+
+test('withdrawing a message takes back only the materials it alone brought, also after replay', t => {
+  const f = fixture(t)
+  const first = id => f.project.threads.get(id).materials.map(item => item.name)
+  const m1 = f.say({ text: '看这张图', to: [workerKey(f.threadId)], media: [attachmentMaterial(IMAGE)] })
+  const { threadId: pinned } = f.actions.openThread(f.project, { title: '长期任务', brief: '带着图', cite_message_ids: [m1] })
+  // The same image arrives again with another file directly in the task.
+  const m2 = f.say({ text: '再补图与说明', to: [workerKey(f.threadId)], media: [attachmentMaterial(IMAGE), attachmentMaterial(FILE)] })
+  assert.deepEqual(first(f.threadId), ['shot.png', 'brief.md'])
+  f.store.append(f.projectId, { type: 'message.removed', messageId: m1, threadId: null })
+  assert.deepEqual(first(pinned), ['shot.png'], 'a task opened from the words keeps the picture it was opened with')
+  assert.deepEqual(first(f.threadId), ['shot.png', 'brief.md'], 'another message still carries the same picture')
+  f.store.append(f.projectId, { type: 'message.removed', messageId: m2, threadId: null })
+  assert.deepEqual(first(f.threadId), [], 'nothing the withdrawn message alone brought remains readable through the task')
+  assert.deepEqual([...projectMaterials(f.project).values()].map(item => item.name), ['shot.png'])
+  const again = new ProjectStore(f.root, { warn() {} })
+  again.load()
+  const project = again.get(f.projectId)
+  assert.deepEqual(project.threads.get(f.threadId).materials.map(item => item.name), [])
+  assert.deepEqual(project.threads.get(pinned).materials.map(item => item.name), ['shot.png'])
+})
+
+test('withdrawing an unread relay takes back the pinned material only the relay carried', t => {
+  const f = fixture(t)
+  f.store.append(f.projectId, { type: 'file.published', fileId: 'f_chart', path: 'docs/chart.png', revision: 2, sha256: 'a'.repeat(64), size: 12, mime: 'image/png', by: { kind: 'human', id: 'owner' } })
+  const source = f.say({ text: '这份图表看下', media: [attachmentMaterial(IMAGE)], attachments: [{ fileId: 'f_chart', path: 'docs/chart.png', revision: 2 }] })
+  const sent = f.actions.relay(f.project, COORDINATOR, { toKey: workerKey(f.threadId), text: '按这份图表改', cite_message_ids: [source] })
+  const thread = f.project.threads.get(f.threadId)
+  assert.deepEqual(thread.materials.map(item => [item.name, item.source]).sort(), [['chart.png', 'shared'], ['shot.png', 'attachment']].sort())
+  f.store.append(f.projectId, { type: 'relay.removed', relayId: sent.relayId, threadId: f.threadId })
+  assert.deepEqual(thread.materials, [], 'an unread withdrawn relay leaves no bytes reachable as task material')
+  assert.deepEqual([...projectMaterials(f.project).values()].map(item => item.name).sort(), ['chart.png', 'shot.png'], 'the original owner message still owns its materials')
+  const again = new ProjectStore(f.root, { warn() {} })
+  again.load()
+  assert.deepEqual(again.get(f.projectId).threads.get(f.threadId).materials, [])
 })

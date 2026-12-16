@@ -120,7 +120,7 @@ export class MiraService {
     // A project that just started has nothing to recap: wait until it is half an hour old and has a few settled events.
     const born = project.events[0]?.at ?? project.createdAt ?? now
     if (now - born < MIN_AGE_MS) return false
-    const recent = project.events.filter(e => OBSERVABLE.has(e.type) && e.type !== 'mira.requested' && e.at > now - LOOKBACK_MS && e.at < now - 60_000)
+    const recent = project.events.filter(e => e.removed !== true && OBSERVABLE.has(e.type) && e.type !== 'mira.requested' && e.at > now - LOOKBACK_MS && e.at < now - 60_000)
     if (recent.length < MIN_EVENTS) return false
     try {
       return this.actions.miraRun({ projectId: project.id, reason: 'morning' }).skipped === undefined

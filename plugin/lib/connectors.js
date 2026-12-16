@@ -3,7 +3,7 @@ import { constants, openSync, closeSync, fstatSync, readFileSync, writeFileSync,
 import { join, isAbsolute, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { connectorPage, hash } from './connector-adapters.js'
-import { privateOwner, syncDir } from './private-fs.js'
+import { privateOwner, syncDir, syncFile } from './private-fs.js'
 import { accessTokenFor, validCredential } from './connector-auth.js'
 const id=value=>{if(typeof value!=='string'||!/^[\w-]{1,100}$/.test(value))throw Error('连接器标识无效');return value}
 function privateJSON(file) {
@@ -57,7 +57,7 @@ export class Connectors {
     if(e.type==='connector.status')this.statuses.set(e.connectorId,e)
     if(e.type==='connector.record')this.records.set(e.connectorId+'|'+e.externalId,e)
   }
-  sync(){const fd=openSync(join(this.store.root,'hub/events.jsonl'),'r');try{fsyncSync(fd)}finally{closeSync(fd)};syncDir(join(this.store.root,'hub'))}
+  sync(){syncFile(join(this.store.root,'hub/events.jsonl'));syncDir(join(this.store.root,'hub'))}
   append(event){const e=this.store.append('hub',event);this.sync();return e}
   configure({id:sourceId,enabled,expectedRevision,requestId}) {
     id(sourceId);id(requestId);if(typeof enabled!=='boolean'||!Number.isSafeInteger(expectedRevision)||expectedRevision<0)throw Error('来源同步设置无效')
@@ -84,9 +84,20 @@ export class Connectors {
     const abort=new AbortController();this.busy.set(config.id,abort);const timer=setTimeout(()=>abort.abort(),20000)
     try {
       let token
-      try {token=await accessTokenFor(config,{credential,fetch:this.fetch,now:this.now,write:value=>privateWrite(config.credentialFile,value),signal:abort.signal})}
+      try {token=await accessTokenFor(config,{credential,fetch:this.fetch,now:this.now,write:value=>privateWrite(config.credentialFile,value),signal:abort.signal});try{const fresh=privateJSON(config.credentialFile);if(fresh.accountId===config.accountId&&fresh.token===token)tokenHash=hash(fresh)}catch{}}
       catch(error) {
-        if(error?.code==='AUTHENTICATION_REQUIRED'&&this.current(config.id,policy.seq))this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,credentialUnavailable:false,state:'authentication-required',error:error.message,failures:0,lastSyncAt:last?.lastSyncAt??null,nextAttemptAt:0})
+        if(!this.current(config.id,policy.seq))return
+        // Save the fingerprint even when refreshing fails before a checkpoint existed. Without it the dedupe condition
+        // (last auth-required && saved.tokenHash===tokenHash) stays false forever and re-POSTs the token endpoint each tick.
+        try{this.checkpoint(config.id,{...saved,tokenHash})}catch{}
+        if(error?.code==='AUTHENTICATION_REQUIRED'){
+          this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,credentialUnavailable:false,state:'authentication-required',error:error.message,failures:0,lastSyncAt:last?.lastSyncAt??null,nextAttemptAt:0})
+          return
+        }
+        // A network failure/abort/write error while renewing a token is a retryable read failure, not silence: report it
+        // and back off like a failed page request. Otherwise the one-second scheduler hits the token endpoint continuously.
+        const failures=(last?.failures??0)+1,retry=Math.max(error?.retryMs??0,Math.min(3600000,60000*2**Math.min(failures-1,6)))
+        this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,credentialUnavailable:false,state:error?.code==='RATE_LIMITED'?'rate-limited':'error',error:error?.code==='RATE_LIMITED'?'来源限流，等待后重试':'来源读取未完成，已保存资料保留并等待重试',failures,lastSyncAt:last?.lastSyncAt??null,nextAttemptAt:this.now()+retry})
         return
       }
       const page=await connectorPage(config,{cursor:saved.cursor,since:policy.since,now:this.now(),token,fetch:this.fetch,signal:abort.signal,tlsConnect:this.tlsConnect})
@@ -94,6 +105,9 @@ export class Connectors {
       try {
         const current=privateJSON(config.credentialFile)
         if(current.accountId!==config.accountId||current.token!==token)throw Error()
+        // accessTokenFor may just have rotated the token on disk. The checkpoint and later auth-required dedupe must
+        // fingerprint that new credential, not the token read before this poll started.
+        tokenHash=hash(current)
       } catch { const changed=Error('来源凭据已变化');changed.code='CREDENTIAL_CHANGED';throw changed }
       const normalized=page.records.filter(item=>item.deleted||item.occurredAt>=policy.since)
       for(const item of normalized) {

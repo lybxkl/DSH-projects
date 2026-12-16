@@ -72,8 +72,8 @@ export function cleanInfo(raw) {
 }
 
 export class Computers {
-  constructor({ hubStore, now = Date.now, holdMs = HOLD_MS, graceMs = GRACE_MS, lostMs = LOST_MS, logger, sweepMs = 10_000 }) {
-    Object.assign(this, { hubStore, now, holdMs, graceMs, lostMs, logger })
+  constructor({ hubStore, projects, now = Date.now, holdMs = HOLD_MS, graceMs = GRACE_MS, lostMs = LOST_MS, logger, sweepMs = 10_000 }) {
+    Object.assign(this, { hubStore, projects, now, holdMs, graceMs, lostMs, logger })
     /** Computer id → its record: { id, name, platform, hash, addedAt, paused, info }. Removed ones are gone. */
     this.records = new Map()
     /** Computer id → its live link: { info, seenAt, waiter, outbox, online }. */
@@ -247,7 +247,7 @@ export class Computers {
   // ------------------------------------------------------------ the owner's hand
 
   /** This machine as one more place to read from: `hands` looks, `folders` are the ones listed in its own settings. */
-  setHost({ name, hands, folders }) { this.host = { id: HOST, name, platform: 'linux', hands, folders } }
+  setHost({ name, hands, folders }) { this.host = { id: HOST, name, platform: Object.hasOwn(COMPUTER_PLATFORMS, process.platform) ? process.platform : 'linux', hands, folders } }
 
   owned(id) {
     const record = this.records.get(id)
@@ -270,6 +270,16 @@ export class Computers {
     const link = this.links.get(computerId)
     link?.waiter?.give([])
     this.append({ type: 'computer.removed', computerId, to: [] })
+    // A removed computer must not stay a project's default or remain in its shared list: new tasks would wait forever
+    // for a place that can never come back. Explicit per-task choices stay so the owner sees which task needs a move.
+    // Include trashed projects: revocation events are allowed on their log, so a later restore cannot bring back a
+    // dead default computer (which would leave every task inheriting it waiting on a machine that cannot return).
+    const known = [...this.projects?.projects?.values?.() ?? [], ...this.projects?.trash?.values?.() ?? []]
+    for (const project of known) {
+      if (project.hub) continue
+      if (project.defaultComputer === computerId) this.projects.append(project.id, { type: 'project.computer.default', computerId: null, by: { kind: 'human', id: 'owner' } })
+      if (project.computers?.has(computerId)) this.projects.append(project.id, { type: 'project.computer', computerId, use: false, by: { kind: 'human', id: 'owner' } })
+    }
     this.links.delete(computerId)
     return { ok: true }
   }
@@ -472,7 +482,7 @@ export class Computers {
     const waitingItem = link.outbox.find(i => i.kind === 'run' && i.run === run.id)
     link.outbox = link.outbox.filter(i => i !== waitingItem)
     this.send(run.computerId, { id: 'i_' + randomUUID(), kind: 'cancel', run: run.id })
-    this.finish(run, { ok: false, error: reason || '这一轮停下了', lost })
+    this.finish(run, { ok: false, error: reason || '这一轮停下了', lost, cancelled: true })
   }
 
   stopRuns(computerId, reason, options) { for (const run of [...this.runs.values()]) if (run.computerId === computerId) this.cancel(run, reason, options) }
@@ -483,7 +493,7 @@ export class Computers {
     this.runs.delete(run.id)
     this.hubStore.touch?.()
     if (result.ok) run.resolve({ output: typeof result.output === 'string' ? result.output : '' })
-    else run.reject(Object.assign(new Error(result.error || '没有做成'), { started: result.started === true, lost: result.lost === true }))
+    else run.reject(Object.assign(new Error(result.error || '没有做成'), { started: result.started === true, lost: result.lost === true, cancelled: result.cancelled === true }))
   }
 
   mine(computer, runId) {

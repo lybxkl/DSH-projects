@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, mkdirSync, lstatSync, readFileSync, openSync, closeSync, writeSync, writeFileSync, readSync, fsyncSync, renameSync, unlinkSync, realpathSync, fstatSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { PersonalSearchIndex, discardPersonalSearchCache } from './personal-search-index.js'
-import { ownedByCurrentUser, privateOwner, syncDir } from './private-fs.js'
+import { ownedByCurrentUser, privateOwner, syncDir, syncFile } from './private-fs.js'
 
 const DAY = 86400000
 const RAW = new Set(['pc.window', 'pc.signal', 'observation.accepted', 'connector.record'])
@@ -79,7 +79,7 @@ export class SourceRetention {
   validateJournal() {
     if (realpathSync(dirname(this.file)) !== join(realpathSync(this.store.root), 'hub') || !regular(this.file)) throw Error('原日志位置或归属无效')
   }
-  sync() { this.validateJournal();const fd = openSync(this.file, constants.O_RDONLY | constants.O_NOFOLLOW);try { fsyncSync(fd) } finally { closeSync(fd) };syncDirectory(dirname(this.file)) }
+  sync() { this.validateJournal();syncFile(this.file,{nofollow:true});syncDirectory(dirname(this.file)) }
   append(event) { this.validateJournal();const result = this.store.append('hub', event);this.sync();return result }
   policy() { return { ...retentionPolicy(this.saved?.policy ?? {}), revision: this.saved?.seq ?? 0 } }
   epoch() { return this.lastCompletedSeq ?? 0 }

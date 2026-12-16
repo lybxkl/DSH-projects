@@ -27,6 +27,8 @@ export function plainError(error, path) {
   return plain ? `${plain}${typeof path === 'string' ? `：${path.slice(0, 200)}` : ''}` : String(error?.message ?? error).slice(0, 2000)
 }
 export const holdsKeys = rel => rel.split('/').some(part => KEY_PLACES.has(part.toLowerCase()) || KEY_NAMES.some(re => re.test(part)))
+/** Whether an absolute path travels through a key vault folder such as .ssh or .aws, even if that folder itself was allowed. */
+export const inKeyPlace = path => String(path).split(/[\\/]+/).some(part => KEY_PLACES.has(part.toLowerCase()))
 /** In the whole home folder also off: what programs keep there for themselves, and everything hidden. */
 export const homeOff = rel => { const parts = rel.split('/').filter(p => p && p !== '.'); return ['library', 'appdata'].includes((parts[0] ?? '').toLowerCase()) || parts.some(p => p.startsWith('.')) }
 /** Text of the whole home folder goes out with whatever looks like a key taken out. */

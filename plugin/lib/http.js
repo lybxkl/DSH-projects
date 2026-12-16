@@ -464,6 +464,8 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
         id: p.id, name: p.name, icon: p.icon ?? null, color: p.color ?? null, updatedAt: p.updatedAt, desc: String(p.instructions ?? '').split('\n')[0].slice(0, 120),
         createdAt: p.createdAt, lastConversationAt: p.lastConversationAt ?? null,
         chatSessionId: p.sessions.get(COORDINATOR)?.sessionId ?? null,
+        // The project's memory assistant Session: wake cards shown there must route to this project with key 「mira」.
+        miraSessionId: p.sessions.get(MIRA)?.sessionId ?? null,
         // A settings change starts a new project conversation; the earlier ones stay openable from the project menu.
         chats: historyOf(COORDINATOR).map(s => ({ id: s.id, generation: s.generation, boundAt: s.boundAt ?? null, continuity: s.continuity, current: s.id === p.sessions.get(COORDINATOR)?.sessionId })),
         working: navigation.filter(t => t.experience.group === 'executing').length,

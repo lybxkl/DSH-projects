@@ -16,7 +16,7 @@ VERSION="${1:-$(node -p "require('$ROOT/plugin/package.json').version")}"
 OUT="$(mkdir -p "${2:-$ROOT/dist}" && cd "${2:-$ROOT/dist}" && pwd)"
 STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
 
-cp -R "$ROOT/plugin/lib" "$ROOT/plugin/cordis.patch.yml" "$ROOT/plugin/package.json" "$STAGE/"
+cp -R "$ROOT/plugin/lib" "$ROOT/plugin/computer" "$ROOT/plugin/cordis.patch.yml" "$ROOT/plugin/package.json" "$STAGE/"
 cp "$ROOT/README.md" "$ROOT/README.en.md" "$ROOT/LICENSE" "$STAGE/"
 find "$STAGE/lib" -name '*.orig' -delete
 
@@ -29,7 +29,7 @@ Object.assign(p, {
   bugs: { url: 'https://github.com/hovocope135-tech/DSH-projects/issues' },
   keywords: ['deepseek-harness', 'dsh', 'dsh-plugin', 'agents', 'projects'],
   license: p.license ?? 'MIT',
-  files: ['lib', 'cordis.patch.yml', 'README.md', 'README.en.md', 'LICENSE'],
+  files: ['lib', 'computer', 'cordis.patch.yml', 'README.md', 'README.en.md', 'LICENSE'],
   publishConfig: { access: 'public', tag: 'preview' },
 })
 delete p.private; delete p.scripts; delete p.devDependencies

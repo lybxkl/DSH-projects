@@ -1570,8 +1570,9 @@ window.__ModuleLoader__.load({
 		function MiraTrigger({ node }) {
 			const d = (node && node.data) || {}, personal = usePersonal(), onScreen = useOnScreenSession(), task = useTaskOf(onScreen), chat = useProjectOfChat(onScreen), all = useSnapshot();
 			const raw = triggerText(d.content), wake = readWake(raw), kind = d.source && d.source.kind, at = d.time ? new Date(d.time).getTime() : Date.now();
-			const projectId = task.project?.id || chat.project?.id || (wake?.project && wake.project !== "总管" ? (all.projects || []).find(item => item.name === wake.project)?.id : undefined);
-			const targetKey = task.thread ? `w:${task.thread.id}` : chat.project ? "coordinator" : (personal.sessionId && personal.sessionId === onScreen) || wake?.project === "总管" ? "mira" : "";
+			const hubWake = wake?.project === "总管", memoryChat = (all.projects || []).find(item => item.miraSessionId && item.miraSessionId === onScreen);
+			const projectId = task.project?.id || chat.project?.id || memoryChat?.id || (hubWake ? "hub" : wake?.project ? (all.projects || []).find(item => item.name === wake.project)?.id : undefined);
+			const targetKey = task.thread ? `w:${task.thread.id}` : chat.project ? "coordinator" : (memoryChat || hubWake || (personal.sessionId && personal.sessionId === onScreen)) ? "mira" : "";
 			const canOpen = Boolean(wake && Number.isFinite(at) && (projectId || wake.project) && targetKey);
 			const [wakeOpen, setWakeOpen] = useState(false), [wakeData, setWakeData] = useState(null), [wakeBusy, setWakeBusy] = useState(false), [wakeError, setWakeError] = useState(null);
 			const fetchWake = async () => {
@@ -3462,7 +3463,7 @@ window.__ModuleLoader__.load({
 			// The task's next round goes to its own switch, else the runner its member is bound to.
 			const next = outsideRunner(project, thread) || "dsh", bound = thread.runtime ? thread.runtime.provider : null, name = id => EXECUTOR_NAMES[id] || id;
 			// Where it runs: one of the owner's own computers, or this machine. On a computer only what that computer has can be picked.
-			const computers = snap.computers || [], place = thread.computer || null, pc = place ? computers.find(c => c.id === place) : null, host = snap.hostName || "总台";
+			const computers = snap.computers || [], place = thread.computer ?? null, pc = place ? computers.find(c => c.id === place) : null, host = snap.hostName || "总台";
 			const here = id => id === "dsh" ? true : place ? Boolean(pc && pc.executors[id]) : Boolean(runtimes[id]);
 			const closed = thread.state === "done" || thread.resolved, running = thread.status === "running", held = thread.held;
 			const call = async (op, body) => {
@@ -3612,7 +3613,7 @@ window.__ModuleLoader__.load({
 			const active = tabs.active;
 			const panelBody = active === "ptasks" ? h(ProjectTasks, { project, onOpen: openThread, activeId: peek })
 				: active === "pmem" ? h(ProjectMemory, { project })
-				: active === "peek" ? (peekThread ? h(React.Fragment, null, h(TaskSummary, { project, thread: peekThread, showTitle: false }), showsOutside(project, peekThread) ? h(OutsideTask, { key: peekThread.id, project, thread: peekThread }) : (!peekThread.sessionId ? h("p", { className: "mp4-muted mp4-note" }, "还没开始执行") : null)) : h("p", { className: "mp4-muted" }, "从任务列表里选一个任务。"))
+				: active === "peek" ? (peekThread ? h(React.Fragment, null, h(TaskSummary, { project, thread: peekThread, showTitle: false }), showsOutside(project, peekThread) ? h(OutsideTask, { key: peekThread.id, project, thread: peekThread }) : (!peekThread.sessionId && !peekThread.dshSessionId ? h("p", { className: "mp4-muted mp4-note" }, "还没开始执行") : null), h(TaskQueueCard, { project, thread: peekThread })) : h("p", { className: "mp4-muted" }, "从任务列表里选一个任务。"))
 				: active === "files" ? h(SharedFiles, { key: project.id, project })
 				: active === "devices" && project.devices ? h(DeviceAccess, { key: project.id, project })
 				: active === "settings" ? h(ProjectSettings, { key: project.id, project, onClose: () => tabs.close("settings") })
@@ -4611,7 +4612,7 @@ window.__ModuleLoader__.load({
 							row("邮件与飞书来源", "个人助理能读的外部资料", () => setDialog("connectors")),
 							row("飞书实时读取", "读取飞书消息和文档，只读", () => setDialog(dialog === "feishuLive" ? null : "feishuLive")),
 							dialog === "feishuLive" ? h("div", { className: "mp4-setup" }, h(FeishuLiveSetup, null), h(AskMira, { text: "帮我设置飞书实时读取：" })) : null,
-							Array.isArray(snap.computers) ? row("电脑", (snap.joins || []).length ? `「${snap.joins[0].name}」想接进来，等你同意` : snap.computers.length ? snap.computers.map(c => `${c.name} ${computerState(c)}`).join("，") : "让任务在你自己的电脑上做", () => setDialog(dialog === "computers" ? null : "computers")) : null,
+							Array.isArray(all.computers) ? row("电脑", (all.joins || []).length ? `「${all.joins[0].name}」想接进来，等你同意` : all.computers.length ? all.computers.map(c => `${c.name} ${computerState(c)}`).join("，") : "让任务在你自己的电脑上做", () => setDialog(dialog === "computers" ? null : "computers")) : null,
 							dialog === "computers" ? h("div", { className: "mp4-setup" }, h(ComputersSetup, null)) : null,
 							row("电脑文件", "暂停、指定文件夹或全部文件，只读", () => setDialog(dialog === "macFiles" ? null : "macFiles")),
 							dialog === "macFiles" ? h("div", { className: "mp4-setup" }, h(MacFilesSetup, null), h(AskMira, { text: "帮我管理个人助理能读的电脑文件夹：" })) : null,
@@ -4902,6 +4903,7 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tabpane" },
 				h("h3", { className: "mp4-tab-title" }, thread.title),
 				h(TaskSummary, { project, thread, inTask: ownsSession(owner.t, sessionId), showTitle: false }),
+				h(TaskQueueCard, { project, thread }),
 				!ownsSession(owner.t, sessionId) ? h("button", { type: "button", className: "mp4-link-btn", onClick: () => openTask(project.id, thread) }, "回到这个任务的对话 ›") : null,
 				h("button", { type: "button", className: "mp4-link-btn", onClick: () => openProject(project.id) }, `回到「${project.name}」的对话 ›`));
 		}
@@ -4938,7 +4940,8 @@ window.__ModuleLoader__.load({
 			if (thread) return h(React.Fragment, null,
 				h("button", { type: "button", className: "mp4-back-link", onClick: () => setPeek(null) }, "‹ 全部任务"),
 				h(TaskSummary, { project, thread }),
-				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : h("p", { className: "mp4-muted" }, "还没开始执行"),
+				h(TaskQueueCard, { project, thread }),
+				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : (!thread.sessionId && !thread.dshSessionId ? h("p", { className: "mp4-muted" }, "还没开始执行") : null),
 				h("button", { type: "button", className: "mp4-link-btn", onClick: () => setPeek(null) }, "‹ 全部任务"));
 			return h("div", { ref: box, style: { display: "contents" } }, h(ProjectTasks, { project, onOpen: open, activeId: cameFrom, sessionId }));
 		}
@@ -5216,7 +5219,7 @@ window.__ModuleLoader__.load({
 			const from = s => home && s.where !== "hub" ? `（来自「${(all.projects || []).find(p => p.id === s.where)?.name || "项目"}」）` : "";
 			const undoable = item => !(item.history?.length || item.kept);
 			return h("div", { ref: box, className: "mp4-dock-notes", role: "status" },
-				rows.slice(0, 1).map(({ item, kept }) => h("div", { key: item.id, className: "mp4-dock-note" },
+				visible.map(({ item, kept }) => h("div", { key: item.id, className: "mp4-dock-note" },
 					h("button", { type: "button", className: "mp4-dock-note-text", title: "点一下，在输入框里改正这条",
 						onClick: e => { if (!draftInto(e.currentTarget, kept ? `这条记忆不准确：「${item.text}」。正确的是：` : `这条不该去掉：「${item.text}」。`)) setError("没找到输入框"); } },
 						kept ? `已生成记忆：${item.text}${item.source.replacedText ? `（替换「${item.source.replacedText}」）` : ""}${from(item.source)}`
@@ -6943,7 +6946,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 
 /* ============================================================================
    v2 redesign: one shell, fixed three columns on wide screens, calm type scale.
-   Kept as an override layer so the legacy mp-*/mp4-* dialogs and fallbacks keep working.
+   Kept as an override layer so the legacy mp-* and mp4-* dialogs and fallbacks keep working.
    ============================================================================ */
 .mp4-frame,.mp4-index,.mp4-tabpane,.mp4-panel,.mp4-filepane,.mp4-doc,.mp-page,.mp-workspaces,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog{
   --mp4-font-sans:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif);

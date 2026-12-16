@@ -165,3 +165,19 @@ test('candidate filters preserve deterministic Unicode substring semantics inclu
  for(let i=0;i<90;i++){const text=texts[random(texts.length)],start=random(text.length);queries.push(text.slice(start,start+1+random(8)))}
  for(const query of queries)assert.deepEqual(result(f.personal,{query,limit:7}),legacy(f.personal,{query,limit:7}),JSON.stringify(query))
 })
+
+test('withdrawn messages disappear from personal search and sources, while edited messages index their current text',t=>{
+  const f=fixture(t),id=f.actions.createProject({name:'撤回与编辑'}).projectId
+  const gone=f.post(id,'WITHDRAW_ME_UNIQUE sensitive content');const original=f.store.get(id).messages.get(gone.messageId).seq
+  const old=f.post(id,'EDITED_OLD_UNIQUE words');const edited=f.store.get(id).messages.get(old.messageId).seq
+  assert.equal(f.personal.search({query:'WITHDRAW_ME_UNIQUE'}).total,1)
+  assert.equal(f.personal.search({query:'EDITED_OLD_UNIQUE'}).total,1)
+  f.store.append(id,{type:'message.removed',messageId:gone.messageId})
+  f.store.append(id,{type:'message.edited',messageId:old.messageId,text:'EDITED_NEW_UNIQUE replacement'})
+  assert.equal(f.personal.search({query:'WITHDRAW_ME_UNIQUE'}).total,0)
+  assert.throws(()=>f.personal.source(id+'#'+original),/来源不存在/)
+  assert.equal(f.personal.search({query:'EDITED_OLD_UNIQUE'}).total,0)
+  assert.equal(f.personal.search({query:'EDITED_NEW_UNIQUE'}).total,1)
+  assert.match(f.personal.source(id+'#'+edited).text,/EDITED_NEW_UNIQUE/)
+  assert.deepEqual(result(f.personal,{query:'EDITED_NEW_UNIQUE'}),legacy(f.personal,{query:'EDITED_NEW_UNIQUE'}))
+})

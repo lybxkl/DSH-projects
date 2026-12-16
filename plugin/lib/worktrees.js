@@ -81,7 +81,15 @@ function registrations(repository) {
   return entries
 }
 
-const shellPath = path => /^[\w./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`
+export const shellPath = (path, platform = process.platform) => {
+  if (/^[\w./-]+$/.test(path)) return path
+  if (platform === 'win32') {
+    // Only a plain drive path can stay unquoted. Everything else uses a PowerShell single-quoted literal (apostrophe
+    // doubled): unlike double quotes this cannot expand $variables, backticks, ; or subexpressions in a copied command.
+    return /^[A-Za-z]:\\[\w.\\-]+$/.test(path) ? path : "'" + String(path).replace(/['\u2018\u2019\u201a\u201b]/g, sym => sym + sym) + "'"
+  }
+  return `'${path.replace(/'/g, `'\\''`)}'`
+}
 
 /**
  * What acceptance did to a task's code, in one line for whoever reports it (Mira, the executor). Without GitLab

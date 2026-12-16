@@ -46,6 +46,11 @@ function leafName(name, fallback) {
   return WINDOWS_DEVICE_NAME.test(clean.split('.')[0]) ? `_${clean}` : clean
 }
 
+/** The single safe file name a material's workspace copy uses (also when a computer-side runner asks for it). */
+export function materialLeaf(material) {
+  return `${String(material?.id ?? '').slice(4, 12)}-${leafName(material?.name, 'file')}`
+}
+
 /** One native DSH content block as a material record; null for anything that is not a file or image. */
 export function attachmentMaterial(block) {
   const ref = block?.attachment
@@ -80,8 +85,10 @@ export function messageMedia(message, max = MATERIALS_MAX) {
 export function sharedMaterial(file, messageId) {
   if (!file || typeof file.fileId !== 'string' || typeof file.path !== 'string') return null
   const mime = typeof file.mime === 'string' && file.mime ? file.mime : 'application/octet-stream'
+  // A legacy message without a revision means version 1. The id must use that same normalized value as the record.
+  const revision = Number.isSafeInteger(file.revision) && file.revision > 0 ? file.revision : 1
   return {
-    id: materialId(`${file.fileId}@${file.revision ?? 0}`),
+    id: materialId(`${file.fileId}@${revision}`),
     source: 'shared',
     kind: IMAGE_MIME.has(mime) ? 'image' : 'file',
     name: leafName(file.path, '文件'),
@@ -89,9 +96,26 @@ export function sharedMaterial(file, messageId) {
     bytes: Number.isSafeInteger(file.size) && file.size >= 0 ? file.size : 0,
     path: file.path,
     fileId: file.fileId,
-    revision: Number.isSafeInteger(file.revision) && file.revision > 0 ? file.revision : 1,
+    revision,
     ...(messageId ? { messageId } : {}),
   }
+}
+
+/** Shared files pinned on one message (fileId + revision), resolved to the published version's type and size. */
+export function messageAttachments(project, message, max = MATERIALS_MAX) {
+  const out = []
+  for (const item of Array.isArray(message?.attachments) ? message.attachments : []) {
+    if (!item || typeof item !== 'object') continue
+    // A legacy attachment without a revision means revision 1. Never borrow the latest version's type/size for it:
+    // the bytes are pinned to revision 1 while newer revisions may be a different kind and size.
+    const revision = Number.isSafeInteger(item.revision) && item.revision > 0 ? item.revision : 1
+    const file = [...(project.files?.values() ?? [])].find(entry => entry.id === item.fileId)
+    const version = file?.versions?.find(entry => entry.revision === revision)
+    const material = sharedMaterial({ fileId: item.fileId, path: item.path, revision, mime: version?.mime, size: version?.size }, message.id)
+    if (material !== null) out.push(material)
+    if (out.length >= max) break
+  }
+  return out
 }
 
 /** Deduplicate by id, keep order, cap the list. */
@@ -119,7 +143,7 @@ export function findMaterial(project, id) {
     if (found !== undefined) return { material: found, thread }
   }
   for (const message of project.messages.values()) {
-    const found = message.media?.find(item => item.id === id)
+    const found = [...(message.media ?? []), ...messageAttachments(project, message)].find(item => item.id === id)
     if (found !== undefined) return { material: found, thread: message.threadId === null ? undefined : project.threads.get(message.threadId) }
   }
   // A relay into the project conversation keeps its materials on the relay itself (no task holds them), so a
@@ -134,7 +158,7 @@ export function findMaterial(project, id) {
 /** Every material a project already knows about, newest last (pages that link a bare id use this). */
 export function projectMaterials(project) {
   const seen = new Map()
-  for (const message of project.messages.values()) for (const item of message.media ?? []) seen.set(item.id, item)
+  for (const message of project.messages.values()) for (const item of [...(message.media ?? []), ...messageAttachments(project, message)]) seen.set(item.id, item)
   for (const thread of project.threads.values()) for (const item of thread.materials ?? []) if (!seen.has(item.id)) seen.set(item.id, item)
   for (const relay of project.relayIndex?.values() ?? []) for (const item of relay.materials ?? []) if (!seen.has(item.id)) seen.set(item.id, item)
   return seen
@@ -252,7 +276,7 @@ export class Materials {
     const dir = join(workspace, MATERIAL_DIR)
     mkdirSync(dir, { recursive: true })
     this.exclude(workspace)
-    const file = join(dir, `${material.id.slice(4, 12)}-${leafName(material.name, 'file')}`)
+    const file = join(dir, materialLeaf(material))
     // Write through a temp file and rename: a repository that ships a symlink at the copy's name must not redirect
     // the write (rename replaces the link itself), and an interrupted write never leaves half a material.
     const existing = lstatSync(file, { throwIfNoEntry: false })

@@ -24,7 +24,12 @@ const qpBytes = text => Buffer.from(text.replace(/=\r?\n/g, '').replace(/=([0-9a
 const htmlText = html => String(html)
   .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
   .replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|tr|li|h[1-6])>/gi, '\n').replace(/<[^>]+>/g, '')
-  .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+  .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#(x[0-9a-f]+|\d+);/gi, (all, n) => {
+    const code = n[0].toLowerCase() === 'x' ? parseInt(n.slice(1), 16) : Number(n)
+    // Out-of-range decimal entities and surrogate code points (for example &#99999999;) must not throw and freeze
+    // the IMAP cursor forever. Keep one replacement character in place of the malformed entity.
+    return Number.isInteger(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : '\uFFFD'
+  })
   .replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
 
 function parseEntity(raw, depth = 0) {
@@ -137,6 +142,22 @@ export function imapSession({ host, port = 993, user, password, timeoutMs = 20_0
   }
 }
 
+/** The oldest unread IMAP UIDs that fit one page, with the cursor to save for the next poll. */
+export function planImapPage({ uidValidity, cursor, since, now, found }) {
+  const sameMailbox = cursor?.uidValidity === uidValidity
+  const floor = sameMailbox && cursor.since ? cursor.since : since
+  const pending = (Array.isArray(found) ? found : [])
+    .filter(uid => !(sameMailbox && cursor.lastUid) || uid > cursor.lastUid)
+    .sort((a, b) => a - b)
+  // Take the OLDEST page first. Keeping the newest 20 would silently skip every earlier new UID forever when a
+  // mailbox has a burst (or first enable has more than 20), while the cursor jumped past them and claimed caught up.
+  const uids = pending.slice(0, 20), more = pending.length > uids.length
+  const lastUid = uids.at(-1) ?? (sameMailbox ? cursor?.lastUid ?? 0 : 0)
+  // With a backlog still to read, keep the search floor old enough to find it and let the scheduler poll again soon.
+  // A new UIDVALIDITY with no messages yet starts at 0, never at the old mailbox's UID watermark.
+  return { uids, cursor: { uidValidity, lastUid, since: more ? floor : Math.max(floor, now - 300_000) }, caughtUp: !more, pollAfterMs: 90_000 }
+}
+
 export async function imapConnectorPage(config, { cursor, since, now, token, tlsConnect = connect }) {
   const host = new URL(config.origin).hostname
   const session = imapSession({ host, port: 993, user: config.accountId, password: token, tlsConnect })
@@ -144,12 +165,13 @@ export async function imapConnectorPage(config, { cursor, since, now, token, tls
     const { uidValidity } = await session.open()
     const sameMailbox = cursor?.uidValidity === uidValidity
     const floor = sameMailbox && cursor.since ? cursor.since : since
-    const uids = (await session.searchSince(floor))
-      .filter(uid => !(sameMailbox && cursor.lastUid) || uid > cursor.lastUid)
-      .sort((a, b) => a - b).slice(-20)
+    const plan = planImapPage({ uidValidity, cursor, since, now, found: await session.searchSince(floor) })
     const records = []
-    for (const item of await session.fetch(uids)) {
-      const parsed = parseImapMessage(item.raw, item.internalDate, now)
+    for (const item of await session.fetch(plan.uids)) {
+      // One malformed message must not pin the cursor and block every later message in the mailbox. The planned page
+      // still advances; parse failures are isolated to that message.
+      let parsed
+      try { parsed = parseImapMessage(item.raw, item.internalDate, now) } catch { continue }
       if (parsed.occurredAt < since) continue
       records.push(sourceRecordFor(config, {
         id: `${uidValidity}:${item.uid}`, title: parsed.subject, occurredAt: parsed.occurredAt,
@@ -157,6 +179,6 @@ export async function imapConnectorPage(config, { cursor, since, now, token, tls
       }))
     }
     records.sort((a, b) => a.occurredAt - b.occurredAt)
-    return { records, cursor: { uidValidity, lastUid: uids.at(-1) ?? cursor?.lastUid ?? 0, since: Math.max(floor, now - 300_000) }, caughtUp: true, pollAfterMs: 90_000 }
+    return { records, cursor: plan.cursor, caughtUp: plan.caughtUp, pollAfterMs: plan.pollAfterMs }
   } finally { session.close() }
 }

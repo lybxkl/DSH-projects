@@ -15,9 +15,12 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 export const NODE_VERSION = 'v24.15.0'
 
 export class ComputerProgram {
-  /** @param {{ url?: string, root?: string }} options - `url`: the address computers reach this entrance at. */
-  constructor({ url, root = ROOT } = {}) {
+  /** @param {{ url?: string, root?: string, port?: number }} options - `url`: the address computers reach this entrance at; `port`: the local entrance's actual port. */
+  constructor({ url, root = ROOT, port } = {}) {
     this.url = typeof url === 'string' && /^https?:\/\/[^\s'"`$]+$/.test(url) ? url.replace(/\/+$/, '') : null
+    // Without a configured public URL the entrance is loopback only. Pairing must name the port it actually listens
+    // on (config devicePort / MIRA_DEVICE_PORT / an ephemeral port), not a hard-coded default that has no server.
+    this.localPort = Number.isInteger(port) && port > 0 ? port : null
     this.files = new Map(PROGRAM_FILES.map(name => [name, readFileSync(join(root, name))]))
     this.version = sha(Buffer.concat([...this.files.values()])).slice(0, 12)
     this.scripts = { 'install.sh': readFileSync(join(root, 'install.sh'), 'utf8'), 'install.ps1': readFileSync(join(root, 'install.ps1'), 'utf8') }
@@ -26,7 +29,10 @@ export class ComputerProgram {
   /** The address to put in a command: the configured one, else (trying it on this very machine) the one asked at. */
   base(host) {
     if (this.url) return this.url
-    return /^(127\.0\.0\.1|localhost)(:\d{1,5})?$/.test(host ?? '') ? `http://${host}` : null
+    const found = /^(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/.exec(host ?? '')
+    if (!found) return null
+    const port = this.localPort ?? found[2]
+    return `http://${found[1]}${port ? `:${port}` : ''}`
   }
 
   serve(path, host) {

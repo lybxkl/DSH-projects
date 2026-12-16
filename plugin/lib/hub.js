@@ -596,7 +596,7 @@ export class HubService {
     let n = 0
     for (const p of this.projects.projects.values()) {
       if (p.hub) continue
-      for (const e of p.events) if (e.at >= from && e.at < to && ['message.posted', 'thread.opened', 'thread.updated', 'decision.requested', 'decision.answered'].includes(e.type)) n++
+      for (const e of p.events) if (e.removed !== true && e.at >= from && e.at < to && ['message.posted', 'thread.opened', 'thread.updated', 'decision.requested', 'decision.answered'].includes(e.type)) n++
     }
     return n
   }

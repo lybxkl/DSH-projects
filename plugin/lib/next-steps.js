@@ -161,7 +161,7 @@ export class NextSteps {
       if (p.hub) continue
       for (const th of p.threads.values()) {
         if (th.state === 'done' || th.resolved || t >= TASKS) continue
-        const last = p.events.findLast(e => e.threadId === th.id)
+        const last = p.events.findLast(e => e.removed !== true && e.threadId === th.id)
         if (last === undefined) continue
         const onBoard = ['review_ready', 'blocked', 'failed'].includes(th.state) || decisionsOpen.has(th.id)
         const id = `t${++t}`

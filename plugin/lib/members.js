@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { EXTERNAL_PROVIDERS } from './external-runtime.js'
 
 const FIELDS = new Set(['id', 'name', 'role', 'persona', 'modelSelection', 'runtimeSelection'])
 const RESERVED = new Set(['owner', '我', '用户', 'user'])
@@ -51,7 +52,7 @@ export function normalizeMembers(input, previous) {
     if (raw.runtimeSelection !== null && raw.runtimeSelection !== undefined) {
       const value = raw.runtimeSelection
       if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'deviceId'].includes(k))) throw new Error('运行配置只接受 provider 和 deviceId')
-      if (!['dsh', 'claude', 'codex'].includes(value.provider)) throw new Error('运行方式只能是 DSH、Claude Code 或 Codex')
+      if (value.provider !== 'dsh' && !EXTERNAL_PROVIDERS.includes(value.provider)) throw new Error(`运行方式不可用：${String(value.provider)}；请从页面列出的执行器中选择`)
       if ((value.deviceId ?? 'local') !== 'local') throw new Error('外部 runtime 目前只能放在 DSH 所在机器')
       if (role !== 'worker' && value.provider !== 'dsh') throw new Error('只有执行者可以切换外部 runtime')
       if (value.provider !== 'dsh') runtimeSelection = { provider: value.provider, deviceId: 'local' }

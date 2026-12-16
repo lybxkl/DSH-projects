@@ -60,6 +60,7 @@ function clip(text, n = 60) {
 
 /** One project event as a line of the day's timeline, or undefined for bookkeeping. */
 export function timelineLine(project, event) {
+  if (event.removed === true) return undefined
   const thread = event.threadId ? project.threads.get(event.threadId) : undefined
   const title = thread ? `「${thread.title}」` : ''
   switch (event.type) {
@@ -145,7 +146,7 @@ export function buildDay(store, hub, { day, now = Date.now(), status, execution 
 
   for (const p of store.projects.values()) {
     if (p.hub) continue
-    const events = p.events.filter(e => inDay(e.at))
+    const events = p.events.filter(e => e.removed !== true && inDay(e.at))
     const row = {
       id: p.id, name: p.name, opened: [], done: [], review: [], blocked: [], failed: [], working: [],
       checklist: { done: 0, total: 0 }, events: events.length, lastAt: events.at(-1)?.at ?? null,

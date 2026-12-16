@@ -4,14 +4,14 @@
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.16`（本地已合并，尚未提交发布 tag / Release，也未推送到远端）
+- 当前版本：`0.1.16`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新提交：`v0.1.15` 的发布提交（见下面的 tag）
-- 最新 tag：`v0.1.15`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.15
+- 最新发布：`v0.1.16`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.16`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.16
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
-- v0.1.16 内容（未发布）：工作台与任务体验更新：电脑作为执行位置、更多外部执行器、项目笔记、定时唤醒、任务重开、任务分组/搜索/输出与最近文件；保留思考强度、材料随任务、交付文件定位所在文件夹、工作台 UI 重构与派单上下文附件（见 2.14）
+- v0.1.16 内容：工作台与任务体验更新：电脑作为执行位置、更多外部执行器、项目笔记、定时唤醒、任务重开、任务分组/搜索/输出与最近文件；保留思考强度、材料随任务、交付文件定位所在文件夹、工作台 UI 重构与派单上下文附件（见 2.14）
 - 安装入口：`github:lybxkl/DSH-projects`
 - v0.1.15 内容：修复项目派生子任务、向任务转达时只有文字而漏带此前截图/附件的问题：引用这一轮用户原话时，自动带上尚未派单的用户主对话图片、原生文件和固定版本的共享文件；锚点后排队消息不泄漏，无待派单材料时按文字回指回看旧附件。工具回执与提示同步，新增上下文材料与真实唤醒图片块测试（见 2.13）
 - v0.1.14 内容：修复右侧栏操作按钮在 tab 体不继承 `.mp4-frame` token 时退化成裸文字甚至完全不可见的问题；`.mp4-btn` 补 host alias fallback，验收/查看交付/保存等 primary 固定品牌蓝，pill/link/back 同步补回退，并新增按钮回退回归（见 2.12）
@@ -30,7 +30,7 @@
 
 ## 2. 最近维护内容
 
-### 2.1 任务会话正文
+### 2.1 任务会话正文（历史；v0.1.16 合并后由 2.15 的单一出口规则取代）
 
 提交：`64ee379 Show task deliveries as visible replies in the session`
 
@@ -233,7 +233,7 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 - 边界：已经运行的旧任务不会自动回填材料；需要重启 DSH 让宿主侧代码生效，然后在项目对话里补一句（触发转达）或重新开任务，才会带上此前附件。容器/远程运行器仍遵循第 6 条的附件可见性限制。
 - 测试：新增 `plugin/test/dispatch-context.test.mjs` 10 例（文字跟进带早期截图、省略/显式引用边界、同轮多任务、锚点后排队排除、已派单材料隔离与回指补找、8 条上限、共享文件版本固定、转达两场景、收件箱原话 id 引用、工具回执），`protocol.test.mjs` 新增首轮唤醒真实 Driver 附图片块 1 例；随 v0.1.15 发布。
 
-### 2.14 工作台功能更新（0.1.16，本地合并提交，未发布）
+### 2.14 工作台功能更新（v0.1.16）
 
 本次把与 `origin/main`（addc0ba）分叉的 13 个提交合入本地，并逐项解决与本分支功能的冲突。合并提交位于本地 `main`，没有推送到任何远端，tag 与 Release 仍是 v0.1.15。
 
@@ -255,6 +255,47 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 - 依赖安装：`plugin` 目录需用 `npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps`（普通安装会被 cordis peer 冲突挡住）；`plugin/node_modules` 为本机 link 运行时依赖，已通过 `.gitignore` 排除提交，`plugin/package-lock.json` 已随版本更新为 0.1.16。
 
 验证：合并后 `node --check` 覆盖全部 `plugin/lib/*.js` 与 `plugin/computer/*.mjs`，`git diff --check` 干净；核心 9 个文件 150/150，7 个 UI/调整文件 62 通过 / 2 设计跳过；除 `connectors`（本机跑完不退出）外的全量 87 个测试文件共 792 例：660 通过、123 失败、9 跳过，失败均为 Windows 本机环境限制（`EPERM: fsync` / symlink、POSIX 权限位 438≠384、Unix socket 不可用、缺 Claude Code、Windows 路径分隔符与 fake runner 假设）及既有 `hub` pcMinutes 差异。
+
+### 2.15 两遍审计：合并回归、材料与 Windows 链路修复（v0.1.16）
+
+2026-12-16 合并 origin/main 后做了两遍独立审计（全量测试基线 + 静态/定向探针），以下均为审计发现并修复的真实问题：
+
+- **合并回归**：项目 `liveContext` 曾被电脑提示整个覆盖，现每轮组合最新项目名称/说明/成员/材料/交付统计与电脑提示；删除实时上下文里与单一出口冲突的“post_message 后再写字、不要 no_reply”旧要求；`open_thread` 只在省略 `cite_message_ids` 时自动取最近原话/本轮原话，显式 `[]` 保持无关；共享目录任务不再按项目 GitLab 开关被告知会有 MR，改用实际的 `gitlabTask`；成员保存接受 `EXTERNAL_PROVIDERS` 全部执行器（含 OAR），不再只认 DSH/Claude/Codex。
+- **任务右栏与提交体验**：个人助理设置「电脑」入口改读全局快照，不再永远不显示；自动记忆只显示前三条且只确认真正显示的条目；右栏/任务页不再把已启动的 DSH 任务标成“还没开始执行”；`TaskQueueCard` 挂到任务右栏、项目右栏和任务会话页（立即发送、打断并发送、编辑、删除）；`TaskRunner` 读服务端已解析的 `thread.computer`，电脑任务不再永远显示总台。
+- **消息与收件箱一致性**：`message.edited` 同步原始事件文本，`message.removed` 标记原始事件 `removed`；收件箱未读、`renderItem`、`read_thread`、`read_project_chat`、任务摘要、回复节奏与 `latest` 回退全部忽略或反映最新状态，已撤回消息不会继续计数或唤醒。
+- **材料索引与回收**：新增 `addThreadMaterials/dropThreadMaterials` 来源账本，消息撤回、未读转达撤回只移除仅由它带来的材料；任务开局固定的材料、仍被别的消息/转达引用的材料保留，重放一致；任务自己的原生消息带共享附件也归入该任务；`messageAttachments` 统一解析固定版本，`projectMaterials/findMaterial/project_materials` 均能发现原生/项目聊天消息上的共享文件；协调员或 Mira 读材料只复制到项目工作区，不写进其他任务 worktree；任务重开事件会进入被通知执行者的收件箱（仅他人消息/转达重开或 ownerPost）；worker 自续做和原生直聊不额外排唤醒；个人助理转达已完成任务遵循同一重开规则，合并过的任务仍拒绝。
+- **Windows 外部运行器**：本机桥改用命名管道并跳过 socket chmod；环境白名单大小写不敏感并保留 Path/SystemRoot/USERPROFILE/APPDATA/TEMP/PATHEXT/ComSpec 等必要系统变量（仍剔除服务自身密钥/CLAUDECODE 标记）；可执行文件查找支持绝对路径、PATHEXT 与 npm `.cmd` 垫片拆解，启动时解析出真实脚本并用 Node 启动；本机接管命令在 Windows 用 PowerShell `Set-Location -LiteralPath` 与单引号双写转义，POSIX 保持 cd 和 &&；MCP/电脑/OAR 返回工具文本统一解包 `{text}`。
+- **电脑通道**：`open_thread` 显式点名总台映射为 null（覆盖项目默认电脑）；总台目录接受 Windows 绝对路径，总台平台随宿主；移除电脑清理各项目默认电脑与共享授权，显式指定该电脑的旧任务保留供主人改选；`list_computers` 只有总台不再误报为空；安装/配对命令用配置或实际监听端口（含临时端口回写）。电脑上执行者读材料时副本经现有 `put` 分块通道写入它所在电脑的 `.mira-materials/`（相对项目目录），不再把总台路径发给远程执行者。
+- **只读、凭据与异步安全**：总目录只读或打码模式下超过 4MB 的 UTF-8 文本拒绝直接回原始字节；Windows 连接器、观察、来源保留的文件同步改用 `syncFile`（r+，兼容 fsync）；连接器刷新令牌成功后立即重读磁盘指纹，之后页面请求即使 401/429/网络失败，checkpoint/认证失败去重也基于新凭据，不每秒重试；IMAP 先取最旧 20 个新 UID 并保持未追平标志与搜索下限，UIDVALIDITY 变化且新邮箱为空时水位归零；个人助理原生白名单加入当前 DSH 的 `schedule_view`/`schedule_edit`（同时保留旧名兼容）；合入命令在 Windows 使用可粘贴的路径形式。
+
+验证（修复后）：核心及新增回归 18 个文件 **184/184**（含新增 `audit-regressions` 11 例、`dispatch-materials` 29 例、`v4-native` 23 例及修复后 `external-runtime` 6/6、`task-runner` 全量无失败）；扩展记忆、收件箱、任务、界面 19 个文件 **208 通过 / 1 失败 / 1 设计跳过**，唯一失败为既有 `hub` pcMinutes 0!==20 时区环境项；`worktrees` 11/14（共享目录不被 GitLab 提示、Windows 合入命令两例已通过；剩余为既有路径引号/symlink 环境项）；`connectors` 11/14（余下为本机 Windows 权限/子进程既有项，续期去重与 IMAP 分页新例通过）；全量 lib/computer `node --check`、`package-root`、`git diff --check` 通过。`computers.test` 本机存在不自动退出残留；其失败项经定向运行确认是既有 Windows 正则反斜杠和清理 EPERM，不是本轮回归。
+
+### 2.16 第三轮多角度审计（v0.1.16）
+
+2026-12-16 在 2.15 之后多了四个只读审计视角，重点查发布物、安全边界、撤回/重开状态机、远程运行生命周期和检索一致性；以下修复随 v0.1.16 发布。
+
+- **发布阻断**：`scripts/pack-npm.sh` 原来只复制 `plugin/lib`，但入口与外部运行器都会加载 `../computer/*.mjs`，且脚本覆盖的 `files` 漏掉 `computer`。现在两处都包含电脑程序；实际用 Git Bash 构建临时 tgz 检查到 `package/computer/{main,system,hands}.mjs` 与 `lib/index.js` 均在包内。
+- **电脑只读边界**：只读/打码的 `computer_look`（whole 或 mask）遇到大于 4MB 的文件时，原来只识别无 NUL 的 UTF-8，前置一个 NUL 或 UTF-16LE 日志会落到原始二进制流，密钥不打码。现在识别含 NUL 的合法 UTF-8（含 UTF-16LE ASCII）与可打印的 UTF-16LE/BE，文本类大文件一律拒绝并提示分片；普通二进制仍按原逻辑。电脑 `write/edit/run/put` 与被允许文件夹路径经过密钥保险库（`.ssh/.aws` 等）时也按密钥规则处理，`edit` 不再能对 `.env/.pem` 等文件做旧文匹配探测并改写；仅 `project_material_read` 带内部 `material:true` 标记写平台 `.mira-materials/<安全文件名>` 用户附件副本可带类密钥文件名，`computer_fetch/computer_copy` 没有该标记不能借道写凭据。`computer_fetch` 到普通路径仍受限 `put` 的密钥检查。
+- **PowerShell 注入**：外部运行器的 `psQuote`、远程会话接管命令 `noteRemoteSession` 与 Windows 合入提示统一把直单引号及四种弯单引号（U+2018/2019/201A/201B）各自双写；合入命令只在纯盘符字母数字路径时裸露，含分号、`$`、反引号、括号、撇号等全部使用 PowerShell 单引号字面量，不能借目录名注入命令。
+- **设备侧环境隔离**：`computer/system.mjs` 的 `childEnv` 从黑名单改为白名单，按平台大小写保留 PATH/HOME、Windows 系统变量、locale/XDG、代理/证书及仅运行器自己需要的提供商前缀（ANTHROPIC_/OPENAI_/CODEX_ 等），剔除 CLAUDECODE/DSH_ 与 AWS/GITHUB 等无关终端密钥；PATH 仍由电脑自己的 searchPath 设置统一重建。
+- **刷新令牌失败与退避**：`Connectors.poll` 在首次启用没有 checkpoint 时，`accessTokenFor` 抛 invalid_grant 以前只写状态不落 `tokenHash`，去重永远失效，每秒重 POST 并重复写日志。现在认证失败先保存当前指纹再写一次 authentication-required；网络/中止/写盘等可重试续期错误写 error 状态并按 60s 翻倍退避（上限一小时），连续 tick 不再打 token 端点。
+- **Windows 进程树**：外部运行器超时/无活动与 `stop()` 在 Windows 改走设备侧同一个 `killPid`（`taskkill /PID /T /F`）终止整棵树，不再只杀 runner 根进程留下构建或服务器；POSIX 保持进程组 SIGTERM→SIGKILL。
+- **远程运行看门狗**：`runOnComputer` 原来在电脑还没出队时就固定 `timeoutMs+120s` 倒计时，电脑并发超过 4 个或前面任务较久时排队回合会被总台提前取消甚至误当续接失败重交。现在 `Computers.startRun` 的取消结果带 `cancelled:true`，总台只在电脑报告 `folder/session/started/tool` 后才启用看门狗；被取消/超时不触发“旧会话接不上”重试，仍由电脑自己的 turn 超时与断线回收负责。
+- **IMAP 健壮性**：HTML 邮件的越界十进制/代理区数字实体（如 `&#99999999;`）原来让 `String.fromCodePoint` 抛 RangeError，旧游标卡在同一封邮件，后面全部新信无法同步；现在非法实体转 U+FFFD，且逐封解析失败隔离跳过，计划页与游标照常推进。
+- **消息撤回/编辑的剩余消费者**：个人搜索索引的 metadata 加入编辑/撤回修订计数，触发全量对账更新 FTS；`searchable/materialize/source` 忽略 removed 消息，编辑后新词可命中、旧词消失，撤回后搜索为 0 且来源不可再取；`personal.post` 重试、`ownerWords/latest/mirrorReply`、`handoff` 重投不拿已撤回事件。电脑 AI 的 `computer_look(chat)`、今日页时间线/统计、总管 activity、Mira 近期事件、`next-steps`、`lastOwnerChatMentionedMira` 都跳过已撤回的原始事件，@Mira 守卫不再被撤回的话误触发。
+- **状态机与旧数据**：`sharedMaterial/fileVersion` 统一把无 revision 的旧附件归一为第 1 版，id、mime、size 与 messageAttachments 一致，不再借用最新版；`requestDecision` 拒绝 done/resolved 线程，投影也不让滞后拍板事件把旧日志的关闭任务拉回等你；撤回未读 relay 或用户消息（`thread.reopened.cause` + 原 `restore` 现场）若该重开仍是最后一次有效变化，则恢复为原 state/resolved/blockedFrom/updatedAt/landed 并标记重开事件 removed，不再永久留在 working 或重复唤醒；之后已有新消息则任务继续推进，不误关。`miraRelay/relay` 先校验文本、引用、成员是否移出再决定重开，避免失败调用留下半开任务。
+- **回收站与恢复**：移除电脑也清理回收站项目的默认电脑和共享授权（`ProjectStore.append` 仅额外放行这两类撤销事件写入已删除项目），恢复后继承默认电脑的任务不会永远等待一台已删除的机器。
+- **唤醒卡片路由**：`http.snapshot` 项目摘要新增 `miraSessionId`；客户端在项目记忆助理 Session 中识别 `miraSessionId===onScreen` 并请求 key=`mira`，总管会话的 `project="总管"` 直接映射 `projectId=hub`，不再因项目名或会话键为空报“没有这个项目”。
+- **外部运行器查找**：显式带 PATHEXT 扩展名（如 `claude.cmd`）或相对路径命令先按原样解析，再按扩展名补全；POSIX `available()` 恢复可执行位校验，非 X_OK 文件不再误报可用。
+- **来源日志同步**：`syncFile` 增加 nofollow 选项，POSIX 的 `source-retention.sync` 继续使用 O_RDONLY|O_NOFOLLOW，Windows 用 r+ 兼容 fsync，不削弱防符号链接替换。
+
+验证（第三轮修复后）：核心及新增回归 18 文件 **198/198**（`audit-regressions` 25 例、`dispatch-materials` 29 例、`v4-native` 23 例、`protocol` 13 例）；npm 预览包实际构建验证电脑模块齐全；定向电脑文件安全既有 5 例 4 过（唯一失败为既有 Windows 限制列表反斜杠路径断言），连接器/认证/外部运行器/唤醒接口 28 例 25 过（3 个为既有 Windows 权限/子进程环境项），`worktrees` 11/14 为既有路径引号/symlink 环境项；`personal-index` 新增撤回编辑用例通过，既有权限/清理/符号链接用例仍是本机 Windows 环境项。所有 JS/MJS `node --check`、`git diff --check` 通过。
+
+### 2.17 工作台弹窗透明修复（v0.1.16）
+
+2026-12-16 用户反馈「弹窗有问题，都变透明了」。在已登录的 DSH 桌面渲染进程里读取真实 CSSOM 后确认：`plugin/lib/client.js` 中 v2 主题的说明注释写了 `legacy mp-*/mp4-*`，其中 `*/` 提前结束了块注释。后面的残句让整条 `.mp4-frame, .mp4-index, .mp4-tabpane, .mp4-panel, … , .mp-handoff-dialog { … }` 主题变量声明被浏览器丢弃，`--mp4-bg-layer`、`--mp4-line`、`--mp4-radius-dialog` 等全部未解析；弹窗规则 `background:var(--mp4-bg-layer)` 因而变成透明，其余新工作台控件也同时缺少背景、边框、圆角和间距变量。
+
+现在只把注释改为「legacy mp-* and mp4-* dialogs」，浏览器恢复解析整块主题变量。资料保留弹窗的计算背景从 `rgba(0,0,0,0)` 恢复为 `rgb(255,255,255)`，圆角 `16px`、边框和遮罩正常；活动与设备、邮件与飞书来源、今日看板等弹窗已实机逐一打开确认，右栏卡片与设置导航也恢复完整样式。`plugin/test/ui-polish.test.mjs` 新增两项回归：任何 CSS 块注释都必须在行尾闭合，主题背景/边框/圆角变量必须位于有效注释之外，且弹窗背景规则引用 `--mp4-bg-layer`。`ui-polish`、`client-navigation`、`package-root` 共 **18/18** 通过。
 
 ## 3. 关键数据流
 
@@ -343,7 +384,10 @@ artifact_publish / project_files_write
 
 已验证：
 
-- 2026-12-16（0.1.16 本地合并）：核心 9 个文件 **150/150**（v4-native、protocol、dispatch-materials、dispatch-context、members、model-effort、task-model、reveal、mira）；合并适配后的 7 个文件 64 例 62 通过 / 2 设计跳过；`package-root` 通过；除 `connectors` 外的全量 87 个文件 792 例 **660 通过 / 123 失败 / 9 跳过**，失败逐类为 Windows `EPERM: fsync`/symlink、POSIX 权限位、Unix socket、缺 Claude Code、路径分隔符与 fake runner 假设及既有 `hub` pcMinutes 差异；`node --check`、`git diff --check`、`npm pack --dry-run` 通过
+- 2026-12-16（v0.1.16 发布前）：`npm run test:package` 通过；`ui-polish`、`client-navigation`、`audit-regressions`、`dispatch-materials`、`dispatch-context`、`v4-native`、`protocol`、`reveal`、`task-model`、`members`、`model-effort` 合计 **163/163** 通过；`node --check`、`git diff --check` 通过。此前同批的两遍审计、第三轮多角度审计和实机弹窗验证见 2.15–2.17。
+- 2026-12-16（弹窗透明修复，随 v0.1.16 发布）：`ui-polish`、`client-navigation`、`package-root` 共 **18/18** 通过；实际 DSH 渲染进程中确认修复前资料保留弹窗计算背景透明、修复后为不透明白色，并实机打开资料保留、活动与设备、邮件与飞书来源、今日看板确认正常；详见 2.17。
+- 2026-12-16（两遍审计后，随 v0.1.16 发布）：核心及新增回归 184/184；扩展关联 208/209 通过（1 例既有 hub pcMinutes 时区项）+1 设计跳过；`external-runtime` 6/6、`task-runner` 全量通过、`worktrees` 共享目录与 Windows 合入命令用例通过；`connectors` 续期令牌指纹与 IMAP 分页新例通过；全部 lib/computer `node --check`、`package-root`、`git diff --check` 通过。详细修复与边界见 2.15。
+- 2026-12-16（0.1.16 合并验证）：核心 9 个文件 **150/150**（v4-native、protocol、dispatch-materials、dispatch-context、members、model-effort、task-model、reveal、mira）；合并适配后的 7 个文件 64 例 62 通过 / 2 设计跳过；`package-root` 通过；除 `connectors` 外的全量 87 个文件 792 例 **660 通过 / 123 失败 / 9 跳过**，失败逐类为 Windows `EPERM: fsync`/symlink、POSIX 权限位、Unix socket、缺 Claude Code、路径分隔符与 fake runner 假设及既有 `hub` pcMinutes 差异；`node --check`、`git diff --check`、`npm pack --dry-run` 通过
 - `npm run test:package`：通过
 - 派单与材料：`dispatch-materials` 18/18（原生图片/文件、附件原文件名、共享文件版本与图片、缺尺寸不发图片块、缺文件服务/附件时给中文说明、`latest` 绑定、冻结引用与版本、转达带材料且消息删除后仍可读、发给任务的消息并入材料、跨任务副本落自己的目录、事件重放一致、页面路由、副本不进提交、缺失引用回执）、`protocol` 10/10、`v4-native` 20/20
 - 收件箱与投递：`inbox`、`relay-queue`、`delivery-order`、`tool-masks`、`wake-view`、`task-banner`、`kanban` 与上面一起，核心 22 个文件合计 **211/224** 通过
@@ -405,8 +449,8 @@ artifact_publish / project_files_write
 9. 已下线的模型不会自动清掉。
     设置页允许保留未改动的旧选择，避免阻塞其它修改；正在按该模型跑的会话仍会报「模型不可用」。要让该助理恢复，换一个目录里的模型或清回跟随默认，改完从下一步生效。
 
-10. 0.1.16 合并后的运行条件。
-    新增 `@botiverse/oar`、`zod` 依赖需在 `plugin` 目录安装（`--legacy-peer-deps`）；本机已装好并保留 `plugin/node_modules`。电脑与 OAR 外部运行器需要重启 DSH 并在设置里配置执行电脑/运行时；本机未配置相应环境时 `oar-runtime` 3 例、`computers` 中依赖真实网络/子进程的用例失败属于环境限制。合并提交仅在本地 `main`，推送与发布需用户确认。
+10. 0.1.16 的运行条件。
+    新增 `@botiverse/oar`、`zod` 依赖需在 `plugin` 目录安装（`--legacy-peer-deps`）；本机已装好并保留 `plugin/node_modules`。电脑与 OAR 外部运行器需要重启 DSH 并在设置里配置执行电脑/运行时；本机未配置相应环境时 `oar-runtime` 3 例、`computers` 中依赖真实网络/子进程的用例失败属于环境限制。发布与安装以 `fork` 的 `lybxkl/DSH-projects` 的 `main` 与 tag 为准，`origin` 未推送。
 
 ## 7. 下次发布步骤
 

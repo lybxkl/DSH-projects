@@ -1,14 +1,15 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { defaultFolder, folderName as folderNameFor } from './folders.js'
 import { COMPUTER_EXECUTORS, COMPUTER_PLATFORMS, placeOf, cutNotice } from './computers.js'
 import { decodeFileChunk } from './files.js'
+import { launch, killPid } from '../computer/system.mjs'
 
 /** Run by this file's own launchers; they also have a takeover command for a terminal. */
 export const LEGACY_PROVIDERS = ['claude', 'codex']
@@ -95,8 +96,11 @@ const ENV_NAMES = new Set([
   'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY', 'NODE_USE_ENV_PROXY',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
 ])
+/** Windows gives the same names a mixed-case spelling (Path, SystemRoot, ComSpec…); match its environment keys without case. */
+const ENV_NAMES_UPPER = new Set([...ENV_NAMES, 'SystemRoot', 'SystemDrive', 'windir', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'CommonProgramFiles', 'CommonProgramFiles(x86)', 'ProgramW6432', 'TEMP', 'TMP', 'PATHEXT', 'ComSpec', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USERDOMAIN', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'OS', 'PSModulePath'].map(name => name.toUpperCase()))
 /** Locale and desktop-session names, and the runners' own settings (their keys and endpoints are theirs to have). */
 const ENV_PREFIXES = ['LC_', 'XDG_', 'ANTHROPIC_', 'CLAUDE_', 'OPENAI_', 'CODEX_', 'KIMI_', 'OPENCODE_', 'QWEN_', 'GROK_', 'FACTORY_', 'QODER_', 'CODEBUDDY_']
+const ENV_PREFIXES_UPPER = ENV_PREFIXES.map(prefix => prefix.toUpperCase())
 /** Markers of the Claude Code session this server may itself have been started from; a child must not inherit them. */
 const ENV_NEVER = new Set(['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_SSE_PORT'])
 
@@ -106,13 +110,51 @@ const ENV_NEVER = new Set(['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_
  * This keeps secrets out of a child's environment by default. It is not a sandbox: the runner still runs as the
  * same user and can read that user's files.
  */
-export function runnerEnv(env) {
-  const result = {}
+export function runnerEnv(env, platform = process.platform) {
+  const result = {}, windows = platform === 'win32'
+  const never = new Set([...ENV_NEVER, 'CLAUDECODE_'].map(name => windows ? name.toUpperCase() : name))
   for (const [key, value] of Object.entries(env)) {
-    if (ENV_NEVER.has(key) || key.startsWith('CLAUDECODE_')) continue
-    if (ENV_NAMES.has(key) || ENV_PREFIXES.some(prefix => key.startsWith(prefix))) result[key] = value
+    const name = windows ? key.toUpperCase() : key
+    if (never.has(name) || (windows ? name.startsWith('CLAUDECODE_') : key.startsWith('CLAUDECODE_'))) continue
+    const listed = windows ? ENV_NAMES_UPPER.has(name) : ENV_NAMES.has(name)
+    const prefixed = (windows ? ENV_PREFIXES_UPPER : ENV_PREFIXES).some(prefix => name.startsWith(prefix))
+    if (listed || prefixed) result[key] = value
   }
   return result
+}
+
+/** The real file behind a runner name on this platform (Windows .exe/.cmd/.bat shims included). */
+export function findRunnerExecutable(command, env = process.env, platform = process.platform) {
+  if (typeof command !== 'string' || !command) return command
+  const file = candidate => { try { return statSync(candidate).isFile() && (platform === 'win32' || (accessSync(candidate, constants.X_OK), true)) } catch { return false } }
+  const ext = platform === 'win32' ? (Object.entries(env).find(([key]) => key.toUpperCase() === 'PATHEXT')?.[1] ?? '.COM;.EXE;.BAT;.CMD').split(';').map(value => value.trim()).filter(Boolean) : ['']
+  const hasEnding = name => ext.some(ending => ending && name.toLowerCase().endsWith(ending.toLowerCase()))
+  const fromDir = (dir, name) => {
+    // An explicitly spelled executable (claude.cmd, /path/claude.exe) must be tried as written first, not only with a
+    // second extension appended. Bare names use PATHEXT in its declared order.
+    if (hasEnding(name)) { const direct = join(dir, name); return file(direct) ? direct : null }
+    for (const ending of ext) { const candidate = join(dir, name + ending); if (file(candidate)) return candidate }
+    return null
+  }
+  if (isAbsolute(command)) {
+    if (file(command)) return command
+    if (hasEnding(command)) return command
+    return ext.map(ending => command + ending).find(file) ?? command
+  }
+  if (command.includes('/') || command.includes('\\')) {
+    const absolute = resolve(command)
+    if (file(absolute)) return absolute
+    if (hasEnding(absolute)) return absolute
+    return ext.map(ending => absolute + ending).find(file) ?? absolute
+  }
+  const key = Object.keys(env).find(name => name.toUpperCase() === 'PATH')
+  for (const dir of String(key ? env[key] : '').split(delimiter)) { if (!dir) continue; const found = fromDir(dir, command); if (found) return found }
+  return command
+}
+
+/** MCP carries text: unwrap a text envelope (the image itself is unavailable outside a DSH session). */
+export function toolText(value) {
+  return value !== null && typeof value === 'object' && typeof value.text === 'string' && value.image === undefined ? value.text : typeof value === 'string' ? value : JSON.stringify(value)
 }
 
 /**
@@ -137,17 +179,26 @@ export function runnerSlot(runner, place) {
   return place ? `${runner}@${place}` : runner
 }
 
-/** A path or name typed as it is when a shell reads it as one plain word, quoted otherwise. */
-function commandWord(value) {
-  return /^[A-Za-z0-9_.\/-]+$/.test(value) ? value : shellQuote(value)
+/** A single-quoted PowerShell literal. PowerShell also treats curly single quotes as delimiters, so double all four. */
+function psQuote(value) {
+  return "'" + String(value).replace(/['\u2018\u2019\u201a\u201b]/g, sym => sym + sym) + "'"
 }
 
-function commandFor(provider, sessionId, cwd, profile, bridge, executable = provider) {
+/** A path or name typed as it is when a shell reads it as one plain word, quoted otherwise. */
+function commandWord(value, platform = process.platform) {
+  return /^[A-Za-z0-9_.\/-]+$/.test(value) ? value : platform === 'win32' ? psQuote(value) : shellQuote(value)
+}
+
+/** The terminal command that resumes this native runner session (PowerShell on Windows, POSIX shell elsewhere). */
+export function commandFor(provider, sessionId, cwd, profile, bridge, executable = provider, platform = process.platform) {
   if (!sessionId || !LEGACY_PROVIDERS.includes(provider)) return null
+  const quote = platform === 'win32' ? psQuote : shellQuote
+  const word = value => commandWord(value, platform)
   const resume = provider === 'claude'
-    ? `${commandWord(executable)} --mcp-config ${shellQuote(bridge.configPath)} --strict-mcp-config --resume ${shellQuote(sessionId)}`
-    : `${commandWord(executable)} ${profile ? `--profile ${shellQuote(profile)} ` : ''}${codexMcpArgs(bridge.socketPath).map(shellQuote).join(' ')} resume ${shellQuote(sessionId)}`
-  return cwd ? `cd ${shellQuote(cwd)} && ${resume}` : resume
+    ? `${word(executable)} --mcp-config ${quote(bridge.configPath)} --strict-mcp-config --resume ${quote(sessionId)}`
+    : `${word(executable)} ${profile ? `--profile ${quote(profile)} ` : ''}${codexMcpArgs(bridge.socketPath).map(quote).join(' ')} resume ${quote(sessionId)}`
+  if (!cwd) return resume
+  return platform === 'win32' ? `Set-Location -LiteralPath ${quote(cwd)}; ${resume}` : `cd ${shellQuote(cwd)} && ${resume}`
 }
 
 export function runtimeView(binding) {
@@ -222,13 +273,12 @@ export class ExternalRuntime {
   available() {
     const now = Date.now()
     if (this.checked && now - this.checked.at < 60_000) return this.checked.value
-    const runnable = file => { try { accessSync(file, constants.X_OK); return true } catch { return false } }
     const value = {}
     for (const provider of LEGACY_PROVIDERS) {
-      const executable = this.executables[provider]
-      value[provider] = executable.includes('/')
-        ? runnable(executable)
-        : (process.env.PATH ?? '').split(delimiter).some(dir => dir && runnable(join(dir, executable)))
+      const executable = this.executables[provider], found = findRunnerExecutable(executable)
+      // On Windows a bare command may only exist as claude.cmd/codex.exe. The resolver returns it unchanged when
+      // nothing was found, so a missing program still reads as unavailable rather than as an absolute path.
+      value[provider] = found !== executable || isAbsolute(executable) || executable.includes('/') || executable.includes('\\') ? (() => { try { return statSync(found).isFile() && (process.platform === 'win32' || (accessSync(found, constants.X_OK), true)) } catch { return false } })() : false
     }
     // oar's runners answer asynchronously: the last answer is used and a fresh one is asked for in the background.
     if (!this.oarState || now - this.oarState.at >= 60_000) this.refreshOar()
@@ -320,8 +370,9 @@ export class ExternalRuntime {
 
   async startBridge(project, key, binding) {
     const dir = mkdtempSync(join(tmpdir(), 'mira-runtime-'))
-    chmodSync(dir, 0o700)
-    const socketPath = join(dir, 'bridge.sock')
+    // chmod on the temp directory is a POSIX hardening step; Windows named pipes carry their own ACL.
+    if (process.platform !== 'win32') chmodSync(dir, 0o700)
+    const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\mira-runtime-${randomUUID()}` : join(dir, 'bridge.sock')
     const configDir = join(this.root, project.id, binding.sessionId)
     mkdirSync(configDir, { recursive: true, mode: 0o700 })
     const configPath = join(configDir, 'mcp.json')
@@ -351,7 +402,7 @@ export class ExternalRuntime {
           agent: { id: binding.sessionId }, callId: `external-${callPrefix}-${input.clientId ?? 'native'}-${input.callId || randomUUID()}`, concludeTurn() {},
         })
         // A material read returns an envelope plus (for DSH only) a picture; MCP carries text, so the envelope is the answer.
-        const text = value !== null && typeof value === 'object' && typeof value.text === 'string' && value.image === undefined ? value.text : typeof value === 'string' ? value : JSON.stringify(value)
+        const text = toolText(value)
         reply(200, { text })
       } catch (error) {
         reply(400, { error: String(error?.message ?? error).slice(0, MAX_ERROR) })
@@ -361,7 +412,7 @@ export class ExternalRuntime {
       server.once('error', reject)
       server.listen(socketPath, () => { server.removeListener('error', reject); resolve() })
     })
-    chmodSync(socketPath, 0o600)
+    if (process.platform !== 'win32') chmodSync(socketPath, 0o600)
     return {
       socketPath, configPath, closed: false,
       close: async function () {
@@ -390,8 +441,8 @@ export class ExternalRuntime {
       description: definition.description ?? '',
       inputSchema: jsonSchema(definition.parameters),
       handler: async input => {
-        const text = await definition.execute(input ?? {}, { agent: { id: binding.sessionId }, callId: `external-${callPrefix}-oar-${randomUUID()}`, concludeTurn() {} })
-        return typeof text === 'string' ? text : JSON.stringify(text)
+        const value = await definition.execute(input ?? {}, { agent: { id: binding.sessionId }, callId: `external-${callPrefix}-oar-${randomUUID()}`, concludeTurn() {} })
+        return toolText(value)
       },
     }))
     const served = await oar.serveMcpTools({
@@ -444,7 +495,10 @@ export class ExternalRuntime {
   }
 
   async runProcess(project, key, binding, command, args, cwd, onLine, onStart) {
-    const child = this.spawn(command, args, {
+    // npm installs a Windows runner as a .cmd in front of a Node script. Start that script with Node directly; a
+    // bare name is resolved on PATH with the platform's executable extensions first.
+    const started = launch(findRunnerExecutable(command), args)
+    const child = this.spawn(started.file, started.args, {
       cwd, env: runnerEnv(process.env), stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
@@ -456,16 +510,16 @@ export class ExternalRuntime {
     let stderr = '', timer, inactivity
     const kill = () => {
       if (child.exitCode !== null || child.signalCode) return
-      try {
-        if (process.platform !== 'win32') process.kill(-child.pid, 'SIGTERM')
-        else child.kill('SIGTERM')
-      } catch { /* the process already exited */ }
+      if (process.platform === 'win32') {
+        // A Windows runner may have started builds or servers. child.kill only stops the runner and leaves its tree
+        // running; taskkill /T terminates the whole tree, as the computer side already does for its local runs.
+        if (child.pid) void killPid(child.pid).catch(() => {})
+        return
+      }
+      try { process.kill(-child.pid, 'SIGTERM') } catch { /* the process already exited */ }
       setTimeout(() => {
         if (child.exitCode !== null || child.signalCode) return
-        try {
-          if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL')
-          else child.kill('SIGKILL')
-        } catch { /* the process already exited */ }
+        try { process.kill(-child.pid, 'SIGKILL') } catch { /* the process already exited */ }
       }, 5000).unref()
     }
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
@@ -649,7 +703,9 @@ export class ExternalRuntime {
       } catch (error) {
         // The runner could not reopen its own session (its record was cleaned up, or the work folder moved) and gave
         // up before doing anything: start a fresh one, once. A failure after it got going is a real failure.
-        if (!resume || slot.started || this.stopped || error?.lost) throw signInError(binding.runtime, error, place ? this.computers.get(place)?.name : null)
+        // A cancelled/timed-out round was accepted already (or waited in the computer's queue): starting a fresh session
+        // would submit duplicate work and drop continuity. Only a fast refusal before any work keeps the fresh retry.
+        if (!resume || slot.started || this.stopped || error?.lost || error?.cancelled) throw signInError(binding.runtime, error, place ? this.computers.get(place)?.name : null)
         this.ctx.logger?.warn?.(`${RUNTIME_LABELS[binding.runtime]} 没能接上原来的会话，改为新开一个`, error)
         result = await attempt([this.driver.text.continuityNotice(project, key), cut].filter(Boolean).join('\n\n'), null).catch(error => { throw signInError(binding.runtime, error, place ? this.computers.get(place)?.name : null) })
       }
@@ -677,7 +733,14 @@ export class ExternalRuntime {
     if (!COMPUTER_EXECUTORS.includes(binding.runtime)) throw new Error(`「${name}」上只能用 Codex、Claude Code 或 DSH，不能用 ${label}。在任务的「执行」里换一个`)
     if (!this.computers.info(place)?.executors[binding.runtime]) throw new Error(`「${name}」上没有 ${label}。在那台电脑上装好并登录，或者在任务的「执行」里换一个`)
     const slot = this.active.get(`${project.id}|${key}`), model = this.modelFor(project, key, binding.runtime, place)
-    let folder = null
+    let folder = null, guard = null
+    // The computer queues runs beyond its concurrency limit. Do not count queue time against the round's watchdog:
+    // arm it only once that computer reports this run has actually been dequeued (folder) or begun work.
+    const armGuard = () => {
+      if (guard) return
+      guard = setTimeout(() => run.cancel(`「${name}」上的 ${label} 超时，已经停下`), this.timeoutMs + 120_000)
+      guard.unref?.()
+    }
     const run = this.computers.startRun(place, {
       projectId: project.id, key, context: { binding },
       job: {
@@ -686,6 +749,8 @@ export class ExternalRuntime {
         timeoutMs: this.timeoutMs, inactivityMs: this.inactivityMs,
       },
       on: event => {
+        if (event.t === 'folder') armGuard()
+        if (event.t === 'session' || event.t === 'started') armGuard()
         if (event.t === 'folder' && typeof event.path === 'string') folder = event.path.slice(0, 1000)
         if (event.t === 'started') this.started(project, key)
         if (event.t === 'session' && typeof event.id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.id)) this.noteRemoteSession(project, key, binding, event.id, folder, record)
@@ -693,17 +758,15 @@ export class ExternalRuntime {
       },
     })
     if (slot) slot.remote = run
-    // The computer keeps the time itself; this is for one that stops telling.
-    const guard = setTimeout(() => run.cancel(`「${name}」上的 ${label} 超时，已经停下`), this.timeoutMs + 120_000)
-    guard.unref?.()
-    try { return await run.done } finally { clearTimeout(guard); if (slot) slot.remote = null }
+    // The computer keeps the time itself; the guard is only for one that starts the run and then stops telling.
+    try { return await run.done } finally { if (guard) clearTimeout(guard); if (slot) slot.remote = null }
   }
 
   noteRemoteSession(project, key, binding, externalSessionId, folder, record) {
     if (binding.externalSessionId === externalSessionId && binding.takeoverCommand) return
     const resume = binding.runtime === 'claude' ? `claude --resume ${externalSessionId}` : `codex resume ${externalSessionId}`
     const takeoverCommand = folder === null ? resume
-      : record?.platform === 'win32' ? `Set-Location -LiteralPath '${folder.replaceAll("'", "''")}'; ${resume}` : `cd ${shellQuote(folder)} && ${resume}`
+      : record?.platform === 'win32' ? `Set-Location -LiteralPath ${psQuote(folder)}; ${resume}` : `cd ${shellQuote(folder)} && ${resume}`
     this.store.append(project.id, { type: 'runtime.session', key, sessionId: binding.sessionId, runtime: binding.runtime, node: binding.node, externalSessionId, takeoverCommand, ...(folder ? { cwd: folder } : {}) })
   }
 
@@ -729,8 +792,8 @@ export class ExternalRuntime {
     }
     const tool = this.tools.find(t => RUNNER_TOOL(t) && t.definition.name === name)
     if (!tool) throw new Error('这个工具不对当前执行者开放')
-    const text = await tool.definition.execute(args ?? {}, { agent: { id: binding.sessionId }, callId: id, concludeTurn() {} })
-    return typeof text === 'string' ? text : JSON.stringify(text)
+    const value = await tool.definition.execute(args ?? {}, { agent: { id: binding.sessionId }, callId: id, concludeTurn() {} })
+    return toolText(value)
   }
 
   async remoteChunk(run, { data }) {
@@ -774,8 +837,8 @@ export class ExternalRuntime {
     for (const { child } of this.active.values()) {
       if (child && child.exitCode === null && !child.signalCode) {
         try {
-          if (process.platform !== 'win32') process.kill(-child.pid, 'SIGTERM')
-          else child.kill('SIGTERM')
+          if (process.platform === 'win32') await killPid(child.pid)
+          else process.kill(-child.pid, 'SIGTERM')
         } catch { /* the process already exited */ }
       }
     }

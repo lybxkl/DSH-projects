@@ -13,7 +13,7 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { sharedMaterial } from './materials.js'
+import { messageAttachments } from './materials.js'
 
 export const COORDINATOR = 'coordinator'
 /** At most this many input paths are kept per task. */
@@ -28,6 +28,63 @@ export const CARD_ACTIONS = ['open_thread', 'reply', 'save_memory', 'copy_text']
 export const MEMORY_SECTIONS = ['now', 'decisions', 'openLoops', 'facts']
 
 const isOwnerConversation = message => message.author?.kind === 'human' && message.trust === 'principal' && Number.isFinite(message.at)
+
+/**
+ * Where each task material came from. A message or relay withdrawn before it was read must take back what only it
+ * brought; materials pinned when the task opened or still carried by another live message/relay stay. The ledger is
+ * rebuilt with the projection on load, and kept out of the task record itself so snapshots never expose bookkeeping.
+ */
+const materialOwners = new WeakMap()
+function addThreadMaterials(thread, owner, items) {
+  let ledger = materialOwners.get(thread)
+  if (ledger === undefined) materialOwners.set(thread, ledger = new Map())
+  if (!Array.isArray(thread.materials)) thread.materials = []
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item.id !== 'string') continue
+    let owners = ledger.get(item.id)
+    if (owners === undefined) { owners = new Set();ledger.set(item.id, owners) }
+    if (owners.size === 0 || !thread.materials.some(entry => entry.id === item.id)) thread.materials.push(item)
+    owners.add(owner)
+  }
+}
+/**
+ * A message/relay that reopened a finished task but was withdrawn before anyone read it must not leave the task
+ * reopened or its executor woken by a reopening whose content no longer exists. Only undo while the reopen is still
+ * the latest surviving change; any later message, relay, decision or state update means the task legitimately moved on.
+ */
+function undoStaleReopen(project, thread, cause, at) {
+  if (cause === undefined || thread === undefined || thread.state !== 'working' || thread.resolved !== false) return
+  const index = project.events.findLastIndex(e => e.type === 'thread.reopened' && e.threadId === thread.id && e.cause?.kind === cause.kind && e.cause?.id === cause.id)
+  if (index < 0 || project.events[index].removed === true) return
+  const moved = new Set(['thread.updated', 'thread.held', 'thread.released', 'thread.reopened', 'thread.computer', 'thread.runner', 'thread.workspace.plan', 'decision.requested', 'decision.answered', 'decision.withdrawn', 'card.acted'])
+  for (let i = index + 1; i < project.events.length; i++) {
+    const e = project.events[i]
+    if (e.removed === true) continue
+    if (e.type === 'message.posted' && e.threadId === thread.id) return
+    if (e.type === 'relay.sent' && e.toThreadId === thread.id && !(cause.kind === 'relay' && e.relayId === cause.id)) return
+    if (moved.has(e.type) && (e.threadId === thread.id || (e.type === 'card.acted' && e.card?.threadId === thread.id))) return
+  }
+  const reopened = project.events[index], restore = reopened.restore ?? { state: reopened.from, resolved: reopened.archived === true }
+  reopened.removed = true
+  thread.state = restore.state
+  thread.resolved = restore.resolved === true
+  thread.blockedFrom = restore.blockedFrom ?? null
+  if (typeof restore.updatedAt === 'number') thread.updatedAt = restore.updatedAt
+  if (restore.landed !== undefined && thread.workspace !== undefined) thread.workspace = { ...thread.workspace, landed: restore.landed }
+  thread.updatedAt = typeof restore.updatedAt === 'number' ? restore.updatedAt : at
+}
+
+function dropThreadMaterials(thread, owner) {
+  const ledger = materialOwners.get(thread)
+  if (ledger === undefined) return
+  for (const [id, owners] of ledger) {
+    owners.delete(owner)
+    if (owners.size !== 0) continue
+    ledger.delete(id)
+    const at = Array.isArray(thread.materials) ? thread.materials.findIndex(entry => entry?.id === id) : -1
+    if (at >= 0) thread.materials.splice(at, 1)
+  }
+}
 
 /** Event types Mira watches. Bookkeeping events (acks, turns, tool calls, sessions) are not among them. */
 export const OBSERVABLE = new Set([
@@ -167,8 +224,10 @@ export class ProjectStore {
    * @returns the committed event (with seq and at).
    */
   append(projectId, event) {
-    // A deleted project takes one more event only: the one that restores it.
-    const project = event.type === 'project.created' ? undefined : event.type === 'project.restored' ? this.trashed(projectId) : this.get(projectId)
+    // A deleted project stays closed, but owner-side computer revocations still reach its log; otherwise restoring it
+    // would resurrect a default or shared computer that no longer exists. No other event may touch a trashed project.
+    const revoked = event.type === 'project.computer' || event.type === 'project.computer.default'
+    const project = event.type === 'project.created' ? undefined : event.type === 'project.restored' ? this.trashed(projectId) : revoked ? (this.trash.get(projectId) ?? this.get(projectId)) : this.get(projectId)
     const seq = project === undefined ? 1 : project.seq + 1
     const committed = { seq, at: Date.now(), projectId, ...event }
     const dir = join(this.root, projectId)
@@ -407,21 +466,18 @@ export class ProjectStore {
         // Pictures and files sent to a task are that task's materials, whether it reads them from the inbox item or
         // asks project_materials: a message addressed to a worker is part of the task even when posted in the chat.
         // Shared project files arrive as attachments, native pictures/files as media; both are frozen by id/version.
-        const carried = [...(Array.isArray(message.media) ? message.media : [])]
-        for (const item of Array.isArray(message.attachments) ? message.attachments : []) {
-          if (!item || typeof item !== 'object') continue
-          const file = [...(project.files?.values() ?? [])].find(entry => entry.id === item.fileId)
-          const version = file?.versions?.find(entry => entry.revision === item.revision) ?? file?.versions?.at(-1)
-          const material = sharedMaterial({ fileId: item.fileId, path: item.path, revision: item.revision, mime: version?.mime, size: version?.size }, message.id)
-          if (material !== null) carried.push(material)
-        }
-        if (carried.length) for (const key of event.to ?? []) {
-          if (typeof key !== 'string' || !key.startsWith('w:')) continue
-          const thread = project.threads.get(key.slice(2))
-          if (thread === undefined) continue
-          if (!Array.isArray(thread.materials)) thread.materials = []
-          const known = new Set(thread.materials.map(item => item.id))
-          for (const item of carried) if (!known.has(item.id)) { known.add(item.id); thread.materials.push(item) }
+        const carried = [...(Array.isArray(message.media) ? message.media : []), ...messageAttachments(project, message)]
+        if (carried.length) {
+          // Addressed tasks and the task this message itself lives in both own the attachments. Native task messages
+          // are addressed to nobody (to: []), because DSH already delivered them to the running turn.
+          const targets = new Set(event.to ?? [])
+          if (typeof message.threadId === 'string') targets.add(`w:${message.threadId}`)
+          for (const key of targets) {
+            if (typeof key !== 'string' || !key.startsWith('w:')) continue
+            const thread = project.threads.get(key.slice(2))
+            if (thread === undefined) continue
+            addThreadMaterials(thread, `message:${message.id}`, carried)
+          }
         }
         if (message.author?.kind === 'human' && message.mentions.includes(MIRA)) project.miraAskSeq = message.seq
         if (message.author?.id === MIRA) project.miraReplySeq = message.seq
@@ -431,12 +487,19 @@ export class ProjectStore {
         // The owner changed words that were still queued, so the record and the executor will see the same text.
         const message = project.messages.get(event.messageId)
         if (message !== undefined && typeof event.text === 'string') { message.text = event.text; message.editedAt = event.at }
+        // Inbox renderers read the raw event: an edit must not leave the old words readable to a later wake.
+        const raw = project.events.find(entry => entry.type === 'message.posted' && entry.messageId === event.messageId)
+        if (raw !== undefined && typeof event.text === 'string') { raw.text = event.text; raw.editedAt = event.at }
         break
       }
       case 'message.removed': {
         // A queued message deleted before anyone read it never entered the task: drop it from every projection.
         const message = project.messages.get(event.messageId)
         if (message === undefined) break
+        // The raw event is what inbox and digest renderers read; without this flag a withdrawn message still wakes
+        // someone up and shows its old text. Edits update that same event's text for the same reason.
+        const raw = project.events.find(entry => entry.type === 'message.posted' && entry.messageId === message.id)
+        if (raw !== undefined) raw.removed = true
         project.messages.delete(message.id)
         if (isOwnerConversation(message) && message.at === project.lastConversationAt) {
           // A withdrawn queued message must not keep the project recent. Replay derives the same value.
@@ -450,6 +513,10 @@ export class ProjectStore {
         const ids = message.threadId === null ? project.chat : project.threads.get(message.threadId)?.messageIds
         const at = ids?.indexOf(message.id) ?? -1
         if (at >= 0) ids.splice(at, 1)
+        // Materials only this message brought are withdrawn with it; shared/pinned ones stay until their last owner goes.
+        const ownThread = message.threadId === null ? undefined : project.threads.get(message.threadId)
+        for (const thread of project.threads.values()) dropThreadMaterials(thread, `message:${message.id}`)
+        undoStaleReopen(project, ownThread, { kind: 'message', id: message.id }, event.at)
         break
       }
       case 'thread.opened': {
@@ -472,7 +539,7 @@ export class ProjectStore {
           updatedAt: event.at,
           cited: event.cited ?? [],
           // The exact materials the cited words carried, pinned to the version the task opened from.
-          materials: event.materials ?? [],
+          materials: [],
           inputs: [],
           cardMessageId: event.cardMessageId,
           relatedThreadId: event.relatedThreadId ?? null,
@@ -489,6 +556,7 @@ export class ProjectStore {
           // Which of the owner's computers it runs on (null: this machine; undefined: the project's default).
           computer: event.computerId === undefined ? undefined : event.computerId,
         })
+        addThreadMaterials(project.threads.get(event.threadId), 'opened', event.materials)
         project.threadOrder.push(event.threadId)
         break
       }
@@ -710,13 +778,16 @@ export class ProjectStore {
         break
       }
       case 'decision.requested': {
+        const requestedIn = project.threads.get(event.threadId)
+        // A late tool call from a finished/archived turn cannot pull that closed task back to 「等你」 on replay either.
+        if (requestedIn?.state === 'done' || requestedIn?.resolved === true) break
         project.decisions.set(event.decisionId, {
           id: event.decisionId, threadId: event.threadId, question: event.question,
           options: event.options, recommended: event.recommended,
           chosen: null, chosenBy: null, at: event.at, seq: event.seq, messageId: event.messageId,
           withdrawn: false, withdrawnAt: null, withdrawReason: null, withdrawnBy: null,
         })
-        const thread = project.threads.get(event.threadId)
+        const thread = requestedIn
         if (thread !== undefined) {
           thread.decisionIds.push(event.decisionId)
           if (thread.state === 'review_ready') thread.leftReviewAt = event.at
@@ -770,10 +841,8 @@ export class ProjectStore {
         // Words relayed into a task bring their materials with them: a later instruction in the same task can still read
         // the file it was about, at the version that was current when it was said.
         if (target !== undefined && event.materials?.length) {
-          if (!Array.isArray(target.materials)) target.materials = []
-          const known = new Set(target.materials.map(item => item.id))
           // The task's opening materials stay: a later relay never pushes out the words it was opened from.
-          for (const item of event.materials) if (!known.has(item.id)) { known.add(item.id);target.materials.push(item) }
+          addThreadMaterials(target, `relay:${relay.id}`, event.materials)
         }
         if (source !== undefined && source !== target) source.relays.push(relay)
         break
@@ -795,9 +864,11 @@ export class ProjectStore {
         project.relayIndex.delete(event.relayId)
         const raw = project.relayEvents.get(event.relayId)
         if (raw !== undefined) { raw.removed = true;project.relayEvents.delete(event.relayId) }
+        undoStaleReopen(project, relay.toThreadId === undefined ? undefined : project.threads.get(relay.toThreadId), { kind: 'relay', id: relay.id }, event.at)
         for (const thread of project.threads.values()) {
           const at = thread.relays.findIndex(item => item.id === event.relayId)
           if (at >= 0) thread.relays.splice(at, 1)
+          dropThreadMaterials(thread, `relay:${relay.id}`)
         }
         break
       }

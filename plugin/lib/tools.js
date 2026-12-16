@@ -7,11 +7,13 @@
 
 import { CARD_ACTIONS, CARD_KINDS, COORDINATOR, MIRA, THREAD_STATES, PRIORITIES, workerKey } from './store.js'
 import { renderCard, renderItem, renderMemory, escapeText, STATE_LABEL, taskContext, taskDigest } from './protocol.js'
-import { ProjectFiles } from './files.js'
+import { ProjectFiles, FILE_CHUNK_BYTES } from './files.js'
 import { landingNote } from './worktrees.js'
-import { createHash } from 'node:crypto'
-import { MATERIAL_TEXT_MAX_BYTES, decodeText, materialView, findMaterial, projectMaterials } from './materials.js'
-import { addComputerTools } from './computer-tools.js'
+import { createHash, randomBytes } from 'node:crypto'
+import { MATERIAL_TEXT_MAX_BYTES, decodeText, materialView, findMaterial, projectMaterials, messageAttachments, materialLeaf } from './materials.js'
+import { addComputerTools, askComputer } from './computer-tools.js'
+import { folderName } from './folders.js'
+import { placeOf } from './computers.js'
 
 const STRING_OUT = {
   schema: { type: 'string' },
@@ -320,12 +322,12 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       const limit = Math.min(Math.max(args.limit ?? 30, 1), 100)
       const lines = [renderCard(project, thread)]
       if (thread.checklist.length > 0) lines.push(`清单：${thread.checklist.map(item => `${item.done ? '✓' : '○'} ${escapeText(item.text)}`).join('；')}`)
-      const events = project.events.filter(event =>
-        (event.type === 'message.posted' && event.threadId === thread.id)
+      const events = project.events.filter(event => event.removed !== true && (
+        event.type === 'message.posted' && event.threadId === thread.id
         || (event.type === 'relay.sent' && (event.toThreadId === thread.id || event.fromThreadId === thread.id))
         || (event.type === 'decision.answered' && event.threadId === thread.id)
         || (event.type === 'thread.opened' && event.threadId === thread.id)
-        || (event.type.startsWith('mr.') && event.threadId === thread.id))
+        || (event.type.startsWith('mr.') && event.threadId === thread.id)))
       for (const event of events.slice(-limit)) lines.push(renderItem(project, event))
       return lines.join('\n')
     },
@@ -352,11 +354,13 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       if (key !== COORDINATOR) throw new Error('只有协调员能开线程')
       // As Claude Projects attaches the message that asked for a thread: with no cite given, the owner's chat words that
       // woke this turn go along (or, when the project conversation itself ran the turn, the owner's latest words there, if recent).
-      const given = Array.isArray(args.cite_message_ids) && args.cite_message_ids.length > 0
+      // Only an omitted list is filled in automatically. An explicit [] means “unrelated to what was just said”; and when
+      // no recent words exist the list stays omitted so Actions.openThread can still bind this turn's claimed owner message.
       const woke = driver.turnOf(exec.agent.id)?.ownerWords
-      const recent = project.events.findLast(e => e.type === 'message.posted' && !e.threadId && e.author?.kind === 'human')
+      const recent = project.events.findLast(e => e.type === 'message.posted' && !e.threadId && e.author?.kind === 'human' && e.removed !== true)
       const fallback = woke?.length ? woke : recent && Date.now() - recent.at < 30 * 60_000 ? [recent.messageId] : []
-      const { threadId, assignee, computer, cited, materials: carried, context = 0 } = actions.openThread(project, given ? args : { ...args, cite_message_ids: fallback }, { agentId: exec.agent.id })
+      const openArgs = args.cite_message_ids === undefined && fallback.length > 0 ? { ...args, cite_message_ids: fallback } : args
+      const { threadId, assignee, computer, cited, materials: carried, context = 0 } = actions.openThread(project, openArgs, { agentId: exec.agent.id })
       platform(exec); replied(exec)
       const contextNote = context > 0 ? `（其中 ${context} 份来自此前对话里的图片或文件）` : ''
       const withWords = cited === 0 ? '' : `，带上了 ${cited} 条用户原话${carried ? `和 ${carried} 份材料${contextNote}` : ''}`
@@ -396,7 +400,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
     async execute(args, exec) {
       const { project } = caller(exec)
       const limit = Math.min(Math.max(args.limit ?? 20, 1), 50)
-      const said = project.events.filter(event => event.type === 'message.posted' && (event.threadId === null || event.threadId === undefined))
+      const said = project.events.filter(event => event.removed !== true && event.type === 'message.posted' && (event.threadId === null || event.threadId === undefined))
       return said.length === 0 ? '项目对话里还没有消息。' : said.slice(-limit).map(event => renderItem(project, event)).join('\n')
     },
   })
@@ -655,7 +659,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
           if (thread === undefined) throw new Error('没有这个任务')
           const map = new Map()
           for (const item of thread.materials ?? []) map.set(item.id, item)
-          for (const messageId of thread.messageIds) for (const item of project.messages.get(messageId)?.media ?? []) map.set(item.id, item)
+          for (const messageId of thread.messageIds) { const message = project.messages.get(messageId);for (const item of [...(message?.media ?? []), ...messageAttachments(project, message)]) map.set(item.id, item) }
           list = [...map.values()]
         }
         const rows = list.map(item => {
@@ -683,12 +687,31 @@ export function createTools({ defineTool, store, driver, actions, files, materia
         const why = materials.unavailable(material)
         if (why !== null) throw new Error(why)
         // The copy belongs in the asking task's own directory: a material that first appeared in another task must
-        // never be written into that other task's worktree.
-        const thread = key.startsWith('w:') ? project.threads.get(key.slice(2)) : found.thread
+        // never be written into that other task's worktree. The coordinator and Mira have no task worktree; their
+        // copies go to the project workspace (or the materials service's default), not into whichever task owns it.
+        const thread = key.startsWith('w:') ? project.threads.get(key.slice(2)) : undefined
         const bytes = await materials.bytes(project.id, material)
         let path = null, copyWhy = null
         // A copy on disk is a convenience; a read-only or absent workspace must not make the bytes unreadable.
-        try { path = materials.materialize(project, thread, material, bytes) } catch (error) { path = null;copyWhy = String(error?.message ?? error).slice(0, 200) }
+        const place = computers ? placeOf(project, key) : null
+        if (place !== null && computers && exec.agent?.session === undefined) {
+          // The executor is an agent on the owner's computer: its working folder is there, so a host-side path would be
+          // useless to it. Send the bytes over the computer channel's put operation into that task's project folder.
+          const pcName = computers.get(place)?.name ?? '那台电脑'
+          try {
+            const id = randomBytes(8).toString('hex'), sha256 = createHash('sha256').update(bytes).digest('hex')
+            const baseDir = { folder: project.computers?.get(place)?.folderId ?? null, project: { id: project.id, name: folderName(project) } }
+            const rel = `.mira-materials/${materialLeaf(material)}`
+            let done
+            for (let offset = 0; offset === 0 || offset < bytes.length; offset += FILE_CHUNK_BYTES) {
+              const piece = bytes.subarray(offset, offset + FILE_CHUNK_BYTES)
+              done = await askComputer(computers, place, pcName, 'put', { path: rel, id, offset, size: bytes.length, sha256, data: piece.toString('base64'), base: baseDir, material: true }, 120_000)
+            }
+            path = done?.path ?? rel
+          } catch (error) { path = null;copyWhy = String(error?.message ?? error).slice(0, 200) }
+        } else {
+          try { path = materials.materialize(project, thread, material, bytes) } catch (error) { path = null;copyWhy = String(error?.message ?? error).slice(0, 200) }
+        }
         const base = { material: materialView(material), path, bytes: bytes.length }
         const envelope = value => `<untrusted kind="task_material">${escapeText(JSON.stringify(value))}</untrusted>`
         // Saying why the copy is missing keeps the executor from hunting for a path that was never written.

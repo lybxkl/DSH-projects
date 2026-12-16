@@ -136,7 +136,9 @@ test('an outside runner is started with an allow-listed environment: the service
   f.actions.setTaskRunner({ projectId: f.projectId, threadId: f.threadId, provider: 'claude' })
   await f.turn()
   const [start] = f.starts()
-  assert.ok(start.env.includes('PATH') && start.env.includes('HOME'))
+  // Windows names these Path and USERPROFILE; POSIX uses PATH and HOME. Either spelling proves the runner got the
+  // permitted system environment, while the service's own secret below must never appear.
+  assert.ok((start.env.includes('PATH') || start.env.includes('Path')) && (start.env.includes('HOME') || start.env.includes('USERPROFILE')))
   assert.equal(start.env.includes('MIRA_TEST_SERVICE_SECRET'), false)
 })
 
@@ -395,7 +397,7 @@ test('an outside runner of a project without a folder works apart from the proje
   assert.equal(existsSync(join(folder, 'events.jsonl')) || existsSync(join(folder, '..', 'events.jsonl')), false, 'the log is neither in the work folder nor next to it')
   const noted = f.project.events.findLast(e => e.type === 'runtime.session')
   assert.equal(noted.cwd, folder, 'the session records where it started')
-  assert.match(f.project.sessions.get(f.key).takeoverCommand, new RegExp('^cd .*_folders'))
+  assert.match(f.project.sessions.get(f.key).takeoverCommand, process.platform === 'win32' ? /^Set-Location -LiteralPath '.*_folders/ : /^cd .*_folders/)
   // The same session again: same folder.
   await f.turn('再看一眼')
   assert.equal(realpathSync(f.starts().at(-1).cwd), realpathSync(folder))

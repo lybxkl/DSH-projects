@@ -375,6 +375,37 @@ test('a coordinator citation resolves the native user message to its project rec
   assert.deepEqual(thread.materials.map(item => [item.kind, item.attachmentId]), [['image', 'sha-image-1']])
 })
 
+test('reopening a closed task tells its executor, except for its own continuation or a direct native owner turn', t => {
+  const f = fixture(t), thread = f.project.threads.get(f.threadId), key = workerKey(f.threadId)
+  const reopened = since => f.project.events.find(event => event.type === 'thread.reopened' && event.seq > since)
+  const close = () => { f.actions.ownerUpdateThread({ projectId: f.projectId, threadId: f.threadId, state: 'done' });return f.project.seq }
+  let since = close()
+  f.actions.ownerPost({ projectId: f.projectId, threadId: f.threadId, text: '再补一处' })
+  let event = reopened(since)
+  assert.equal(event.why, 'owner_wrote'); assert.deepEqual(event.to, [key])
+  assert.ok(f.store.unread(f.project, key).some(item => item.type === 'thread.reopened' && item.seq === event.seq))
+  assert.equal(thread.state, 'working')
+  since = close()
+  f.actions.updateCard(f.project, key, { state: 'working', summary: '继续补完' })
+  event = reopened(since)
+  assert.equal(event.why, 'worker'); assert.deepEqual(event.to, [], 'a worker reopening its own card must not queue itself another wake')
+  since = close()
+  f.actions.mirrorNativeMessage({ projectId: f.projectId, threadId: f.threadId, text: '直接在这里说' })
+  event = reopened(since)
+  assert.equal(event.why, 'owner_wrote'); assert.deepEqual(event.to, [], 'the direct native turn already reaches DSH; no duplicate wake is queued')
+  assert.equal(thread.state, 'working')
+  since = close()
+  assert.doesNotThrow(() => f.actions.miraRelay({ projectId: f.projectId, threadId: f.threadId, text: '个人助理转达的后续', sourceRef: 'hub#1' }))
+  event = reopened(since)
+  assert.equal(event.why, 'relay'); assert.deepEqual(event.to, [key])
+  assert.equal(thread.state, 'working')
+  const relay = f.project.messages.get(event.messageId ?? '') ?? [...f.project.messages.values()].findLast(message => message.text === '个人助理转达的后续')
+  const relayEvent = f.project.events.find(entry => entry.type === 'message.posted' && entry.messageId === relay.id)
+  assert.deepEqual(relayEvent.to, [key]); assert.equal(relay.author.id, MIRA)
+  assert.ok(f.store.unread(f.project, key).some(item => item.type === 'thread.reopened' && item.seq === event.seq))
+})
+
+
 test('words the owner types in the project conversation are recorded as the owner\'s, wake nobody, and the assistant cites them with "latest"', t => {
   const f = fixture(t)
   const before = f.project.events.length
