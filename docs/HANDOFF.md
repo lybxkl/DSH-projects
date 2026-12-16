@@ -4,13 +4,14 @@
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.17`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.18`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.17`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.17`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.17
+- 最新发布：`v0.1.18`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.18`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.18
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.18 内容：任务列表「产物」与任务附件改为精简文件卡片：五类类型色片、真实图片缩略图与可读文本摘录、两行文件名与一行元信息、流式两列/三列网格、悬停/键盘聚焦浮出预览/打开所在文件夹/下载，触屏常显；超出 6/5 个改为文字链接「查看全部 N 个 →」「还有 N 个 →」，独立项目视图同样可达；项目文件页与右栏交付文件复用同套缩略图；CSV 等文本行内预览一致可用；修复大小缺失误判、源码绕过、长扩展名截断及定位返回值防御（见 2.19）
 - v0.1.17 内容：会话异常停止提醒：监听 DSH 的模型调用/切换失败与插件唤醒失败，在侧栏项目、最近任务、个人助理显示红色「异常停止」与真实错误，重启后保留，恢复或换会话后清除（见 2.18）
 - v0.1.16 内容：工作台与任务体验更新：电脑作为执行位置、更多外部执行器、项目笔记、定时唤醒、任务重开、任务分组/搜索/输出与最近文件；保留思考强度、材料随任务、交付文件定位所在文件夹、工作台 UI 重构与派单上下文附件（见 2.14）
 - 安装入口：`github:lybxkl/DSH-projects`
@@ -311,6 +312,27 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 
 代码：`plugin/lib/anomaly.js`、`plugin/lib/store.js` 的 `turn.abnormal` / `turn.recovered` 投影、`plugin/lib/index.js` 的 `session/event` 监听、`plugin/lib/driver.js` 的 `applyConfiguredModel`、`plugin/lib/http.js` 的 `card()` / `assistant()` / `snapshot()`、`plugin/lib/client.js` 的 `abnormalTitle` / `WorkspaceProjects` 与对应 CSS；测试 `plugin/test/abnormal-stop.test.mjs`。宿主监听与快照字段需要重启 DSH 才生效，单独热更新前端看不到真实告警。
 
+### 2.19 产物与任务附件重设计（v0.1.18，2026-12-16）
+
+按 `docs/artifacts-redesign-design.md` 把工作台文件展示改成「精简文件卡片」，只改前端（`plugin/lib/client.js`），不动数据模型、宿主与接口。随 v0.1.18 发布。
+
+- **统一视觉**：新增 `FileCard`、`FileThumb`、`fileTypeInfo`、`fileMetaItems`、`excerptOf` 与 `ICONS` 的 `sheet/slide/image/video/audio/eye`。顶部「产物」（`RecentFiles`）与任务行下「任务附件」（`TaskOutputs`）共用 `FileCard`；项目文件页和右栏交付文件（`DeliveredFile`）只把通用 `note` 图标换成同一个 `FileThumb`，其余完整名称、路径、大小、版本与常显操作保留。
+- **布局**：`.mp4-outs`/`.mp4-trow-outs` 设 `container-type:inline-size`，文件网格按容器宽度给出三列（≥680px）、两列（<680px）、单列（<456px），不再横向滚动。产物最多 6 个，超出给文字按钮「查看全部 N 个 →」调用 `revealTabs(sessionId, ['mira-projects-project-files'])`；任务附件最多 5 个，超出给「还有 N 个 →」打开任务详情。`OUT_MAX = 5`、`RECENT_MAX = 6`。
+- **预览**：图片用 `fileURL(project.id, file.id, file.revision)` 懒加载，失败回退类型图标。可读文本限定为 `TEXT_PREVIEW_EXT`（md/markdown/txt/csv/tsv/json/jsonl/log/yaml/yml）或 `TEXT_PREVIEW_MIME`（text/plain、text/markdown、text/csv、application/json）且 ≤512KB；HTML/JS/CSS 源码不读，避免把 `<ldoctype html>` 显示成摘录。`FileThumb` 用 IntersectionObserver（`rootMargin:120px`）进入视口时才调用 `thumbFor`，AbortController 8 秒超时，按 `projectId:fileId:revision` 缓存（上限 500），摘取前 3 行非空内容、去掉 Markdown 标记、最多 180 字，以 12px 直接显示，不再 `transform:scale(.5)`。
+- **色标与元信息**：文档蓝（doc/docx/pdf/md/txt/Office 文档等）、表格绿（csv/tsv/xls/xlsx 等）、演示橙（ppt/pptx/key/odp）、媒体紫（图片/视频/音频）、其他灰蓝。只给 44px 的类型底片着色（`--ft-tone` 11% 背景，文字为 `--ft-tone` 55% + 主题前景 45%，五类在浅色下对比度均 ≥5.1:1）；卡片本体仍用主题背景。元信息 `fileMetaItems` 为「类型、大小、时间」独立 span，12px，用 1px 细竖线分隔，不用中点；大小用 `sizeLabel`，时间用 `shortAgo`。
+- **快捷操作**：`FileCard` 的 DOM 是 `div.mp4-filecard > button.mp4-filecard-main + span.mp4-filecard-actions`，主按钮负责打开/预览；操作条只在 hover 或 `:focus-within` 时显示，含预览（`eye`）、打开所在文件夹（`folder`，仅 `canReveal === true`）、下载（`a[download]`）三个同级控件，绝不嵌套 button。触屏 `@media (hover:none),(pointer:coarse)` 操作条常显在卡片底部，`prefers-reduced-motion` 下取消过渡；`canReveal` 关闭时只隐藏文件夹按钮。点文件夹调用 `act('revealFile', {projectId, threadId: file.by?.threadId ?? null, fileId, revision})`，`folder`/`workspace` 降级或失败在卡片底部显示 4 秒提示。
+- **新内容与本地状态**：新文件用标题前蓝色小圆点代替旧的蓝色文字角标（`title="新内容"` 与 `aria-label` 可读）；`useSeenFiles(projectId)` 读写本地偏好 `seen-files:<projectId>`（`since` + 最多 500 个已读 id），点开文件即写入，与旧逻辑一致。
+- **顺带修复**：`DeliveredFile` 的 `readable` 原来只认 `text/*` 与 `application/json`，导致 `application/octet-stream` 的 CSV 在卡片有摘录却在交付行点不开；现在与卡片共用 `isTextPreview`，预览入口、行内展开和文档标签页对 CSV 等文本一致可用。
+- **测试**：新增 `plugin/test/file-cards.test.mjs` **8/8**；更新 `plugin/test/project-panel.test.mjs` 中旧的「第五张 +N 假卡片/旧配色」断言为新的文本链接、五类色标令牌与 12px 摘录断言。8 个客户端/文件相关测试文件 **87 例，86 通过、1 既有跳过、0 失败**；另 9 个关联文件 79/90（11 失败全为 `mac-files` 在本机 Windows 上 `EPERM: symlink`，与本次仅改 `client.js` 无关）。实机验证两个列宽、缩略图、摘录、CSV 预览、HTML 回退图标、两个更多入口与右栏交付行，详见设计文档「实现记录」。
+
+- **全面审计后的补充修复（2026-12-16，同日）**：用户要求「全方位多角度仔细检查一遍」后，逐行复核差异、CSS 作用域与真实 DOM，修了四处细节：
+  1. `isTextPreview` 现在要求 `typeof file.size === 'number'`（缺失、`null`、字符串或负数一律不猜成 0 字节，也不抓取摘录）；新增 `CODE_PREVIEW_EXT`，`text/plain` 的 `.ts` 等源码与 HTML/JS/CSS 一样只显示类型图标（`.ts` 在 `files.js` 的 `mimeFor` 中被映射为 `text/plain`，此前会漏进摘录）。
+  2. 类型片扩展名展示从 4 位放宽到 5 位：`JSONL`、`XHTML` 不再被截成 `JSON`/`XHTM`；44px 色片实测可容纳。
+  3. `FileCard` 的打开文件夹对宿主返回值改用 `spot?.kind`：异常/空响应只走默认分支，不会把英文 `TypeError` 当成提示显示在卡片里。
+  4. 独立项目页 `ProjectSession`（外部执行器任务或打开原生对话失败时的回退视图）原来不传 `sessionId`，顶部产物超过 6 个也不显示「查看全部」；`ProjectTasks` 新增可选 `onFiles`，`RecentFiles` 优先使用它，`ProjectSession` 与 `tabs.open('files') + setPanelOpen(true)` 绑定；会话内右栏仍走 `revealTabs(sessionId, ['mira-projects-project-files'])`，两个入口都确实可达。`open(f)` 在打开文档标签失败时也回退到同一入口。
+- **审计验证**：`file-cards.test.mjs` 增补异步行为测试（同项目/同版本共享一个进行中的 fetch；完成后命中缓存；同 id/revision 在不同项目间不串文本；新版本重新读取；HTTP 非 ok 或 8 秒超时 abort 都回退成空摘录且不反复重试）后 **10/10**；18 个客户端/文件/任务/包结构相关测试文件 **160 例：159 通过、1 既有跳过、0 失败**。真实渲染进程中读取 `运营` 项目的 DOM：63 张卡片均无嵌套按钮/链接，主按钮全部有含文件名的 `aria-label`，三处快捷操作名称齐全，产物网格 6 卡两列（230.75px × 2），任务附件 `还有 15 个 →` 与 `还有 3 个 →` 等计数正确，可见图片全部加载成功（滚动外图片保持 `loading=lazy` 未请求），文本色片 6 个全部 3 行截断，卡片元信息高度 18px 未换行，卡片名 40px 两行；`:focus-within` 选择器在文档失焦时仍匹配（DevTools 中 computed opacity 显示 0 是 DevTools 焦点夺走页面焦点所致，关闭调试窗口后实际截图确认操作条显示）。整段客户端 CSS 花括号平衡为 0。
+- **此前未覆盖项的补测（2026-12-16 晚）**：①**深色**：在真实 DSH 渲染进程、运营项目上临时启用 DSH 自身深色主题属性，读取真实深色令牌（layer-1 `#232324`、label-primary `#f9fafb`、label-tertiary `#adb2b8`、business `#7aaaff` 等）并截图目检；实测卡片背景 `rgb(35,35,36)`、边框 `rgba(255,255,255,.12)`；文件名对比度 15.03:1、元信息 7.36:1，44px 色片文档/表格/演示/媒体/其他 8.09 / 7.96 / 8.21 / 8.42 / 8.39:1，12px 摘录 12.34:1；随后恢复浅色并确认背景回白。②**触屏**：无头 Chromium 加载由当前完整 CSS 与相同卡片 DOM、真实图标组成的夹具，以 CDP `Emulation.setTouchEmulationEnabled` 使 `hover:none`、`pointer:coarse` 真实成立（`setEmulatedMedia` 的 hover/pointer 在这版 Chromium 不生效）；等待 120ms 过渡后实测操作条 `static / opacity 1 / pointer-events auto / gap 8px / flex-end / 透明无阴影`，三按钮 32×32px，操作条 y=140 紧接主按钮底 y=140、位于卡内、互不重叠、无溢出，产物仍两列，卡片高 123px（原 83px）。③**独立项目页**：真实数据没有外部 runner 会话，所以在真实页面内存中只包装 `window.fetch`，给一个此前未加载、含 34 份文件的金融项目的单条任务注入 `runtime.provider='claude'` 并由项目任务路由进入 `.mp4-frame` 独立项目视图；点页内「任务」标签后确认 6 张产物卡与「查看全部 34 个 →」；用 CUA 真实点击该按钮中心，DOM 显示「共享文件」标签激活（`mp4-panel-tab-on`）、筛选框「筛选文件」、「文件 34」分组与 34 个交付行。之后恢复原生 fetch、history.back()、location.reload() 清空注入与缓存，主窗口回到当前对话；全程没有写接口调用，数据未变。仍无实体触屏设备，触屏结论来自 Chromium 触摸模拟。详见设计文档「覆盖补测」。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -398,6 +420,9 @@ artifact_publish / project_files_write
 
 已验证：
 
+- 2026-12-16（产物重设计 · 未覆盖项补测）：真实 DSH 深色令牌下截图与计算对比度（文件名 15.03:1、元信息 7.36:1、五类色片 7.96–8.42:1、12px 摘录 12.34:1）；Chromium CDP 触摸模拟下 `hover:none`/`pointer:coarse` 成立，操作条常显、三按钮 32×32、间距 8px、不重叠不溢出（卡片 83→123px）；真实页面运行时注入外部运行时标记进入独立项目视图，CUA 点击「查看全部 34 个 →」成功切到页内「共享文件」并列出 34 行。测试后已恢复主题、fetch 与路由并 reload，无持久化改动。
+- 2026-12-16（产物与任务附件重设计 · 全面审计后，随 v0.1.18 发布）：修复 `size` 缺失被当成 0、`.ts` 等 `text/plain` 源码漏进摘录、长扩展名截断、`revealFile` 空返回值显示英文 TypeError、独立项目视图缺少「查看全部」入口；新增异步行为测试覆盖共享读取/缓存/跨项目与跨版本隔离/HTTP 失败/8 秒超时 abort。`file-cards` **10/10**；18 个客户端/文件/任务/包结构测试文件 **160 例：159 通过、1 既有跳过、0 失败**；真实渲染进程 DOM 核对 63 张卡片的标签、无障碍名称、可见图片加载、文本三行截断、单行元信息与两列网格均正常，CSS 花括号平衡；`node --check`、`git diff --check` 通过。详见设计文档「审计复核补充」。
+- 2026-12-16（产物与任务附件重设计，随 v0.1.18 发布）：新增 `file-cards` **8/8** 通过；`project-panel` 13 例（12 过、1 既有 skip）、`ui-polish` 4/4 通过；与 `client-navigation`、`file-preview`、`mira`、`navigation`、`reveal` 合计 **87 例：86 通过、1 既有跳过、0 失败**。实机 DSH 桌面验证产物/任务附件两列网格、图片缩略图、真实文本摘录、CSV 绿色类型片与行内预览、HTML 回退类型图标、「查看全部 34 个 →」跳项目文件页、「还有 15 个 →」进入任务详情、右栏交付行统一缩略图；临时挂载容器测到 900px→3 列、600px→2 列、440px→1 列。另 9 个关联文件 79/90，11 失败均在 `mac-files` 的 Windows `EPERM: symlink`，本次未改任何服务端文件。
 - 2026-12-16（会话异常停止提醒及专项审计，随 v0.1.17 发布）：新增 `abnormal-stop` **11/11** 通过，覆盖模型回合错误落盘/重放、任务卡与最近、项目/个人助理聚合、多会话聚合与逐个恢复、Session 换绑到其他任务/项目清旧告警、正常结束与各种非 error 结束、换 Session 忽略迟到错误、done/resolved 过滤与重开、wake 与 model 恢复互不误清、模型切换抛错去重与恢复、错误归一化与侧栏标题。相关 21 个测试文件合计 **184/191**，7 个失败为已知本机环境项（`personal` 6 个 EPERM 临时目录清理/symlink，`hub` 1 个既有 pcMinutes 时区 0!==20）；改动收尾后定向 7 文件 **75/75**（abnormal-stop、ui-polish、client-navigation、model-effort、task-model、protocol、reveal，当时 9 例版本）。`node --check` 与 `git diff --check` 通过。实际 DSH 渲染进程内以仅临时包装 state 响应的方式注入合成告警，确认项目、最近任务、个人助理三处红色徽标与 tooltip 渲染正常，随后恢复原生 fetch 并确认页面回到真实快照（0 个合成徽标）；真实后端监听仍需重启后生效。
 - 2026-12-16（异常停止提醒专项审计）：核对 DSH 0.2.3-alpha.4 的 `turn/end`、LlmError→failure、`llm-retry` 步骤内重试与 `session/event` 派发；修复同一 Session 被重绑到其他绑定后旧告警残留，并收紧控制面 `bindSession` 的跨项目冲突校验；`abnormal-stop` 新增两例后 11/11，相关 21 文件 184/191（同上 7 个既有环境失败）。
 - 2026-12-16（v0.1.16 发布前）：`npm run test:package` 通过；`ui-polish`、`client-navigation`、`audit-regressions`、`dispatch-materials`、`dispatch-context`、`v4-native`、`protocol`、`reveal`、`task-model`、`members`、`model-effort` 合计 **163/163** 通过；`node --check`、`git diff --check` 通过。此前同批的两遍审计、第三轮多角度审计和实机弹窗验证见 2.15–2.17。

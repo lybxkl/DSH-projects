@@ -21,10 +21,16 @@ test("outside the studio the assistant is a minimal mark: ring and dot in DSH's 
   assert.doesNotMatch(source, /look-art|lookArtKey/, "the drawn characters are gone")
 })
 
-test("the task panel takes DSH's own tokens, so it follows DSH's theme", () => {
+test("the task panel takes DSH's own tokens, with five muted file-type tones and hairlines", () => {
   assert.match(source, /\.mp4-tabpane \.mp4-tgroups\{--mp4-fg:var\(--dsw-alias-label-primary/)
-  const block = source.slice(source.indexOf(".mp4-recent{"), source.indexOf(".mp4-task-manage{"))
-  assert.doesNotMatch(block, /#f76b15|--rx-gray-\d/, "no colour of our own and no Radix greys in the panel")
+  const block = source.slice(source.indexOf(".mp4-outs{"), source.indexOf(".mp4-task-manage{"))
+  assert.doesNotMatch(block, /#f76b15/, "no legacy orange in the panel")
+  assert.match(block, /\.mp4-filecard\{[^}]*background:var\(--dsw-alias-bg-layer-1,var\(--mp4-bg/)
+  assert.match(block, /\.mp4-filecard\{[^}]*border:\.5px solid var\(--mp4-hair2\)/)
+  for (const tone of ["doc", "sheet", "slide", "media", "other"]) assert.match(block, new RegExp("\\.mp4-ft-" + tone + "\\{--ft-tone:var\\(--"))
+  assert.match(block, /\.mp4-filecard-meta\{[^}]*font-size:12px/)
+  assert.match(block, /\.mp4-ftile-text\{[^}]*font-size:12px/)
+  assert.doesNotMatch(block, /transform:scale\(/)
 })
 
 test("file cards say how long ago as Claude Projects does", () => {
@@ -74,7 +80,7 @@ test("the owner can rename a task; an empty or overlong name is refused", t => {
 
 test("the new panel keeps to the design rules: fonts 14/16, no stacked suggestions", () => {
   assert.match(source, /\.mp4-sugs\.mp4-dock-sugs\{flex-wrap:nowrap;overflow-x:auto/)
-  assert.match(source, /h\(RecentFiles, \{ project, sessionId, folded, toggle, seen, markSeen \}\)/)
+  assert.match(source, /h\(RecentFiles, \{ project, sessionId, folded, toggle, seen, markSeen, onFiles \}\)/)
   assert.match(source, /`\$\{g\.label\} · \$\{g\.items\.length\}`/)
 })
 
@@ -106,7 +112,7 @@ test("the inbox is a plain list: unread notes carry a blue dot until opened or s
   assert.match(source, /e\.stopPropagation\(\); markRead\(\); dismiss\[1\]\(\);/)
 })
 
-test("task panel: search by title or summary; every delivered file newest first; 新内容 until opened; five cards, the fifth +N", () => {
+test("task panel: search by title or summary; every delivered file newest first; 新内容 until opened; five cards then a text more link", () => {
   assert.equal(client.matchTask({ title: "盘点各条线现状", summary: "九条拍板" }, "现状"), true)
   assert.equal(client.matchTask({ title: "Ship", summary: "Windows build" }, "windows"), true)
   assert.equal(client.matchTask({ title: "Ship", summary: "" }, "mac"), false)
@@ -120,9 +126,12 @@ test("task panel: search by title or summary; every delivered file newest first;
   assert.equal(client.isNewFile({ id: "c", at: 500 }, seen), false, "older than the first look")
   assert.equal(client.hasPreview({ path: "a.png", mime: "image/png", size: 1 }), true)
   assert.equal(client.hasPreview({ path: "a.md", mime: "text/markdown", size: 100 }), true)
+  assert.equal(client.hasPreview({ path: "a.csv", mime: "application/octet-stream", size: 100 }), true, "CSV served as a generic file still has a readable excerpt")
+  assert.equal(client.hasPreview({ path: "a.csv", mime: "application/octet-stream", size: 2 * 1024 * 1024 }), false, "large text is never fetched for a thumbnail")
   assert.equal(client.hasPreview({ path: "a.py", mime: "application/x-python", size: 100 }), false)
   assert.match(source, /const OUT_MAX = 5;/)
-  assert.match(source, /h\("span", \{ className: "mp4-trow-out-plus" \}, `\+\$\{more\}`\)/)
+  assert.match(source, /h\("button", \{ type: "button", className: "mp4-taskfiles-more", onClick: onMore \}, "还有 " \+ more \+ " 个 →"\)/)
+  assert.doesNotMatch(source, /mp4-trow-out-plus|mp4-trow-out-more|mp4-fcard|mp4-thumb-text/)
   assert.match(source, /placeholder: "搜索任务"/)
   assert.match(source, /"产物", h\("span", \{ className: "mp-sec-chev"/)
 })

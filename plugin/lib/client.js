@@ -464,6 +464,12 @@ window.__ModuleLoader__.load({
 			monitor: "M3 4h18v12H3zM8 20h8M12 16v4",
 			search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4",
 			file: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5",
+			sheet: "M5 4h14v16H5zM5 9.5h14M5 14.5h14M10 4v16",
+			slide: "M4 5h16v11H4zM12 16v4M8 20h8",
+			image: "M4 5h16v14H4zM4 15l4-4 3 3 4-4 5 5M8.5 9.5h.01",
+			video: "M4 6h16v12H4zM10 9l5 3-5 3z",
+			audio: "M9 18V6l10-2v12M9 18a3 3 0 1 1-3-3 3 3 0 0 1 3 3M19 16a3 3 0 1 1-3-3 3 3 0 0 1 3 3",
+			eye: "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
 		};
 		function Icon({ name, size = 16 }) {
 			return h("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -2961,60 +2967,160 @@ window.__ModuleLoader__.load({
 		const isNewFile = (f, seen) => !!seen && (f.at || 0) > seen.since && !seen.ids.includes(f.id);
 		function useSeenFiles(projectId) {
 			const key = "seen-files:" + projectId;
-			const [seen, setSeen] = useState(() => { try { const v = JSON.parse(readPref(key) || "null"); if (v && typeof v.since === "number" && Array.isArray(v.ids)) return v; } catch (_) {} const v = { since: Date.now(), ids: [] }; writePref(key, JSON.stringify(v)); return v; });
+			const [seen, setSeen] = useState(() => { try { const v = JSON.parse(readPref(key) || "null"); if (v && typeof v.since === "number" && Array.isArray(v.ids)) return v; } catch (_e) {} const v = { since: Date.now(), ids: [] }; writePref(key, JSON.stringify(v)); return v; });
 			const mark = f => setSeen(old => { if (old.ids.includes(f.id)) return old; const next = { since: old.since, ids: [...old.ids, f.id].slice(-500) }; writePref(key, JSON.stringify(next)); return next; });
 			return [seen, mark];
 		}
-		/** Whether a file has a picture to show: an image, or a text file small enough to read its first lines. */
-		const hasPreview = f => isImagePath(f.path, f.mime) || ((String(f.mime || "").startsWith("text/") || f.mime === "application/json") && f.size <= 512 * 1024);
-		const thumbText = new Map();
-		/** A small picture of a file: an image as itself, a text file's first lines, anything else its kind. */
-		function FileThumb({ project, file }) {
-			const isImage = isImagePath(file.path, file.mime), readable = !isImage && (file.mime.startsWith("text/") || file.mime === "application/json") && file.size <= 512 * 1024;
-			const id = file.id + ":" + file.revision, [text, setText] = useState(() => thumbText.get(id) ?? null);
-			useEffect(() => {
-				if (!readable || thumbText.has(id)) return;
-				let alive = true;
-				fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" }).then(r => r.ok ? r.text() : "").catch(() => "")
-					.then(t => { const head = t.split("\n").filter(l => l.trim()).slice(0, 14).map(l => l.replace(/^#+\s*|[*_`>]/g, "")).join("\n"); thumbText.set(id, head); if (alive) setText(head); });
-				return () => { alive = false; };
-			}, [id]);
-			const ext = (file.path.split(".").at(-1) || "").slice(0, 4).toUpperCase();
-			return h("span", { className: "mp4-thumb", "aria-hidden": true },
-				isImage ? h("img", { src: fileURL(project.id, file.id, file.revision), alt: "", loading: "lazy" })
-					: readable && text ? h("span", { className: "mp4-thumb-text" }, text)
-					: h("span", { className: "mp4-thumb-kind" }, ext || "FILE"));
+		/** The compact file tile: an image itself, a readable text excerpt, or the file type icon with its extension. */
+		const TEXT_PREVIEW_MAX = 512 * 1024;
+		const TEXT_PREVIEW_EXT = /^(md|markdown|txt|csv|tsv|json|jsonl|log|ya?ml)$/i;
+		const TEXT_PREVIEW_MIME = /^(text\/plain|text\/markdown|text\/csv|application\/json)$/i;
+		/** Source code can arrive as text/plain (the files table maps .ts that way); it stays behind its type icon like HTML and JS. */
+		const CODE_PREVIEW_EXT = /^(html?|xhtml|css|scss|sass|less|js|mjs|cjs|jsx|ts|tsx|mts|cts|vue|svelte|astro|py|pyw|rb|php|go|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|cs|fs|sh|bash|zsh|ps1|bat|cmd|sql|xml)$/i;
+		const fileExtOf = file => { const name = String(file?.path || "").split(/[\\/]/).at(-1) || ""; const m = name.match(/\.([^.]+)$/); return m ? m[1].toLowerCase() : ""; };
+		const isTextPreview = file => {
+			const mime = String(file?.mime || ""), ext = fileExtOf(file), size = file?.size;
+			if (typeof size !== "number" || !Number.isFinite(size) || size < 0 || size > TEXT_PREVIEW_MAX) return false;
+			return TEXT_PREVIEW_EXT.test(ext) || (TEXT_PREVIEW_MIME.test(mime) && !CODE_PREVIEW_EXT.test(ext));
+		};
+		/** The approved five low-saturation type tones: document blue, sheet green, slide orange, media violet, other grey-blue. */
+		function fileTypeInfo(file) {
+			const path = String(file?.path || ""), mime = String(file?.mime || ""), ext = fileExtOf(file);
+			let tone = "other", icon = "file", label = "文件";
+			if (isImagePath(path, mime) || mediaKind(path, mime)) {
+				const kind = isImagePath(path, mime) ? "image" : mediaKind(path, mime);
+				tone = "media"; label = kind === "image" ? "图片" : kind === "video" ? "视频" : "音频";
+				icon = kind === "image" ? "image" : kind === "video" ? "video" : "audio";
+			} else if (/^(csv|tsv|xls|xlsx|ods|numbers)$/.test(ext) || mime === "text/csv" || /spreadsheet|ms-excel/.test(mime)) {
+				tone = "sheet"; icon = "sheet"; label = "表格";
+			} else if (/^(ppt|pptx|key|odp)$/.test(ext) || /presentation|ms-powerpoint/.test(mime)) {
+				tone = "slide"; icon = "slide"; label = "演示";
+			} else if (/^(pdf|doc|docx|odt|rtf|md|markdown|txt|json|jsonl|log|ya?ml)$/.test(ext) || mime === "application/pdf" || mime === "application/json" || mime.startsWith("text/")) {
+				tone = "doc"; icon = "note"; label = "文档";
+			}
+			const extLabel = ext === "markdown" ? "MD" : ext === "jpeg" || ext === "jpg" ? "JPG" : ext ? ext.slice(0, 5).toUpperCase() : "";
+			return { tone, icon, label, ext: extLabel, typeName: extLabel ? extLabel + " " + label : label };
 		}
-		/** Recent outputs as cards (preview, title, how long ago), then 查看全部, the way Claude Projects opens a project. */
-		const RECENT_MAX = 12;
-		function RecentFiles({ project, sessionId, folded, toggle, seen, markSeen }) {
-			const files = recentFiles(project.files, RECENT_MAX);
-			if (!files.length) return null;
-			const open = f => { markSeen(f); if (!openDocTab(project.id, f) && sessionId) revealTabs(sessionId, ["mira-projects-project-files"]); };
+		/** What the card says below the name: file type, size and how long ago, as separate text runs (no mid-dot glyph). */
+		function fileMetaItems(file) {
+			const info = fileTypeInfo(file), out = [info.typeName];
+			if (Number.isFinite(file?.size)) out.push(sizeLabel(Math.max(0, file.size)));
+			const ago = shortAgo(file?.at);
+			if (ago) out.push(ago);
+			return out;
+		}
+		/** Has a picture to show: an image, or a text file small enough to read its first lines. */
+		const hasPreview = f => isImagePath(f.path, f.mime) || isTextPreview(f);
+		const thumbText = new Map(), thumbPending = new Map();
+		/** The first three non-empty lines, with Markdown markings softened, at readable size. */
+		function excerptOf(raw) {
+			const lines = [];
+			for (const line of String(raw || "").split(/\r?\n/)) {
+				const cleaned = line.replace(/^#{1,6}\s+/, "").replace(/^[-*+>]\s+/, "").replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_`~]/g, "").trim();
+				if (cleaned) lines.push(cleaned);
+				if (lines.length >= 3) break;
+			}
+			return lines.join("\n").slice(0, 180);
+		}
+		/** Share one bounded text read between the copy in 产物 and the copy under its task. Failure falls back to the type icon. */
+		function thumbFor(projectId, file) {
+			const id = projectId + ":" + file.id + ":" + file.revision;
+			if (thumbText.has(id)) return Promise.resolve(thumbText.get(id));
+			if (thumbPending.has(id)) return thumbPending.get(id);
+			const ctl = typeof AbortController === "function" ? new AbortController() : null;
+			const timer = ctl ? setTimeout(() => ctl.abort(), 8000) : null;
+			const job = fetch(fileURL(projectId, file.id, file.revision), { credentials: "same-origin", ...(ctl ? { signal: ctl.signal } : {}) })
+				.then(r => r.ok ? r.text() : "").catch(() => "").then(raw => {
+					if (timer) clearTimeout(timer);
+					const text = excerptOf(raw);
+					if (thumbText.size > 500) thumbText.delete(thumbText.keys().next().value);
+					thumbText.set(id, text); thumbPending.delete(id);
+					return text;
+				});
+			thumbPending.set(id, job);
+			return job;
+		}
+		/** A small, honest picture of a file: itself for an image, real readable lines for a text file, otherwise its type mark. */
+		function FileThumb({ project, file }) {
+			const info = fileTypeInfo(file), image = isImagePath(file.path, file.mime), readable = !image && isTextPreview(file);
+			const id = project.id + ":" + file.id + ":" + file.revision, cached = thumbText.get(id);
+			const [text, setText] = useState(() => cached ?? null), [broken, setBroken] = useState(false), box = useRef(null);
+			useEffect(() => {
+				setBroken(false);
+				if (!readable) { setText(null); return; }
+				const have = thumbText.get(id);
+				if (have !== undefined) { setText(have); return; }
+				setText(null);
+				let live = true, started = false, io = null;
+				const start = () => { if (started) return; started = true; thumbFor(project.id, file).then(value => { if (live) setText(value); }); };
+				if (typeof IntersectionObserver !== "function" || !box.current) start();
+				else { io = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) { io.disconnect(); start(); } }, { rootMargin: "120px" }); io.observe(box.current); }
+				return () => { live = false; if (io) io.disconnect(); };
+			}, [id, readable]);
+			const picture = image && !broken;
+			return h("span", { ref: box, className: "mp4-ftile mp4-ft-" + info.tone, "aria-hidden": true },
+				picture ? h("img", { src: fileURL(project.id, file.id, file.revision), alt: "", loading: "lazy", onError: () => setBroken(true) })
+					: readable && text ? h("span", { className: "mp4-ftile-text" }, text)
+					: h("span", { className: "mp4-ftile-kind" }, h(Icon, { name: info.icon, size: 18 }), h("span", { className: "mp4-ftile-ext" }, info.ext || info.label)));
+		}
+		/**
+		 * One compact file card, shared by 产物 and task attachments. A real button opens the preview; quick actions
+		 * (preview, locate, download) sit beside it rather than inside it, so the markup never nests buttons.
+		 */
+		function FileCard({ project, file, onOpen, isNew = false, role }) {
+			const info = fileTypeInfo(file), meta = fileMetaItems(file), name = String(file.path || "").split(/[\\/]/).at(-1) || file.path || "文件";
+			const [notice, setNotice] = useState(null), timer = useRef(null);
+			const canReveal = useSnapshot().canReveal === true;
+			useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+			const flash = message => { setNotice(message); if (timer.current) clearTimeout(timer.current); timer.current = setTimeout(() => setNotice(null), 4000); };
+			const reveal = async () => {
+				try {
+					const spot = await act("revealFile", { projectId: project.id, threadId: file.by?.threadId ?? null, fileId: file.id, revision: file.revision });
+					if (spot?.kind === "folder") flash("这一版不在工作区里，已打开它所在的文件夹");
+					else if (spot?.kind === "workspace") flash("这一版不在工作区里，已打开工作目录");
+				} catch (error) { flash(String(error?.message || error)); }
+			};
+			return h("div", { className: "mp4-filecard mp4-ft-" + info.tone, role },
+				h("button", { type: "button", className: "mp4-filecard-main", title: file.path, "aria-label": "打开 " + name + (isNew ? "，新内容" : ""), onClick: onOpen },
+					h(FileThumb, { project, file }),
+					h("span", { className: "mp4-filecard-copy" },
+						h("span", { className: "mp4-filecard-head" },
+							isNew ? h("span", { className: "mp4-filecard-new-dot", title: "新内容", "aria-hidden": true }) : null,
+							h("span", { className: "mp4-filecard-name" }, name)),
+						h("span", { className: "mp4-filecard-meta" }, meta.map((item, i) => h("span", { key: i, className: "mp4-filecard-meta-item" }, item))))),
+				h("span", { className: "mp4-filecard-actions" },
+					h("button", { type: "button", className: "mp4-filecard-act", title: "预览", "aria-label": "预览 " + name, onClick: onOpen }, h(Icon, { name: "eye", size: 15 })),
+					canReveal ? h("button", { type: "button", className: "mp4-filecard-act", title: "打开所在文件夹", "aria-label": "打开 " + name + " 所在文件夹", onClick: reveal }, h(Icon, { name: "folder", size: 15 })) : null,
+					h("a", { className: "mp4-filecard-act", href: fileURL(project.id, file.id), download: true, title: "下载", "aria-label": "下载 " + name }, h(Icon, { name: "download", size: 15 }))),
+				notice ? h("span", { className: "mp4-filecard-note", role: "status" }, notice) : null);
+		}
+		/** Recent outputs as six compact cards in two rows at most, then a real text link into the project files page. */
+		const RECENT_MAX = 6;
+		function RecentFiles({ project, sessionId, folded, toggle, seen, markSeen, onFiles }) {
+			const all = project.files || [], files = recentFiles(all, RECENT_MAX);
+			if (!all.length) return null;
+			// The full list lives in the project files page: DSH's right-panel tab inside a conversation, or the in-page 共享文件 tab of the standalone project view.
+			const allFiles = onFiles || (sessionId ? () => revealTabs(sessionId, ["mira-projects-project-files"]) : null);
+			const open = f => { markSeen(f); if (!openDocTab(project.id, f) && allFiles) allFiles(); };
 			const shut = folded.has("outputs");
 			return h("section", { className: "mp4-outs" },
 				h("button", { type: "button", className: "mp4-tgroup-head", "aria-expanded": !shut, onClick: () => toggle("outputs") },
 					"产物", h("span", { className: "mp-sec-chev" + (shut ? "" : " mp-sec-chev-on") }, h(Icon, { name: "chevron", size: 12 }))),
-				shut ? null : h("div", { className: "mp4-recent", role: "list", "aria-label": "最近的产物" },
-					files.map(f => h("button", { key: f.id, type: "button", role: "listitem", className: "mp4-fcard", title: f.path, onClick: () => open(f) },
-						h("span", { className: "mp4-fcard-pic" }, hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 })),
-							isNewFile(f, seen) ? h("span", { className: "mp4-new" }, "新内容") : null),
-						h("span", { className: "mp4-fcard-foot" }, h("span", { className: "mp4-fcard-name mp4-ell" }, f.path.split("/").at(-1)), h("span", { className: "mp4-fcard-time" }, shortAgo(f.at))))),
-					sessionId ? h("button", { type: "button", className: "mp4-fcard mp4-fcard-all", title: `${(project.files || []).length} 个文件`, onClick: () => revealTabs(sessionId, ["mira-projects-project-files"]) }, "查看全部") : null));
+				shut ? null : h(React.Fragment, null,
+					h("div", { className: "mp4-filegrid mp4-product-grid", role: "list", "aria-label": "最近的产物" },
+						files.map(f => h(FileCard, { key: f.id, role: "listitem", project, file: f, isNew: isNewFile(f, seen), onOpen: () => open(f) }))),
+					allFiles && all.length > files.length ? h("button", { type: "button", className: "mp4-outs-more", onClick: () => allFiles() }, "查看全部 " + all.length + " 个 →") : null));
 		}
-		/** What a task delivered, under its row: up to five cards; past five, the fifth is dimmed and says how many more. */
+		/** What a task delivered, under its row: up to five compact cards in the same grid, then a real text link for the rest. */
 		const OUT_MAX = 5;
 		function TaskOutputs({ project, files, seen, markSeen, onMore }) {
 			if (!files.length) return null;
-			const shown = files.slice(0, OUT_MAX), more = files.length - OUT_MAX + 1;
-			return h("div", { className: "mp4-trow-outs" }, shown.map((f, i) => {
-				const plus = files.length > OUT_MAX && i === OUT_MAX - 1, name = f.path.split("/").at(-1);
-				const open = () => { if (plus) return onMore(); markSeen(f); if (!openDocTab(project.id, f)) onMore(); };
-				return h("button", { key: f.id, type: "button", className: "mp4-trow-out" + (plus ? " mp4-trow-out-more" : ""), title: plus ? `还有 ${more} 个产物` : [name, sizeLabel(f.size), shortAgo(f.at)].filter(Boolean).join(" · "), "aria-label": plus ? `还有 ${more} 个产物` : "打开 " + name, onClick: open },
-					hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 }), h("span", { className: "mp4-ell" }, name)),
-					!plus && isNewFile(f, seen) ? h("span", { className: "mp4-new" }, "新内容") : null,
-					plus ? h("span", { className: "mp4-trow-out-plus" }, `+${more}`) : null);
-			}));
+			const shown = files.slice(0, OUT_MAX), more = files.length - shown.length;
+			const open = f => { markSeen(f); if (!openDocTab(project.id, f)) onMore(); };
+			return h("div", { className: "mp4-trow-outs" },
+				h("div", { className: "mp4-filegrid mp4-task-grid", role: "list", "aria-label": "这个任务交付的文件" },
+					shown.map(f => h(FileCard, { key: f.id, role: "listitem", project, file: f, isNew: isNewFile(f, seen), onOpen: () => open(f) }))),
+				more > 0 ? h("button", { type: "button", className: "mp4-taskfiles-more", onClick: onMore }, "还有 " + more + " 个 →") : null);
 		}
 		/** Which groups the owner folded, kept per browser; 已完成 starts folded. */
 		function useFolded() {
@@ -3022,7 +3128,7 @@ window.__ModuleLoader__.load({
 			const toggle = key => setFolded(old => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); writePref("folded-groups", JSON.stringify([...next])); return next; });
 			return [folded, toggle];
 		}
-		function ProjectTasks({ project, onOpen, activeId, sessionId }) {
+		function ProjectTasks({ project, onOpen, activeId, sessionId, onFiles }) {
 			const snap = useSnapshot(), computers = snap.computers || [], [folded, toggle] = useFolded(), [seen, markSeen] = useSeenFiles(project.id), [q, setQ] = useState("");
 			// A row as Claude Projects draws a thread: status, title, the computer it runs on; where it stands; what it delivered, hung off a thin line.
 			const row = t => {
@@ -3044,7 +3150,7 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tgroups" },
 				project.threads.length ? h("label", { className: "mp4-tsearch" }, h(Icon, { name: "search", size: 16 }),
 					h("input", { type: "search", value: q, placeholder: "搜索任务", "aria-label": "搜索任务", onChange: e => setQ(e.target.value) })) : null,
-				h(RecentFiles, { project, sessionId, folded, toggle, seen, markSeen }),
+				h(RecentFiles, { project, sessionId, folded, toggle, seen, markSeen, onFiles }),
 				groups.map(g => h("section", { key: g.key, className: "mp4-tgroup" },
 					h("button", { type: "button", className: "mp4-tgroup-head", "aria-expanded": !folded.has(g.key), onClick: () => toggle(g.key) },
 						`${g.label} · ${g.items.length}`, h("span", { className: "mp-sec-chev" + (folded.has(g.key) ? "" : " mp-sec-chev-on") }, h(Icon, { name: "chevron", size: 12 }))),
@@ -3409,7 +3515,7 @@ window.__ModuleLoader__.load({
 			const mime = file.mime || "", isImage = isImagePath(file.path, mime), isSvg = isSvgPath(file.path, mime), isHtml = isHtmlPath(file.path, mime);
 			const kind = mediaKind(file.path, mime), pdf = isPdfPath(file.path, mime), office = isNativeDocPath(file.path), nativeDoc = office && Boolean(file.by?.threadId);
 			const needsText = !kind && !pdf && !office && (!isImage || isSvg);
-			const readable = isImage || Boolean(kind) || pdf || nativeDoc || ((mime.startsWith("text/") || mime === "application/json") && file.size <= 2 * 1024 * 1024);
+			const readable = isImage || Boolean(kind) || pdf || nativeDoc || ((mime.startsWith("text/") || mime === "application/json") && file.size <= 2 * 1024 * 1024) || isTextPreview(file);
 			const canInline = isImage || Boolean(kind) || pdf || needsText;
 			const name = file.path.split("/").at(-1), dir = file.path.slice(0, file.path.length - name.length).replace(/\/$/, "");
 			useEffect(() => { if (startOpen && readable && (isImage || needsText)) toggle(); }, []);
@@ -3448,7 +3554,7 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-dfile" },
 				h("div", { className: "mp4-dfile-row" },
 					h("button", { type: "button", className: "mp4-dfile-main", disabled: !readable, title: readable ? (nativeDoc ? "在 DSH 文档预览中打开" : "在新标签页打开") : undefined, onClick: readable ? (nativeDoc ? openNative : openTab) : undefined },
-						h(Icon, { name: "note", size: 16 }),
+						h(FileThumb, { project, file }),
 						h("span", { className: "mp4-dfile-text" }, h("b", { className: "mp4-ell" }, name), h("span", { className: "mp4-ell" }, parts(dir, sizeLabel(file.size), `第 ${file.revision} 版`)))),
 					readable && canInline ? h("button", { type: "button", className: "mp4-dfile-dl", "aria-expanded": open, title: open ? "收起预览" : "在这里预览", "aria-label": `${open ? "收起" : "预览"} ${name}`, onClick: toggle },
 						h("span", { className: "mp-sec-chev" + (open ? " mp-sec-chev-on" : "") }, h(Icon, { name: "chevron", size: 12 }))) : null,
@@ -3628,7 +3734,7 @@ window.__ModuleLoader__.load({
 				{ id: "automations", icon: "clock", label: "自动任务", desc: "定时让项目做的事" },
 			].filter(Boolean);
 			const active = tabs.active;
-			const panelBody = active === "ptasks" ? h(ProjectTasks, { project, onOpen: openThread, activeId: peek })
+			const panelBody = active === "ptasks" ? h(ProjectTasks, { project, onOpen: openThread, activeId: peek, onFiles: () => { tabs.open("files"); setPanelOpen(true); } })
 				: active === "pmem" ? h(ProjectMemory, { project })
 				: active === "peek" ? (peekThread ? h(React.Fragment, null, h(TaskSummary, { project, thread: peekThread, showTitle: false }), showsOutside(project, peekThread) ? h(OutsideTask, { key: peekThread.id, project, thread: peekThread }) : (!peekThread.sessionId && !peekThread.dshSessionId ? h("p", { className: "mp4-muted mp4-note" }, "还没开始执行") : null), h(TaskQueueCard, { project, thread: peekThread })) : h("p", { className: "mp4-muted" }, "从任务列表里选一个任务。"))
 				: active === "files" ? h(SharedFiles, { key: project.id, project })
@@ -6884,27 +6990,61 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-tabpane .mp4-tgroups{--mp4-fg:var(--dsw-alias-label-primary,var(--rx-gray-12));--mp4-fg2:var(--dsw-alias-label-secondary,var(--rx-gray-11));--mp4-fg3:var(--dsw-alias-label-tertiary,var(--rx-gray-10));--mp4-hover:var(--dsw-alias-interactive-bg-hover,var(--mp4-t-hover));--mp4-on:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));--mp4-hair:var(--dsw-alias-border-l1,var(--mp4-t-line));--mp4-hair2:var(--dsw-alias-border-l2,var(--mp4-t-border))}
 .mp4-tsearch{display:flex;align-items:center;gap:8px;padding:4px 12px;border-radius:var(--dsw-radius-sm,8px);background:var(--mp4-hover);color:var(--mp4-fg3)}.mp4-tsearch:focus-within{box-shadow:0 0 0 1px var(--dsw-alias-state-business-primary,#4176e6)}.mp4-tsearch input{all:unset;flex:1;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-tsearch input::placeholder{color:var(--mp4-fg3)}
 .mp4-tsearch-none{margin:0;padding:8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}
-.mp4-outs{display:flex;flex-direction:column;gap:4px}
-.mp4-recent{display:flex;gap:8px;overflow-x:auto;scrollbar-width:thin;padding:0 0 4px}.mp4-recent>.mp4-fcard{flex:none;width:160px}
-.mp4-fcard{all:unset;box-sizing:border-box;cursor:pointer;display:flex;flex-direction:column;min-width:0;overflow:hidden;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg))}.mp4-fcard:hover{background:var(--mp4-hover)}.mp4-fcard:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px}
-.mp4-fcard-foot{display:flex;align-items:center;gap:8px;min-width:0;padding:4px 12px 8px}.mp4-fcard-name{flex:1;font-size:14px;line-height:24px;color:var(--mp4-fg);min-width:0}.mp4-fcard-time{flex:none;font-size:14px;line-height:24px;color:var(--mp4-fg3)}
-.mp4-fcard-pic{position:relative;display:block;margin:8px 8px 0}.mp4-fcard-pic>.mp4-thumb{height:80px;border-radius:var(--dsw-radius-sm,8px) var(--dsw-radius-sm,8px) 0 0;border-bottom:0}
-.mp4-new{position:absolute;left:4px;top:4px;padding:0 4px;border-radius:var(--dsw-radius-xs,4px);background:var(--dsw-alias-state-business-primary,#4176e6);color:#fff;font-size:14px;line-height:24px;transform:scale(.75);transform-origin:0 0;pointer-events:none}
-.mp4-thumb-none{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:0 8px;color:var(--mp4-fg3);font-size:14px;line-height:24px}.mp4-thumb-none>.mp4-ell{max-width:100%}
-.mp4-fcard-all{align-items:center;justify-content:center;min-height:120px;font-size:14px;line-height:24px;color:var(--mp4-fg2)}
-.mp4-thumb{position:relative;display:block;overflow:hidden;height:72px;border-radius:var(--dsw-radius-sm,8px);background:var(--mp4-hover);border:1px solid var(--mp4-hair)}.mp4-thumb img{display:block;width:100%;height:100%;object-fit:cover}
-.mp4-thumb-text{position:absolute;left:8px;top:4px;width:calc(200% - 32px);font-size:14px;line-height:24px;color:var(--mp4-fg2);white-space:pre-wrap;word-break:break-all;transform:scale(.5);transform-origin:0 0;pointer-events:none}
-.mp4-thumb-kind{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-family:var(--dsh-font-family-code-default,monospace);font-size:14px;line-height:24px;color:var(--mp4-fg3)}
+.mp4-outs{display:flex;flex-direction:column;gap:6px;container-type:inline-size}
+.mp4-filegrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));gap:8px;min-width:0}
+@supports (container-type:inline-size){
+.mp4-filegrid{grid-template-columns:repeat(3,minmax(0,1fr))}
+@container (max-width:679px){.mp4-filegrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (max-width:455px){.mp4-filegrid{grid-template-columns:1fr}}
+}
+.mp4-product-grid{padding:0}
+.mp4-filecard{position:relative;min-width:0;border-radius:10px;border:.5px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg,#fff));transition:background-color 140ms ease,border-color 140ms ease}
+.mp4-filecard:hover{background:var(--mp4-hover);border-color:color-mix(in srgb,var(--ft-tone) 22%,var(--mp4-hair2))}
+.mp4-filecard:focus-within{border-color:color-mix(in srgb,var(--ft-tone) 36%,var(--mp4-hair2))}
+.mp4-filecard-main{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:10px;width:100%;min-height:64px;padding:10px 11px;border-radius:inherit;color:inherit}
+.mp4-filecard-main:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:-2px}
+.mp4-filecard-copy{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
+.mp4-filecard-head{display:flex;align-items:flex-start;gap:6px;min-width:0}
+.mp4-filecard-new-dot{flex:none;width:6px;height:6px;margin-top:7px;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4176e6)}
+.mp4-filecard-name{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--mp4-fg);overflow-wrap:anywhere;word-break:break-word}
+.mp4-filecard-meta{display:flex;align-items:center;flex-wrap:wrap;gap:1px 4px;min-width:0;font-size:12px;line-height:18px;color:var(--mp4-fg3)}
+.mp4-filecard-meta-item{white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.mp4-filecard-meta-item+.mp4-filecard-meta-item::before{content:"";display:inline-block;vertical-align:middle;width:1px;height:10px;margin-right:4px;background:var(--mp4-hair2);opacity:.85}
+.mp4-filecard-actions{position:absolute;right:4px;top:4px;z-index:2;display:flex;align-items:center;gap:1px;padding:2px;border-radius:8px;background:var(--dsw-alias-bg-layer-1,var(--mp4-bg,#fff));box-shadow:0 0 0 .5px var(--mp4-hair2),0 2px 6px rgba(0,0,0,.08);opacity:0;pointer-events:none;transform:translateY(-2px);transition:opacity 120ms ease,transform 120ms ease}
+.mp4-filecard:hover .mp4-filecard-actions,.mp4-filecard:focus-within .mp4-filecard-actions{opacity:1;pointer-events:auto;transform:none}
+.mp4-filecard-act{all:unset;box-sizing:border-box;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:6px;color:var(--mp4-fg2);text-decoration:none}
+.mp4-filecard-act:hover{background:var(--mp4-hover);color:var(--mp4-fg)}
+.mp4-filecard-act:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:-2px}
+.mp4-filecard-note{position:absolute;z-index:3;left:6px;right:6px;bottom:6px;padding:6px 8px;border-radius:8px;border:.5px solid var(--dsw-alias-border-l2,var(--mp4-hair2));background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-1,var(--mp4-bg,#fff)));color:var(--mp4-fg);font-size:12px;line-height:18px;box-shadow:0 4px 14px rgba(0,0,0,.12)}
+.mp4-ftile{position:relative;flex:none;display:flex;align-items:center;justify-content:center;width:44px;height:44px;box-sizing:border-box;border-radius:8px;overflow:hidden;background:color-mix(in srgb,var(--ft-tone) 11%,transparent);color:color-mix(in srgb,var(--ft-tone) 55%,var(--mp4-fg,var(--rx-gray-12,#202020)))}
+.mp4-ftile img{display:block;width:100%;height:100%;object-fit:cover}
+.mp4-ftile-kind{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-width:0;line-height:1}
+.mp4-ftile-ext{font-size:12px;line-height:14px;font-weight:600;letter-spacing:.01em}
+.mp4-ftile-text{position:absolute;inset:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;padding:1px 4px;font-size:12px;line-height:14px;font-weight:400;color:var(--mp4-fg);white-space:pre-line;overflow-wrap:anywhere;word-break:break-all;text-align:left}
+.mp4-ft-doc{--ft-tone:var(--dsw-alias-state-business-primary,var(--rx-blue-11,#3f6fd8))}
+.mp4-ft-sheet{--ft-tone:var(--dsw-alias-state-success-primary,var(--rx-green-11,#2e9b6a))}
+.mp4-ft-slide{--ft-tone:var(--dsw-alias-state-warn-primary,#d9823b)}
+.mp4-ft-media{--ft-tone:var(--rx-violet-11,#6550b9)}
+.mp4-ft-other{--ft-tone:var(--dsw-alias-label-tertiary,var(--rx-gray-10,#64748b))}
+.mp4-trow-outs{position:relative;display:flex;flex-direction:column;gap:6px;margin:2px 8px 12px 36px;min-width:0;container-type:inline-size}
+.mp4-trow-outs::before{content:"";position:absolute;left:-21px;top:-16px;bottom:12px;width:16px;border-left:1px solid var(--mp4-hair2);border-bottom:1px solid var(--mp4-hair2);border-bottom-left-radius:8px;pointer-events:none}
+.mp4-outs-more,.mp4-taskfiles-more{all:unset;box-sizing:border-box;cursor:pointer;align-self:flex-start;display:inline-flex;align-items:center;gap:4px;padding:4px 8px;border-radius:8px;font-size:12px;line-height:18px;color:var(--mp4-fg2)}
+.mp4-outs-more:hover,.mp4-taskfiles-more:hover{background:var(--mp4-hover);color:var(--mp4-fg)}
+.mp4-outs-more:focus-visible,.mp4-taskfiles-more:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:1px}
+.mp4-dfile-main>.mp4-ftile{flex:none}
 .mp4-tgroup{display:flex;flex-direction:column}
 .mp4-tgroup-head{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:4px;padding:4px 8px;border-radius:var(--dsw-radius-sm,8px);font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-tgroup-head:hover{background:var(--mp4-hover);color:var(--mp4-fg2)}.mp4-tgroup-head:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6)}
 .mp4-trow{display:flex;flex-direction:column;border-radius:var(--dsw-radius-sm,8px)}.mp4-trow-on>.mp4-row{background:var(--mp4-on)}.mp4-trow .mp4-row-now{color:var(--mp4-fg3)}
 .mp4-row-head{display:flex;align-items:center;gap:8px;min-width:0}.mp4-row-head .mp4-row-title{flex:0 1 auto}
 .mp4-row-pc{position:relative;flex:none;display:inline-flex;color:var(--mp4-fg3)}.mp4-row-pc-dot{position:absolute;right:-4px;top:-4px;width:8px;height:8px;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4176e6);box-shadow:0 0 0 2px var(--dsw-alias-bg-base,#fff)}
-.mp4-trow-outs{position:relative;display:flex;gap:8px;margin:4px 8px 12px 36px}.mp4-trow-outs::before{content:"";position:absolute;left:-21px;top:-16px;width:16px;height:56px;border-left:1px solid var(--mp4-hair2);border-bottom:1px solid var(--mp4-hair2);border-bottom-left-radius:8px}
-.mp4-trow-out{all:unset;box-sizing:border-box;cursor:pointer;position:relative;display:block;flex:0 1 128px;min-width:64px;margin:0;padding:0;overflow:hidden;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg))}.mp4-trow-out:hover{background:var(--mp4-hover)}.mp4-trow-out:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6)}
-.mp4-trow-out .mp4-thumb{height:80px;border:0;border-radius:0;background:transparent}.mp4-trow-out .mp4-thumb-none{background:var(--mp4-hover)}
-.mp4-trow-out .mp4-thumb-none{align-items:flex-start;justify-content:space-between;padding:8px}.mp4-thumb-none>.mp4-ell{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mp4-trow-out-more>.mp4-thumb{opacity:.35}.mp4-trow-out-more>.mp4-thumb>*{visibility:hidden}.mp4-trow-out-plus{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
+@media (hover:none),(pointer:coarse){
+.mp4-filecard-actions{position:static;opacity:1;pointer-events:auto;transform:none;box-shadow:none;background:transparent;padding:0 10px 8px;justify-content:flex-end;gap:8px}
+.mp4-filecard-act{width:32px;height:32px}
+}
+@media (prefers-reduced-motion:reduce){
+.mp4-filecard,.mp4-filecard-actions{transition:none}
+.mp4-filecard-actions{transform:none}
+}
 .mp4-task-manage{display:flex;flex-direction:column;gap:4px;padding:8px 0}.mp4-task-manage-acts{display:flex;gap:16px}.mp4-task-rename{display:flex;gap:8px;align-items:center}.mp4-task-rename .mp4-input{flex:1;min-width:0}
 .mp-lead{all:unset;box-sizing:border-box;display:flex;align-items:flex-end;gap:4px;max-width:100%;margin:0 0 4px -4px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary,var(--rx-gray-10))}.mp-lead-line{flex:none;margin-bottom:4px;color:var(--dsw-alias-border-l3,var(--rx-gray-7))}.mp-lead-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-secondary,var(--rx-gray-11))}button.mp-lead:hover .mp-lead-title{text-decoration:underline;text-underline-offset:4px}button.mp-lead:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px;border-radius:var(--dsw-radius-xs,4px)}.mp-lead-off{color:var(--dsw-alias-label-caption,var(--rx-gray-8))}
@@ -7383,7 +7523,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK;
 		exports.createRevisionFeed = createRevisionFeed;
-		exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.abnormalTitle = abnormalTitle; exports.abnormalMessage = abnormalMessage; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
+		exports.fileTypeInfo = fileTypeInfo; exports.fileMetaItems = fileMetaItems; exports.excerptOf = excerptOf; exports.thumbFor = thumbFor; exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.abnormalTitle = abnormalTitle; exports.abnormalMessage = abnormalMessage; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
 	}
