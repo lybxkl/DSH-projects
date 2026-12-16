@@ -22,6 +22,7 @@ import { ThreadWorkspaces } from './worktrees.js'
 import { RETURN_NOTICE } from './external-runtime.js'
 import { defaultFolder, folderName } from './folders.js'
 import { cutNotice, placeOf } from './computers.js'
+import { recordStop } from './anomaly.js'
 
 const DEBOUNCE_MS = 250
 /** A change of executor goes out after a moment, so the model or computer picked right after it counts from the first round. */
@@ -574,6 +575,7 @@ export class Driver {
       if (running === undefined) {
         try { agent.model.select(wanted) } catch (error) {
           this.ctx.logger?.warn?.('mira-projects: recording the configured model on the Session failed', error)
+          recordStop(this.store, project, binding.key, agent.id, error, { source: 'model-switch' }, this.ctx.logger)
           return null
         }
         return wanted
@@ -586,6 +588,7 @@ export class Driver {
       agent.model.select(wanted)
     } catch (error) {
       this.ctx.logger?.warn?.('mira-projects: recording the configured model on the Session failed', error)
+      recordStop(this.store, project, binding.key, agent.id, error, { source: 'model-switch' }, this.ctx.logger)
       return null
     }
     this.rememberApplied(project, agent.id, binding.key, intent)

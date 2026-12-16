@@ -377,6 +377,8 @@ export class ProjectStore {
         sessions: new Map(),
         cursors: new Map(),
         turns: new Map(),
+        // key → the last abnormal stop of its bound Session (see anomaly.js). Rebuilt from turn.abnormal / turn.failed.
+        abnormal: new Map(),
         activity: new Map(),
         toolCalls: new Map(),
         memory: emptyMemory(),
@@ -411,8 +413,9 @@ export class ProjectStore {
     const project = this.projects.get(event.projectId) ?? this.trash.get(event.projectId)
     if (project === undefined) return
     project.seq = Math.max(project.seq, event.seq)
-    // Bookkeeping about which model a Session was given is not owner activity: it never reorders projects.
-    if (event.type !== 'model.applied') project.updatedAt = event.at
+    // Bookkeeping about which model a Session was given, or whether its last turn stopped, is not owner activity:
+    // it never reorders projects. An abnormal stop still bumps its task updatedAt below so it stays visible in 最近.
+    if (event.type !== 'model.applied' && event.type !== 'turn.abnormal' && event.type !== 'turn.recovered') project.updatedAt = event.at
     project.events.push(event)
     switch (event.type) {
       case 'personal.protocol': project.personalVersion = event.version;project.configRevision = event.seq;break
@@ -888,7 +891,19 @@ export class ProjectStore {
           configRevision: event.configRevision ?? 0, runtime: event.runtime ?? 'dsh',
           externalSessionId: event.externalSessionId ?? null, takeoverCommand: event.takeoverCommand ?? null,
         })
+        // A Session has one owner. If it is ever rebound to another key or project, an alert kept under its former
+        // binding must not stay visible there: later turn events would only reach the new binding.
+        const prior = this.sessionIndex.get(event.sessionId)
+        if (prior !== undefined && (prior.projectId !== project.id || prior.key !== event.key)) {
+          const priorProject = prior.projectId === project.id ? project : this.projects.get(prior.projectId)
+          priorProject?.abnormal?.delete(prior.key)
+        }
         this.sessionIndex.set(event.sessionId, { projectId: project.id, key: event.key })
+        // An alert belongs to the Session that stopped; a replacement has not failed just because its predecessor did.
+        {
+          const stop = project.abnormal.get(event.key)
+          if (stop && stop.sessionId && stop.sessionId !== event.sessionId) project.abnormal.delete(event.key)
+        }
         break
       }
       case 'runtime.session': {
@@ -916,11 +931,39 @@ export class ProjectStore {
           at: event.at, silent: event.silent === true, nudged: event.nudged === true, unanswered: event.unanswered === true,
           failed: event.failed === true, error: event.error,
         })
+        // A wake failure (driver exception) clears when a later round completes. A model-turn stop keeps its own
+        // kind until DSH reports the Session started or ended another turn (turn.recovered).
+        {
+          const stop = project.abnormal.get(event.key)
+          if (stop && stop.source === 'wake' && (!stop.sessionId || !event.sessionId || stop.sessionId === event.sessionId)) project.abnormal.delete(event.key)
+        }
         break
       }
       case 'turn.failed': {
         // A failed wake, recorded separately so Mira can see it as an observation.
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: true, error: event.error })
+        project.abnormal.set(event.key, { key: event.key, sessionId: project.sessions.get(event.key)?.sessionId ?? null, at: event.at, error: { message: typeof event.error === 'string' && event.error ? event.error.slice(0, 600) : '未知错误' }, source: 'wake' })
+        if (typeof event.key === 'string' && event.key.startsWith('w:')) {
+          const thread = project.threads.get(event.key.slice(2))
+          if (thread) thread.updatedAt = Math.max(thread.updatedAt ?? 0, event.at)
+        }
+        break
+      }
+      case 'turn.abnormal': {
+        const raw = event.error && typeof event.error === 'object' ? event.error : { message: String(event.error ?? '未知错误') }
+        const message = typeof raw.message === 'string' && raw.message ? raw.message.slice(0, 600) : '未知错误'
+        const error = { message, ...(typeof raw.code === 'string' && raw.code ? { code: raw.code.slice(0, 80) } : {}), ...(Number.isFinite(raw.status) ? { status: raw.status } : {}) }
+        project.abnormal.set(event.key, { key: event.key, sessionId: event.sessionId ?? null, at: event.at, ...(event.turn !== undefined ? { turn: event.turn } : {}), ...(event.model && typeof event.model === 'object' ? { model: event.model } : {}), source: typeof event.source === 'string' && event.source ? event.source : 'model', error })
+        // Surface a stopped task in 最近 even when its last message arrived some time ago.
+        if (typeof event.key === 'string' && event.key.startsWith('w:')) {
+          const thread = project.threads.get(event.key.slice(2))
+          if (thread) thread.updatedAt = Math.max(thread.updatedAt ?? 0, event.at)
+        }
+        break
+      }
+      case 'turn.recovered': {
+        const stop = project.abnormal.get(event.key)
+        if (stop && (!event.sessionId || !stop.sessionId || stop.sessionId === event.sessionId)) project.abnormal.delete(event.key)
         break
       }
       case 'turn.cut': {

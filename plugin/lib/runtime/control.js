@@ -147,7 +147,7 @@ export class ProjectControl {
         const assignee = [COORDINATOR, MIRA].includes(key) ? key : key.startsWith('w:') ? project.threads.get(key.slice(2))?.assignee : null
         if (!project.members.some(m => m.id === assignee && m.kind === 'assistant' && m.active !== false)) deny('不能为未知目标绑定会话')
         const collision = store.bySession(input.sessionId)
-        if (collision && collision.key !== key) deny('会话已经绑定其他角色')
+        if (collision && (collision.projectId !== projectId || collision.key !== key)) deny('会话已经绑定其他角色')
         const old = project.sessions.get(key)
         if (key.startsWith('w:')) {
           const thread = project.threads.get(key.slice(2))

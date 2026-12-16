@@ -4,13 +4,14 @@
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.16`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.17`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.16`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.16`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.16
+- 最新发布：`v0.1.17`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.17`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.17
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.17 内容：会话异常停止提醒：监听 DSH 的模型调用/切换失败与插件唤醒失败，在侧栏项目、最近任务、个人助理显示红色「异常停止」与真实错误，重启后保留，恢复或换会话后清除（见 2.18）
 - v0.1.16 内容：工作台与任务体验更新：电脑作为执行位置、更多外部执行器、项目笔记、定时唤醒、任务重开、任务分组/搜索/输出与最近文件；保留思考强度、材料随任务、交付文件定位所在文件夹、工作台 UI 重构与派单上下文附件（见 2.14）
 - 安装入口：`github:lybxkl/DSH-projects`
 - v0.1.15 内容：修复项目派生子任务、向任务转达时只有文字而漏带此前截图/附件的问题：引用这一轮用户原话时，自动带上尚未派单的用户主对话图片、原生文件和固定版本的共享文件；锚点后排队消息不泄漏，无待派单材料时按文字回指回看旧附件。工具回执与提示同步，新增上下文材料与真实唤醒图片块测试（见 2.13）
@@ -297,6 +298,19 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 
 现在只把注释改为「legacy mp-* and mp4-* dialogs」，浏览器恢复解析整块主题变量。资料保留弹窗的计算背景从 `rgba(0,0,0,0)` 恢复为 `rgb(255,255,255)`，圆角 `16px`、边框和遮罩正常；活动与设备、邮件与飞书来源、今日看板等弹窗已实机逐一打开确认，右栏卡片与设置导航也恢复完整样式。`plugin/test/ui-polish.test.mjs` 新增两项回归：任何 CSS 块注释都必须在行尾闭合，主题背景/边框/圆角变量必须位于有效注释之外，且弹窗背景规则引用 `--mp4-bg-layer`。`ui-polish`、`client-navigation`、`package-root` 共 **18/18** 通过。
 
+### 2.18 会话异常停止提醒（v0.1.17）
+
+有些模型请求或模型切换失败后，DSH 把回合以 `turn/end` 的 `reason.kind === 'error'` 结束，但插件的驱动循环仍会正常收尾并记为普通的 `turn.ended`；原来的 `turn.failed` 只覆盖驱动自身抛错，所以侧栏完全看不到这类停止。现在把 DSH 的回合失败也记成项目日志里的异常停止，并在侧栏显示红色「异常停止」：
+
+- **监听**：`plugin/lib/anomaly.js` 的 `observeTurnEvent` 只认 `session/event` 的 `turn/start` 与 `turn/end`；`turn/end` 且 `reason.kind === 'error'` 时写入 `turn.abnormal`，错误从 `error.failure`（LlmError / 序列化 LlmFailure）或普通 Error / 字符串归一为 `{message, code?, status?}`，去掉控制字符、压成单行并限制长度；普通完成/中止/阻塞/中断/上限/分叉都不算异常。`plugin/lib/index.js` 用 `{ global: true }` 监听全部会话，分别对项目/任务日志（主 `ProjectStore`）和个人助理日志（hub store）处理；未绑定到项目或总管的子代理会话自然忽略。
+- **恢复**：同一个 Session 后再出现 `turn/start` 或非 error 的 `turn/end` 时写 `turn.recovered` 清掉提醒；`session.bound` 换到新 Session 时清掉旧 Session 的提醒，旧 Session 迟到的错误按 `bySession` 查不到而忽略。任务 `done` / `resolved` 时快照的 `activeStops` 过滤，重开且该 Session 真正重新开始前仍保留记录。
+- **绑定归属**：一个 DSH Session 只能属于一个绑定。若同一 Session 被重绑到其他任务或项目，`store.js` 的 `session.bound` 在覆盖 `sessionIndex` 前清理旧绑定上的告警（否则新回合只清到新绑定，旧绑定会一直挂着过期红标）；`runtime/control.js` 的 `bindSession` 同时按 `projectId + key` 拒绝跨项目占用同一会话。
+- **不会误清**：`turn.failed`（驱动唤醒失败）写 `source: 'wake'` 的提醒，`turn.ended` 只清 wake 类；模型类只能由 DSH 回合恢复或换 Session 清。`applyConfiguredModel` 在 `agent.model.select` 抛错时记 `source: 'model-switch'`，同一 Session、同一错误去重，仍保留原来的回退行为（继续用当前可用模型），下一轮开始即清。
+- **持久化与最近**：`store.js` 在 `project.abnormal`（Map）投影 `turn.abnormal` / `turn.recovered`，重启从 `events.jsonl` 重放；异常/恢复不改变项目的 `updatedAt`（不把项目重新排到最上），但任务异常会把该任务 `thread.updatedAt` 提到事件时间，使其进入「最近」头部。
+- **快照与页面**：`snapshot()` 给项目摘要 `abnormal: {count, ...stopView} | null`、导航任务 `abnormal`、完整任务卡与助理视图 `abnormal`，并在顶层加 `personalAbnormal`（来自 hub store，未传 hub 时为空）。侧栏在项目行（优先于「待处理/进行中」，tooltip 带真实错误与待处理数）、「最近」任务行、顶部「个人助理」后显示红色「异常停止」；「查看更多」折叠摘要显示停止项目计数（同时有待处理时写进 tooltip），展开后由各项目行展示。`--mp4-fail` 不存在时回退 DSH 错误色。
+
+代码：`plugin/lib/anomaly.js`、`plugin/lib/store.js` 的 `turn.abnormal` / `turn.recovered` 投影、`plugin/lib/index.js` 的 `session/event` 监听、`plugin/lib/driver.js` 的 `applyConfiguredModel`、`plugin/lib/http.js` 的 `card()` / `assistant()` / `snapshot()`、`plugin/lib/client.js` 的 `abnormalTitle` / `WorkspaceProjects` 与对应 CSS；测试 `plugin/test/abnormal-stop.test.mjs`。宿主监听与快照字段需要重启 DSH 才生效，单独热更新前端看不到真实告警。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -384,6 +398,8 @@ artifact_publish / project_files_write
 
 已验证：
 
+- 2026-12-16（会话异常停止提醒及专项审计，随 v0.1.17 发布）：新增 `abnormal-stop` **11/11** 通过，覆盖模型回合错误落盘/重放、任务卡与最近、项目/个人助理聚合、多会话聚合与逐个恢复、Session 换绑到其他任务/项目清旧告警、正常结束与各种非 error 结束、换 Session 忽略迟到错误、done/resolved 过滤与重开、wake 与 model 恢复互不误清、模型切换抛错去重与恢复、错误归一化与侧栏标题。相关 21 个测试文件合计 **184/191**，7 个失败为已知本机环境项（`personal` 6 个 EPERM 临时目录清理/symlink，`hub` 1 个既有 pcMinutes 时区 0!==20）；改动收尾后定向 7 文件 **75/75**（abnormal-stop、ui-polish、client-navigation、model-effort、task-model、protocol、reveal，当时 9 例版本）。`node --check` 与 `git diff --check` 通过。实际 DSH 渲染进程内以仅临时包装 state 响应的方式注入合成告警，确认项目、最近任务、个人助理三处红色徽标与 tooltip 渲染正常，随后恢复原生 fetch 并确认页面回到真实快照（0 个合成徽标）；真实后端监听仍需重启后生效。
+- 2026-12-16（异常停止提醒专项审计）：核对 DSH 0.2.3-alpha.4 的 `turn/end`、LlmError→failure、`llm-retry` 步骤内重试与 `session/event` 派发；修复同一 Session 被重绑到其他绑定后旧告警残留，并收紧控制面 `bindSession` 的跨项目冲突校验；`abnormal-stop` 新增两例后 11/11，相关 21 文件 184/191（同上 7 个既有环境失败）。
 - 2026-12-16（v0.1.16 发布前）：`npm run test:package` 通过；`ui-polish`、`client-navigation`、`audit-regressions`、`dispatch-materials`、`dispatch-context`、`v4-native`、`protocol`、`reveal`、`task-model`、`members`、`model-effort` 合计 **163/163** 通过；`node --check`、`git diff --check` 通过。此前同批的两遍审计、第三轮多角度审计和实机弹窗验证见 2.15–2.17。
 - 2026-12-16（弹窗透明修复，随 v0.1.16 发布）：`ui-polish`、`client-navigation`、`package-root` 共 **18/18** 通过；实际 DSH 渲染进程中确认修复前资料保留弹窗计算背景透明、修复后为不透明白色，并实机打开资料保留、活动与设备、邮件与飞书来源、今日看板确认正常；详见 2.17。
 - 2026-12-16（两遍审计后，随 v0.1.16 发布）：核心及新增回归 184/184；扩展关联 208/209 通过（1 例既有 hub pcMinutes 时区项）+1 设计跳过；`external-runtime` 6/6、`task-runner` 全量通过、`worktrees` 共享目录与 Windows 合入命令用例通过；`connectors` 续期令牌指纹与 IMAP 分页新例通过；全部 lib/computer `node --check`、`package-root`、`git diff --check` 通过。详细修复与边界见 2.15。

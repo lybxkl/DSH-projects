@@ -61,6 +61,7 @@ import { BoardDigest } from './board-digest.js'
 import { ExternalRuntime } from './external-runtime.js'
 import { Materials, messageMedia } from './materials.js'
 import { Reveal } from './reveal.js'
+import { observeTurnEvent } from './anomaly.js'
 
 export const name = 'mira-projects'
 export const inject = ['tools', 'agents', 'sessions', 'connection', 'systemPrompt']
@@ -268,6 +269,17 @@ export function apply(ctx, config = {}) {
     driver.registerScoped(agent)
     hub?.driver.registerScoped(agent)
   })
+
+  // A model request (or switching to an unhealthy model) can end a DSH turn with `reason.kind === 'error'` while the
+  // driver's idle loop still settles normally. Remember that stop for the sidebar; a later turn start or normal end
+  // clears it. The hub store holds the personal assistant's Session.
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'turn/start' && event?.type !== 'turn/end') return
+    try {
+      observeTurnEvent(store, session, event, ctx.logger)
+      if (hub !== undefined) observeTurnEvent(hub.store, session, event, ctx.logger)
+    } catch (error) { ctx.logger.warn('mira-projects: tracking an abnormal stop failed', error) }
+  }, { global: true })
 
   // v4 harness (E2E #12): Sessions whose typed words were just passed on to the task's current executor (see below).
   const passedOn = new WeakMap()

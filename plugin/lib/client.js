@@ -2564,6 +2564,17 @@ window.__ModuleLoader__.load({
 			return allTasks(snap).filter(({ t }) => !t.resolved && t.state !== "done")
 				.sort((a, b) => (b.t.updatedAt || 0) - (a.t.updatedAt || 0)).slice(0, 5);
 		}
+		/** The error line carried by an abnormal-stop view. */
+		function abnormalMessage(stop) {
+			const message = stop && stop.error && typeof stop.error.message === "string" ? stop.error.message.trim() : "";
+			return message || "未知错误";
+		}
+		/** Tooltip for a stopped task, or an aggregate attached to a project or the personal assistant. */
+		function abnormalTitle(stop) {
+			if (!stop) return "";
+			const count = Number(stop.count) > 1 ? Number(stop.count) : 1;
+			return (count > 1 ? `${count} 个会话异常停止` : "异常停止") + "：" + abnormalMessage(stop);
+		}
 
 		function projectContextItems(project) {
 			const done = (project.threads || []).filter(t => !t.resolved && t.state === "done").length;
@@ -2738,23 +2749,27 @@ window.__ModuleLoader__.load({
 			const projectRow = p => {
 				const threads = p.threads || [];
 				const waiting = projectWaitingCount(p), running = threads.filter(isRunning).length;
+				const stop = p.abnormal && p.abnormal.count > 0 ? p.abnormal : null;
 				// The project conversation is the project assistant's Session; the plugin page is the fallback.
 				// Inside one of the project's tasks the row stays marked, lighter: the task's own row in 最近 is the selected one.
 				const selected = p.id === currentId && !location.inTask, within = p.id === currentId && location.inTask;
 				return h("div", { key: p.id, className: "mp-workspace-row", onContextMenu: e => openMenu(e, p) },
 					h("button", { type: "button", "data-project-id": p.id, className: "mp-workspace-project" + (selected ? " mp-workspace-selected" : within ? " mp-workspace-within" : ""), "aria-current": selected ? "page" : within ? "true" : undefined, "aria-haspopup": "menu", onContextMenu: e => openMenu(e, p), onKeyDown: e => { if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) { e.preventDefault(); const box = e.currentTarget.getBoundingClientRect(); setMenu({ project: p, x: box.left + 24, y: box.bottom - 4 }); } }, onClick: () => openProject(p.id) },
 						h(ProjectMark, { p, size: 16, plain: true }), h("span", null, p.name),
-						waiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait" }, `${waiting} 待处理`) : running ? h("small", { className: "mp-workspace-meta" }, `${running} 进行中`) : null));
+						stop ? h("small", { className: "mp-workspace-meta mp-workspace-alert", title: abnormalTitle(stop) + (waiting ? `；另有 ${waiting} 项待处理` : "") }, "异常停止") : waiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait" }, `${waiting} 待处理`) : running ? h("small", { className: "mp-workspace-meta" }, `${running} 进行中`) : null));
 			};
 			// 最近 holds conversations only (tasks); a project's own chat is reached from its row above.
 			const recent = recentTasks(snap)
-				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), selected: Boolean(onScreen && ownsSession(t, onScreen)), open: () => openTask(p.id, t) }));
+				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), abnormal: t.abnormal || null, selected: Boolean(onScreen && ownsSession(t, onScreen)), open: () => openTask(p.id, t) }));
+			const personalStop = snap.personalAbnormal && snap.personalAbnormal.count > 0 ? snap.personalAbnormal : null;
+			const tuckedStop = tucked.filter(p => p.abnormal && p.abnormal.count > 0).length;
 			return h(React.Fragment, null,
 				h("nav", { ref: nav, className: "mp-workspaces", "aria-label": "个人助理与项目",
 					onFocusCapture: e => { const projectId = e.target.dataset?.projectId; focused.current = projectId ? { node: e.target, projectId } : null; },
 					onBlurCapture: e => { if (e.relatedTarget && !e.target.closest("[hidden]")) focused.current = null; } },
-					h("button", { type: "button", className: "mp-side-home", onClick: () => openMira() },
-						h(MiraLineIcon, { size: 18 }), h("span", null, "个人助理")),
+					h("button", { type: "button", className: "mp-side-home", onClick: () => openMira(), title: personalStop ? abnormalTitle(personalStop) : undefined },
+						h(MiraLineIcon, { size: 18 }), h("span", { className: "mp-side-home-name" }, "个人助理"),
+						personalStop ? h("small", { className: "mp-workspace-alert mp-side-home-alert" }, "异常停止") : null),
 					h("div", { className: "mp-workspaces-head" }, h("span", null, "项目"), h("button", { type: "button", "aria-label": "新建项目", onClick: () => window.dispatchEvent(new CustomEvent("mira-projects:create")) }, "+")),
 					shown.map(projectRow),
 					// Keep the same disclosure mounted during live updates, even when the folded group is briefly empty.
@@ -2763,13 +2778,15 @@ window.__ModuleLoader__.load({
 						h("summary", { ref: more }, h(Icon, { name: "chevron", size: 16 }),
 							h("span", { className: "mp-workspace-more-expand" }, `查看更多（${tucked.length}）`),
 							h("span", { className: "mp-workspace-more-collapse" }, "收起旧项目"),
-							tuckedWaiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait mp-workspace-more-wait" }, `${tuckedWaiting} 待处理`) : null),
+							tuckedStop ? h("small", { className: "mp-workspace-alert mp-workspace-more-alert", title: `收起的项目中有 ${tuckedStop} 个异常停止${tuckedWaiting ? `；另有 ${tuckedWaiting} 项待处理` : ""}` }, `${tuckedStop} 异常停止`) : null,
+							!tuckedStop && tuckedWaiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait mp-workspace-more-wait" }, `${tuckedWaiting} 待处理`) : null),
 						tucked.map(projectRow)),
 					!snap.projects.length ? h("div", { className: "mp-workspace-empty" }, "还没有项目，点上面的 + 新建") : null,
 					recent.length ? h("div", { className: "mp-workspaces-head" }, h("span", null, "最近")) : null,
 					recent.map(r => h("button", { key: r.key, type: "button", className: "mp-workspace-thread mp-workspace-recent" + (r.selected ? " mp-workspace-selected" : ""), onClick: r.open },
 						h(StatusIcon, { status: r.status }),
-						h("span", null, h("span", { className: "mp-workspace-recent-title" }, r.title), h("small", { className: "mp-workspace-recent-meta" }, r.hint)))),
+						h("span", null, h("span", { className: "mp-workspace-recent-title" }, r.title), h("small", { className: "mp-workspace-recent-meta" }, r.hint)),
+						r.abnormal ? h("small", { className: "mp-workspace-alert mp-workspace-recent-alert", title: abnormalTitle(r.abnormal) }, "异常停止") : null)),
 					notice ? h("p", { role: "status", className: "mp-workspace-empty" }, notice) : null,
 					snap.error ? h("p", { role: "status", className: "mp-workspace-empty" }, "正在重新连接") : null),
 				menu ? h(ProjectContextMenu, { project: menu.project, x: menu.x, y: menu.y, onClose: () => setMenu(null), onOpen: id => id === "open" ? openProject(menu.project.id) : openPanel(menu.project, id), onHistory: () => setHistory(menu.project), onArchive: () => archiveDone(menu.project), onDelete: () => setDeleting(menu.project) }) : null,
@@ -7149,6 +7166,9 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 .mp-workspaces .mp-native-sessions{margin:16px -4px 0;padding-top:12px;border-top:.5px solid var(--mp4-line)}.mp-workspaces .mp-native-sessions-head{min-height:32px;padding:4px 8px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
 .mp-workspaces .mp-workspace-empty{padding:8px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
 
+.mp-workspaces .mp-workspace-alert{flex:none;display:inline-flex;align-items:center;padding:0 5px;border-radius:4px;color:var(--mp4-fail,var(--dsw-alias-state-error-primary,#ec1313));background:color-mix(in srgb,var(--mp4-fail,var(--dsw-alias-state-error-primary,#ec1313)) 10%,transparent);font-size:var(--mp4-text-xs,12px);line-height:var(--mp4-leading-xs,18px);font-weight:500;white-space:nowrap}
+.mp-workspaces .mp-side-home{width:100%}.mp-workspaces .mp-side-home-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-workspaces .mp-workspace-more>summary .mp-workspace-more-alert{margin-left:auto}.mp-workspaces .mp-workspace-more[open]>summary>.mp-workspace-more-alert{display:none}
 /* narrow: the right panel covers instead of squeezing the conversation */
 .mp4-frame .mp4-set-card{display:flex;flex-direction:column;gap:12px;padding:16px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-card);background:var(--mp4-bg-layer)}.mp4-frame .mp4-set-card>h4{margin:0;font-size:var(--mp4-text-lg);line-height:var(--mp4-leading-lg);font-weight:600;color:var(--mp4-fg)}.mp4-frame .mp4-set-card>h4+*{margin-top:2px}.mp4-frame .mp4-set-card>.mp4-setlist{border-radius:var(--mp4-radius-ctl)}.mp4-frame .mp4-set-card+.mp4-set-card{margin-top:0}
 @media (max-width:1199px){
@@ -7363,7 +7383,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK;
 		exports.createRevisionFeed = createRevisionFeed;
-		exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
+		exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.abnormalTitle = abnormalTitle; exports.abnormalMessage = abnormalMessage; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
 	}

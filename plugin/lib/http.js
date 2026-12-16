@@ -21,6 +21,7 @@ import { runtimeView } from './external-runtime.js'
 import { placeOf } from './computers.js'
 import { agentProfile } from './agent-profile.js'
 import { findMaterial, materialView } from './materials.js'
+import { activeStops, stopView } from './anomaly.js'
 
 export const STATE_PATH = '/api/mira-projects/state'
 export const ACTION_PATH = '/api/mira-projects/action'
@@ -113,6 +114,7 @@ function taskModel(driver, project, thread) {
 function card(project, thread, driver, deviceExecutions) {
   const key = workerKey(thread.id)
   const session = project.sessions.get(key)
+  const stop = activeStops(project, driver).find(item => item.key === key)
   const sessions = sessionHistory(project, key)
   const children = sessions.flatMap(s => executionChildren(driver, s.id).map(c => ({ ...c, parentId: c.parentId ?? s.id, rootSessionId: s.id })))
   const experience = taskExperience(thread, { status: driver.status(project.id, key), children, lastTurn: project.turns.get(key), devices: deviceExecutions.get(project.id + '|' + key) }, project.decisions)
@@ -154,6 +156,8 @@ function card(project, thread, driver, deviceExecutions) {
     queued: queuedItems.length,
     queuedItems: queuedItems.map(item => ({ ...item, messageId: mirroredNative(project, thread.messageIds, item.id) })),
     lastTurn: project.turns.get(key) ?? null,
+    // The latest abnormal stop of this task's Session (model call or model switch failure); null once it runs again.
+    abnormal: stopView(stop) ?? null,
     activity: project.activity.get(key) ?? null,
     toolCalls: Object.fromEntries(project.toolCalls.get(key) ?? []),
     inputs: shownInputs(thread.inputs ?? [], [thread.workspace?.cwd, project.cwd]),
@@ -394,6 +398,7 @@ function assistant(project, key, driver) {
     queued: queuedItems.length,
     queuedItems: queuedItems.map(item => ({ ...item, messageId: key === COORDINATOR ? mirroredNative(project, project.chat, item.id) : null })),
     lastTurn: project.turns.get(key) ?? null,
+    abnormal: stopView(activeStops(project, driver).find(item => item.key === key)) ?? null,
     activity: project.activity.get(key) ?? null,
   }
 }
@@ -445,6 +450,8 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
       // One pass over the log for every Session this project ever bound, instead of one scan per task.
       const histories = sessionHistories(p)
       const historyOf = key => histories.get(key) ?? []
+      const stops = activeStops(p, driver)
+      const stopByThread = new Map(stops.filter(stop => stop.threadId).map(stop => [stop.threadId, stop]))
       const navigation = p.threadOrder.map(id => p.threads.get(id)).map(t => {
         const key = workerKey(t.id), history = historyOf(key)
         return {
@@ -455,6 +462,7 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
           dshSessionId: dshSessionOf(p, key),
           nativeSessionIds: history.filter(s => s.runtime === 'dsh' && s.node === 'local').map(s => s.id),
           modelSelection: t.modelSelection ?? null, model: taskModel(driver, p, t),
+          abnormal: stopView(stopByThread.get(t.id)) ?? null,
           // How far its 怎么算完成 list has come, [done, total], for the 3/5 beside each task in the sidebar.
           checks: t.checklist?.length ? [t.checklist.filter(c => c.done).length, t.checklist.length] : undefined,
           experience: taskExperience(t, { status: driver.status(p.id, key), children: history.flatMap(s => executionChildren(driver, s.id)), lastTurn: p.turns.get(key), devices: deviceExecutions.get(p.id + '|' + key) }, p.decisions),
@@ -474,13 +482,20 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
         cards: store.openCards(p).length,
         // The workspace tree addresses conversations, independently of worker sessions.
         threads: navigation,
+        // Any stopped Session of this project (project assistant, memory assistant or an open task).
+        abnormal: stops.length ? { count: stops.length, ...stopView(stops[0]) } : null,
         busy: navigation.some(t => t.experience.execution.active) || [COORDINATOR, MIRA].some(key => driver.status(p.id, key) === 'running'),
       }
     })
   const p = projectId ? store.projects.get(projectId) : undefined
   const trash = [...store.trash.values()].sort((a, b) => b.deletedAt - a.deletedAt).map(t => ({ id: t.id, name: t.name, deletedAt: t.deletedAt, threads: t.threadOrder.length }))
+  // The personal assistant lives in the hub store, outside the list of projects. Its alert rides on the state view so
+  // the sidebar can mark 个人助理 even when a project is open.
+  const hubProject = hubStore?.projects?.get?.(HUB_ID)
+  const personalStops = hubProject ? activeStops(hubProject) : []
+  const personalAbnormal = personalStops.length ? { count: personalStops.length, ...stopView(personalStops[0]) } : null
   // `capabilities` are what THIS host can do (a file manager, say); a runtime without the feature leaves them off.
-  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false }, runnerModelMenus: driver.external?.modelMenus?.() ?? {}, ...(driver.computers ? { computers: driver.computers.view(), joins: driver.computers.joinsView(), joinCommands: driver.computers.program?.fixed('127.0.0.1:18199') ?? null, hostName: driver.computers.hostName ?? '总台' } : {}), ...capabilities }
+  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, personalAbnormal, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false }, runnerModelMenus: driver.external?.modelMenus?.() ?? {}, ...(driver.computers ? { computers: driver.computers.view(), joins: driver.computers.joinsView(), joinCommands: driver.computers.program?.fixed('127.0.0.1:18199') ?? null, hostName: driver.computers.hostName ?? '总台' } : {}), ...capabilities }
   if (p === undefined) return { ...base, project: null }
   return {
     ...base,
