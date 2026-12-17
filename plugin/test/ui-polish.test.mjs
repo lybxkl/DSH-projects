@@ -14,12 +14,17 @@ function clientCss(source) {
   return source.slice(body, end)
 }
 
-test('an earlier turn tail that carries a task reply is never faded or collapsed', () => {
-  // Every rule that hides an earlier turn tail must leave the ones holding post_message replies alone.
-  const rules = [...src.matchAll(/\[data-chat-flow-kind="turn-tail"\]:has\(~ \[data-chat-flow-kind="turn-tail"\]\)[^{]*\{([^}]*)\}/g)]
-  assert.ok(rules.length >= 2)
-  for (const m of rules) {
-    if (/opacity:0|max-height:0/.test(m[1])) assert.match(m[0], /:not\(:has\(\.mp4-turnposts\)\)/)
+test('project chat leaves native turn footers in normal flow so hovering words cannot move the messages below', () => {
+  // Regression: plugin CSS folded earlier turn footers (max-height 0, margin-top 0, opacity 0) and
+  // expanded the next footer on assistant-step hover (max-height 48px, margin-top 12px). Messages
+  // under the hovered words jumped down 44px and back up when the pointer left. Do not hide,
+  // collapse or hover-expand DSH's turn-tail in plugin CSS; let DSH keep its own geometry.
+  assert.doesNotMatch(src, /turn-tail/, 'turn footers stay in DSH native layout; no collapse, fade or hover-expanding rule may return')
+  const css = clientCss(src).replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const rule of css.matchAll(/([^{}]+:hover[^{}]*)\{([^}]*)\}/g)) {
+    if (/assistant-step|turn-tail|\[data-chat-flow/.test(rule[1])) {
+      assert.doesNotMatch(rule[2], /(?:^|;)\s*(?:max-height|height|margin(?:-[a-z]+)?|padding(?:-[a-z]+)?|display|overflow|position|top|bottom)\s*:/, 'hover must not change chat layout: ' + rule[0].slice(0, 140))
+    }
   }
 })
 

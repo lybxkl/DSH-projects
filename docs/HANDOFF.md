@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-16
+更新时间：2026-12-17
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.18`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.19`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.18`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.18`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.18
+- 最新发布：`v0.1.19`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.19`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.19
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.19 内容：修复项目会话鼠标移到文字上时下方消息上下跳动：移除把较早轮次原生尾行（用量、时间、操作按钮）折叠并在悬停时撑开的旧插件样式，恢复 DSH 原生尾行布局，悬停不再改变高度或间距（见 2.20）
 - v0.1.18 内容：任务列表「产物」与任务附件改为精简文件卡片：五类类型色片、真实图片缩略图与可读文本摘录、两行文件名与一行元信息、流式两列/三列网格、悬停/键盘聚焦浮出预览/打开所在文件夹/下载，触屏常显；超出 6/5 个改为文字链接「查看全部 N 个 →」「还有 N 个 →」，独立项目视图同样可达；项目文件页与右栏交付文件复用同套缩略图；CSV 等文本行内预览一致可用；修复大小缺失误判、源码绕过、长扩展名截断及定位返回值防御（见 2.19）
 - v0.1.17 内容：会话异常停止提醒：监听 DSH 的模型调用/切换失败与插件唤醒失败，在侧栏项目、最近任务、个人助理显示红色「异常停止」与真实错误，重启后保留，恢复或换会话后清除（见 2.18）
 - v0.1.16 内容：工作台与任务体验更新：电脑作为执行位置、更多外部执行器、项目笔记、定时唤醒、任务重开、任务分组/搜索/输出与最近文件；保留思考强度、材料随任务、交付文件定位所在文件夹、工作台 UI 重构与派单上下文附件（见 2.14）
@@ -333,6 +334,15 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 - **审计验证**：`file-cards.test.mjs` 增补异步行为测试（同项目/同版本共享一个进行中的 fetch；完成后命中缓存；同 id/revision 在不同项目间不串文本；新版本重新读取；HTTP 非 ok 或 8 秒超时 abort 都回退成空摘录且不反复重试）后 **10/10**；18 个客户端/文件/任务/包结构相关测试文件 **160 例：159 通过、1 既有跳过、0 失败**。真实渲染进程中读取 `运营` 项目的 DOM：63 张卡片均无嵌套按钮/链接，主按钮全部有含文件名的 `aria-label`，三处快捷操作名称齐全，产物网格 6 卡两列（230.75px × 2），任务附件 `还有 15 个 →` 与 `还有 3 个 →` 等计数正确，可见图片全部加载成功（滚动外图片保持 `loading=lazy` 未请求），文本色片 6 个全部 3 行截断，卡片元信息高度 18px 未换行，卡片名 40px 两行；`:focus-within` 选择器在文档失焦时仍匹配（DevTools 中 computed opacity 显示 0 是 DevTools 焦点夺走页面焦点所致，关闭调试窗口后实际截图确认操作条显示）。整段客户端 CSS 花括号平衡为 0。
 - **此前未覆盖项的补测（2026-12-16 晚）**：①**深色**：在真实 DSH 渲染进程、运营项目上临时启用 DSH 自身深色主题属性，读取真实深色令牌（layer-1 `#232324`、label-primary `#f9fafb`、label-tertiary `#adb2b8`、business `#7aaaff` 等）并截图目检；实测卡片背景 `rgb(35,35,36)`、边框 `rgba(255,255,255,.12)`；文件名对比度 15.03:1、元信息 7.36:1，44px 色片文档/表格/演示/媒体/其他 8.09 / 7.96 / 8.21 / 8.42 / 8.39:1，12px 摘录 12.34:1；随后恢复浅色并确认背景回白。②**触屏**：无头 Chromium 加载由当前完整 CSS 与相同卡片 DOM、真实图标组成的夹具，以 CDP `Emulation.setTouchEmulationEnabled` 使 `hover:none`、`pointer:coarse` 真实成立（`setEmulatedMedia` 的 hover/pointer 在这版 Chromium 不生效）；等待 120ms 过渡后实测操作条 `static / opacity 1 / pointer-events auto / gap 8px / flex-end / 透明无阴影`，三按钮 32×32px，操作条 y=140 紧接主按钮底 y=140、位于卡内、互不重叠、无溢出，产物仍两列，卡片高 123px（原 83px）。③**独立项目页**：真实数据没有外部 runner 会话，所以在真实页面内存中只包装 `window.fetch`，给一个此前未加载、含 34 份文件的金融项目的单条任务注入 `runtime.provider='claude'` 并由项目任务路由进入 `.mp4-frame` 独立项目视图；点页内「任务」标签后确认 6 张产物卡与「查看全部 34 个 →」；用 CUA 真实点击该按钮中心，DOM 显示「共享文件」标签激活（`mp4-panel-tab-on`）、筛选框「筛选文件」、「文件 34」分组与 34 个交付行。之后恢复原生 fetch、history.back()、location.reload() 清空注入与缓存，主窗口回到当前对话；全程没有写接口调用，数据未变。仍无实体触屏设备，触屏结论来自 Chromium 触摸模拟。详见设计文档「覆盖补测」。
 
+### 2.20 项目会话悬停文字不再上下跳动（2026-12-17，v0.1.19）
+
+- **现象**：项目会话（DSH 原生消息流 + 插件唤醒提示和右栏）里，鼠标移到较早回复的文字上，其下方内容会突然下移，离开文字后又弹回；消息越长、轮次越多越明显。
+- **根因在插件的全局 CSS，不在 DSH 原生消息流或数据层**：2026-12-10 的 `b91fd984` 为让项目会话更紧凑，在 `plugin/lib/client.js` 增加四条规则：把早先轮次的 `[data-chat-flow-kind="turn-tail"]`（用量、时间与操作按钮的原生尾行）设为 `opacity:0`、`max-height:0`、`margin-top:0!important`、`overflow:hidden` 并给三项属性加 150ms 过渡；当鼠标悬停 `assistant-step` 或 `turn-tail:hover/:focus-within` 时，又把该尾行改成 `max-height:48px;margin-top:12px!important`。它被 `.mp4-trig` 或 `.mp4-turnposts` 限定在项目会话中，其中 `:has(+ turn-tail)` 只隐藏后面还有其它尾行的旧轮次，最后一条仍显示，所以进入项目会话才复现。
+- **位移解码**：尾行实际内容高 32px，展开后外边距多了 12px，总高因此从 0 变 44px。在真实 `运营` 项目会话点「加载更早」后，给一个可见、后续还有消息的 `assistant-step`（top 319、高 24px）重放这套 hover 的最终声明：其后 `turn-tail` 从 top 343、高 0 变为 top 355、高 32px，`margin-top` 12px；下方下一条可见回复从 top 594 变为 638，正好下移 44px；整个消息流高 3239→3283、滚动容器 `scrollHeight` 3401→3445（`scrollTop` 2665 不变），撤销后全部原值恢复。也就是说视觉上是「文字一碰，下面整片被推开／离开又回弹」，并非鼠标抖动或滚动位置自己变化。
+- **修复**：删除这四条插件规则（包括旧尾行的透明度淡出与过渡），保留紧随其后的 `.mp4-row-progress` 等其它样式不动。没有任何替代折叠或 JS 状态；旧尾行交还 DSH 原生布局，每轮可见回复下方稳定显示原生尾行，原生自己在 hover 时只通过 `[data-actions-reveal="hover"]:hover ... {opacity:1}` 显隐操作按钮，不改高或外边距。未改 DSH 源码、未改服务端或数据流。
+- **回归**：`plugin/test/ui-polish.test.mjs` 原先只检查「带 `.mp4-turnposts` 的尾行不被淡出/折叠」；现改为防回流回归：`plugin/lib/client.js` 不得再包含 `turn-tail`，且插件主样式表中任何以 `assistant-step`、`turn-tail`、`[data-chat-flow` 为目标的 `:hover` 规则只要声明 `max-height/height/margin*/padding*/display/overflow/position/top/bottom` 就失败，附注释记录此次 44px 位移的原因。
+- **验证**：`plugin/test/ui-polish.test.mjs` **4/4** 通过；`turn-posts`、`wake-view`、`file-cards`、`project-panel`、`client-navigation`、`task-banner`、`parity`、`package-root` 连同 `ui-polish` 共 **66 例：65 通过、1 既有跳过、0 失败**；`node --check`、`git diff --check` 通过。真实 DSH 桌面进程热更新后读取样式表，含 `turn-tail` 的规则只剩 DSH 原生的 `.V4vHZW_flowItem[data-chat-flow-kind="turn-tail"] + .V4vHZW_running{display:none}`；全簿匹配 `assistant-step/turn-tail/data-chat-flow` 的 `:hover` 规则只剩 DSH 原生的 `opacity:1`。此时 `运营` 会话中 10 条可见回复对应 10 条可见尾行，可见尾行计算样式为 `display:block; max-height:none; margin-top:12px; opacity:1; height:32px`。该机系统指针注入的授权等待超时，未真正移动系统鼠标；位移结论来自原规则声明的实机重放，修复结论来自热更新后实机样式表与计算样式核对。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -419,6 +429,8 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+
+- 2026-12-17（项目会话悬停文字上下跳动修复，随 v0.1.19 发布）：在真实 DSH `运营` 项目会话展开较早消息后重放旧 hover 最终声明，确认鼠标所在回复后面的旧尾行从高 0 展开为高 32px + 上边距 12px，下方回复下移 44px、消息流与滚动内容高各 +44px，撤销后恢复。删除四条折叠/展开 CSS 后：`ui-polish` **4/4**；消息流、卡片、导航、包结构等 9 个相关测试文件 **66 例：65 通过、1 既有跳过、0 失败**；`node --check`、`git diff --check` 通过。热更新后的实际页面样式表只余 DSH 原生 opacity-only 的 hover 规则，10 条可见回复各带 1 条可见原生尾行（计算样式无 max-height/opacity 折叠、高 32px、margin-top 12px）。系统输入授权超时，悬停位移用浏览器内临时重放原规则最终声明验证，修复后未再做真实系统指针注入。
 
 - 2026-12-16（产物重设计 · 未覆盖项补测）：真实 DSH 深色令牌下截图与计算对比度（文件名 15.03:1、元信息 7.36:1、五类色片 7.96–8.42:1、12px 摘录 12.34:1）；Chromium CDP 触摸模拟下 `hover:none`/`pointer:coarse` 成立，操作条常显、三按钮 32×32、间距 8px、不重叠不溢出（卡片 83→123px）；真实页面运行时注入外部运行时标记进入独立项目视图，CUA 点击「查看全部 34 个 →」成功切到页内「共享文件」并列出 34 行。测试后已恢复主题、fetch 与路由并 reload，无持久化改动。
 - 2026-12-16（产物与任务附件重设计 · 全面审计后，随 v0.1.18 发布）：修复 `size` 缺失被当成 0、`.ts` 等 `text/plain` 源码漏进摘录、长扩展名截断、`revealFile` 空返回值显示英文 TypeError、独立项目视图缺少「查看全部」入口；新增异步行为测试覆盖共享读取/缓存/跨项目与跨版本隔离/HTTP 失败/8 秒超时 abort。`file-cards` **10/10**；18 个客户端/文件/任务/包结构测试文件 **160 例：159 通过、1 既有跳过、0 失败**；真实渲染进程 DOM 核对 63 张卡片的标签、无障碍名称、可见图片加载、文本三行截断、单行元信息与两列网格均正常，CSS 花括号平衡；`node --check`、`git diff --check` 通过。详见设计文档「审计复核补充」。
