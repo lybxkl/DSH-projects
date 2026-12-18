@@ -22,12 +22,37 @@ import { ThreadWorkspaces } from './worktrees.js'
 import { RETURN_NOTICE } from './external-runtime.js'
 import { defaultFolder, folderName } from './folders.js'
 import { cutNotice, placeOf } from './computers.js'
-import { recordStop } from './anomaly.js'
+import { normalizeStopError, recordStop } from './anomaly.js'
+import { WorkspaceLeases, isReadOnlyEnvelope } from './workspace-lease.js'
 
 const DEBOUNCE_MS = 250
 /** A change of executor goes out after a moment, so the model or computer picked right after it counts from the first round. */
 const HANDOFF_MS = 5_000
 const MAX_ROUNDS = 6
+const RETRY_NOTE = '上次执行没有完整确认。先查任务记录和现有文件，已完成的不要重做；发送、发布、付款等操作结果不明确时先请用户核实，不能直接重试。'
+
+// A stale preparation never reached the executor; take a fresh snapshot rather than reporting a failed task.
+const staleWake = () => Object.assign(new Error('任务或未读内容已变更'), { stale: true })
+/** A wake is built from event snapshots. A withdrawn or edited event must never ride an already-prepared prompt. */
+function eventSnapshot(unread) {
+  return unread.map(ref => ({ ref, seq: ref.seq, type: ref.type, text: ref.text, typed: ref.typed, editedAt: ref.editedAt, removed: ref.removed === true,
+    media: JSON.stringify(ref.media ?? []), attachments: JSON.stringify(ref.attachments ?? []), materials: JSON.stringify(ref.materials ?? []),
+    to: JSON.stringify(ref.to ?? []), digest: ref.digest === true }))
+}
+function snapshotChanged(snapshot, onlyRemoved = false) {
+  return snapshot.some(item => {
+    const ref = item.ref
+    if (!ref || ref.removed === true || item.removed) return true
+    if (onlyRemoved) return false
+    return ref.text !== item.text || ref.typed !== item.typed || ref.editedAt !== item.editedAt
+      || JSON.stringify(ref.media ?? []) !== item.media || JSON.stringify(ref.attachments ?? []) !== item.attachments
+      || JSON.stringify(ref.materials ?? []) !== item.materials || JSON.stringify(ref.to ?? []) !== item.to || (ref.digest === true) !== item.digest
+  })
+}
+function sameMaterial(a, b) {
+  if (!a || !b) return false
+  return ['id', 'kind', 'source', 'attachmentId', 'fileId', 'revision', 'mime', 'bytes'].every(key => a[key] === b[key])
+}
 const CHILDREN_TTL_MS = 8_000
 /** What happens inside tasks reaches the project assistant once things go quiet, and at the latest after this long. */
 const DIGEST_QUIET_MS = 10 * 60_000
@@ -80,6 +105,8 @@ export class Driver {
     this.catalog = undefined
     /** "project|session" → the model this plugin last wrote on that Session */
     this.applied = new Map()
+    this.modelErrors = new WeakMap()
+    this.selecting = new Set()
     /**
      * session id → the user message that started its current turn. `cite_message_ids: ['latest']` resolves here, so a
      * task can only ever carry words the model already had, never one that queued up after the turn began.
@@ -95,6 +122,8 @@ export class Driver {
     this.digests = new Map()
     this.digestQuietMs = text.digestQuietMs ?? DIGEST_QUIET_MS
     this.digestMaxMs = text.digestMaxMs ?? DIGEST_MAX_MS
+    /** Shared-directory write leases: write-capable tasks on the same project folder take turns. */
+    this.workspaceLeases = new WorkspaceLeases({ folder: project => project.cwd ?? defaultFolder(this.store, project) })
   }
 
   setController(controller) {
@@ -167,6 +196,15 @@ export class Driver {
       const turn = agent === undefined ? undefined : this.turns.get(agent.id)
       return Math.max(cursor, turn?.readThrough ?? 0)
     } catch { return 0 }
+  }
+
+  /** The last project event this driver turn may claim: never a message sent after handoff/takeover. */
+  inboxLimit(project, key, turn) {
+    if (!turn) return Infinity
+    if (turn.projectId !== undefined && turn.projectId !== project?.id) return 0
+    if (turn.key !== undefined && turn.key !== key) return 0
+    if (!Number.isSafeInteger(turn.dispatchThrough)) return Infinity
+    return Math.max(turn.dispatchThrough, turn.steerThrough ?? 0)
   }
 
   /** The owner's own messages waiting for their next turn in a task's DSH session. */
@@ -277,15 +315,80 @@ export class Driver {
     return { ok: true, count }
   }
 
-  /** Re-announce unread inbox items after a Host restart (at-least-once). */
+  /** Whether the backed DSH session still holds a driver wake that has not been consumed. */
+  hasPendingNativeWake(project, key) {
+    if ((this.external?.provider?.(project, key) ?? 'dsh') !== 'dsh') return false
+    const binding = project.sessions?.get(key)
+    if (!binding || (binding.runtime ?? 'dsh') !== 'dsh') return false
+    const agent = this.ctx.agents?.get?.(binding.sessionId)
+    return [...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])]
+      .some(message => message?.source?.kind === 'mira-projects')
+  }
+
+  /** Consume the external wake signals included in a dispatched snapshot, without losing later arrivals. */
+  consumeSignal(slot) {
+    slot.consumedSignals = slot.signals ?? 0
+    slot.again = false
+  }
+
+  /** Replay only pending work. A dispatched checkpoint is not proof the work did not run. */
   recover() {
     for (const project of this.store.projects.values()) {
       const keys = new Set()
       for (const event of project.events) for (const key of event.to ?? []) keys.add(key)
       for (const key of keys) {
-        if (this.store.unread(project, key).length > 0) this.schedule(project.id, key, 'recover')
+        const unread = this.store.unread(project, key)
+        if (!unread.length) continue
+        const last = project.events.findLast(e => e.key === key && ['turn.dispatched', 'turn.failed', 'turn.cut', 'turn.ended'].includes(e.type))
+        if (last?.type === 'turn.dispatched' && unread.some(e => e.seq <= last.through)) {
+          this.store.append(project.id, { type: 'turn.failed', key, through: last.through, uncertain: true, error: '上次派发后会话中断，结果未确认。请先核对已有操作，再手动重试；不会自动重做。' })
+          continue
+        }
+        if (last?.type === 'turn.failed' || (last?.type === 'turn.ended' && last.failed === true)) continue
+        if (last?.type === 'turn.ended' && Number.isSafeInteger(last.through) && last.through >= unread.at(-1).seq) continue
+        this.schedule(project.id, key, last?.type === 'turn.cut' ? 'computer' : 'recover')
       }
     }
+  }
+
+  retryError(projectId, threadId) {
+    const project = this.store.projects.get(projectId), thread = project?.threads.get(threadId)
+    if (!thread) return '没有这个任务'
+    if (this.stopped) return '会话服务已停止'
+    if (thread.resolved || thread.state === 'done') return '任务已结束或已归档'
+    if (thread.heldAt) return '你正在接手任务，请先交还'
+    const key = workerKey(threadId)
+    if (this.status(projectId, key) !== 'idle') return '任务已在执行或排队，请勿重复重试'
+    if (this.computers?.waiting(project, key)) return '任务正在等待电脑恢复'
+    if (this.hasPendingNativeWake(project, key)) return '会话里还有上一次未处理的唤醒，请先确认或等待它执行'
+    if (!this.store.unread(project, key).length) return '没有待重试的未读消息'
+    return null
+  }
+
+  canRetryTask(projectId, threadId) {
+    return this.retryError(projectId, threadId) === null
+  }
+
+  /** Explicit retry re-arms delivery; it never rewinds the cursor or copies a user message. */
+  retryTask(projectId, threadId) {
+    const error = this.retryError(projectId, threadId)
+    if (error) throw new Error(error)
+    const key = workerKey(threadId), slot = this.slots.get(`${projectId}|${key}`)
+    if (slot) {
+      clearTimeout(slot.timer)
+      slot.timer = null
+      slot.halted = false
+      slot.inflight = false
+      slot.wokenThrough = 0
+      slot.lost = 0
+      slot.waitingWorkspace = false
+      slot.interrupted = false
+      slot.undo = undefined
+      slot.consumedSignals = slot.signals ?? 0
+      slot.again = false
+    }
+    this.schedule(projectId, key, 'retry')
+    return { ok: true, queued: true }
   }
 
   schedule(projectId, key, reason) {
@@ -293,30 +396,36 @@ export class Driver {
     const id = `${projectId}|${key}`
     let slot = this.slots.get(id)
     if (slot === undefined) {
-      slot = { timer: null, running: false, again: false, reason, wokenThrough: 0, interrupted: false }
+      slot = { timer: null, running: false, again: false, reason, wokenThrough: 0, interrupted: false, signals: 0, consumedSignals: 0,
+        needsBackground: ['recover', 'spawn', 'computer'].includes(reason) }
       this.slots.set(id, slot)
     }
-    slot.reason = reason
-    slot.settleUntil = reason === 'handoff' ? Date.now() + this.handoffMs : 0
+    if (slot.halted) return
+    // A debounce window can absorb a later relay/message over spawn/recover; the first round still owes background.
+    if (['recover', 'spawn', 'computer'].includes(reason)) slot.needsBackground = true
+    if (reason === 'handoff') slot.settleUntil = Date.now() + this.handoffMs
+    slot.reason = slot.settleUntil > Date.now() ? 'handoff' : reason
     if (slot.running) {
       slot.again = true
+      slot.signals = (slot.signals ?? 0) + 1
       return
     }
+    slot.again = false
     clearTimeout(slot.timer)
-    // A wake scheduled from inside another Agent's tool call must not inherit that Agent as its initiator.
+    // A wake scheduled from inside another tool call must not inherit that Agent as its initiator.
     slot.timer = this.ctx.agents.withoutInitiator(() => setTimeout(() => {
       slot.timer = null
       this.ctx.agents.withoutInitiator(() => this.run(projectId, key, slot)).catch((error) => {
         this.ctx.logger.warn(`mira-projects: wake for ${key} failed`, error)
       })
-    }, reason === 'handoff' ? this.handoffMs : DEBOUNCE_MS))
+    }, Math.max(DEBOUNCE_MS, (slot.settleUntil ?? 0) - Date.now())))
     this.store.touch()
   }
 
   /** The owner is still choosing (a model, a computer) for a switch that has not gone out: wait a moment longer. */
   settle(projectId, key) {
     const slot = this.slots.get(`${projectId}|${key}`)
-    if (slot && slot.timer !== null && !slot.running && slot.settleUntil > Date.now()) this.schedule(projectId, key, 'handoff')
+    if (slot && slot.settleUntil > Date.now()) this.schedule(projectId, key, 'handoff')
   }
 
   /** A computer can take work again: whatever waited for it is looked at. */
@@ -427,6 +536,8 @@ export class Driver {
    * requests kept going to the configured one. The reasoning level picked with it is kept too. Returns whether it was recorded.
    */
   adoptSessionPick(sessionId, pick) {
+    // A synchronous model/selection emitted by our own write is not a new task-level override.
+    if (this.selecting.has(sessionId)) return false
     if (!pick || typeof pick.provider !== 'string' || typeof pick.model !== 'string' || !pick.provider || !pick.model) return false
     const binding = this.store.bySession(sessionId)
     const project = binding === undefined ? undefined : this.store.get(binding.projectId)
@@ -537,8 +648,15 @@ export class Driver {
    * task's own pick) takes the conversation back to the configured model.
    */
   applyConfiguredModel(agent) {
+    this.modelErrors.delete(agent)
+    try { this.applyTaskSandbox(agent) } catch (error) {
+      // Do not throw through DSH's pre-step/creation hooks: latch the visible failure so the driver marks the turn
+      // failed (or the next wake refuses to dispatch), and an explicit retry after fixing permissions can clear it.
+      this.modelErrors.set(agent, error instanceof Error ? error : new Error(String(error)))
+      return null
+    }
     if (typeof agent?.model?.select !== 'function' || typeof agent.id !== 'string') return null
-    const binding = this.store.bySession(agent.id)
+    const binding = this.store.bySession?.(agent.id)
     if (binding === undefined) return null
     const project = this.store.projects.get(binding.projectId)
     if (project === undefined) return null
@@ -569,30 +687,120 @@ export class Driver {
     // For an old selection that never named an effort, the route is the whole instruction: records written before this
     // version may also carry the effort inherited at the time, and those must not look like a new instruction.
     const recorded = hasEffort ? sameIntent(written, intent) : Boolean(written && written.provider === configured.provider && written.model === configured.model)
-    if (recorded) {
-      // No current selection to compare with (a resumed Session whose projection has not loaded yet): record the
-      // configured one so its first step does not fall back to DSH's default.
-      if (running === undefined) {
-        try { agent.model.select(wanted) } catch (error) {
-          this.ctx.logger?.warn?.('mira-projects: recording the configured model on the Session failed', error)
-          recordStop(this.store, project, binding.key, agent.id, error, { source: 'model-switch' }, this.ctx.logger)
-          return null
-        }
-        return wanted
-      }
-      if (sameSelection(running, wanted)) return wanted
-      // The conversation runs a model or effort the owner picked in it; every later turn leaves that alone.
-      return null
+    if (recorded && running !== undefined) {
+      // A later manual selection belongs to the owner. A resumed, not-yet-loaded projection still needs a write.
+      return sameSelection(running, wanted) ? wanted : null
     }
+    this.selecting.add(agent.id)
     try {
       agent.model.select(wanted)
     } catch (error) {
       this.ctx.logger?.warn?.('mira-projects: recording the configured model on the Session failed', error)
+      const failure = new Error(`模型切换失败：${normalizeStopError(error).message}`)
+      this.modelErrors.set(agent, failure)
+      const turn = this.turns.get(agent.id)
+      if (turn) turn.failure ??= failure
       recordStop(this.store, project, binding.key, agent.id, error, { source: 'model-switch' }, this.ctx.logger)
       return null
-    }
-    this.rememberApplied(project, agent.id, binding.key, intent)
+    } finally { this.selecting.delete(agent.id) }
+    if (!recorded) this.rememberApplied(project, agent.id, binding.key, intent)
     return wanted
+  }
+
+  modelFailure(agent) {
+    return this.modelErrors.get(agent)
+  }
+
+  /** whenIdle also resolves on failures and can span several turns. A later success must not hide an earlier error. */
+  observeEnd(session, event) {
+    if (event?.type !== 'turn/end') return false
+    const turn = this.turns.get(session?.id)
+    if (!turn) return false
+    const reason = event.data?.reason
+    if (reason?.kind !== 'completed') {
+      turn.failure ??= new Error(reason?.kind === 'error' ? normalizeStopError(reason.error).message : `DSH 执行未完成：${reason?.kind ?? '未知原因'}`)
+    }
+    return true
+  }
+
+  /**
+   * Keep each task Session's DSH permission in step with the task's workspace permission. Native tool guards are
+   * advisory to PTC run_code; DSH's session sandbox is what confines its process, so read-only tasks pin the
+   * read-only permission preset before every step and remember the owner's prior named preset to restore on allow.
+   */
+  applyTaskSandbox(agent) {
+    if (typeof agent?.id !== 'string') return null
+    const binding = this.store.bySession?.(agent.id)
+    if (!binding || !binding.key?.startsWith('w:')) return null
+    const project = this.store.projects?.get(binding.projectId) ?? this.store.get?.(binding.projectId)
+    const thread = project?.threads?.get(binding.key.slice(2))
+    if (!project || !thread) return null
+    const readOnly = isReadOnlyEnvelope(thread.envelope)
+    let presets
+    try { presets = this.ctx.get?.('permissionPresets') } catch { presets = undefined }
+    const session = agent.session
+    if (typeof presets?.set !== 'function' || typeof presets?.current !== 'function') {
+      if (!readOnly) return null
+      // Hosts without the permission-preset service cannot confine run_code. Only positively identified native
+      // presets may rely on the per-tool guard; PTC and unknown presets are refused instead of silently running open.
+      let preset
+      try { preset = this.ctx.get?.('agentPresets')?.presetForSession?.(session) ?? session?.agentPreset } catch { preset = undefined }
+      if (['standard', 'minimal', 'chat'].includes(preset)) return null
+      throw new Error('当前 DSH 不支持或无法确认只读沙箱，无法安全运行只读任务；请升级 DSH 或在任务里允许修改工作区')
+    }
+    let current
+    try { current = presets.current(session) } catch (error) {
+      if (readOnly) throw new Error(`无法读取任务会话的权限预设：${String(error?.message ?? error)}`)
+      return null
+    }
+    let pin = thread.sandboxPin && thread.sandboxPin.sessionId === agent.id ? thread.sandboxPin : null
+    if (thread.sandboxPin && !pin) {
+      try { this.store.append(project.id, { type: 'thread.sandbox', threadId: thread.id, key: binding.key, sessionId: thread.sandboxPin.sessionId, pinned: false }) } catch { /* old stale pin */ }
+    }
+    const names = Array.isArray(presets.names) ? presets.names : []
+    const usable = name => typeof name === 'string' && name !== '' && name !== 'read-only' && (names.length === 0 || names.includes(name))
+    // The owner's explicit allow means write inside the workspace, not an unapproved escalation to a host-wide mode.
+    const fallbackWritable = () => names.includes('workspace-write') ? 'workspace-write' : usable(presets.defaultPreset) ? presets.defaultPreset : names.includes('danger-full-access') ? 'danger-full-access' : null
+    const savePin = (pinned, restore) => this.store.append(project.id, { type: 'thread.sandbox', threadId: thread.id, key: binding.key, sessionId: agent.id, pinned, ...(pinned ? { restore: restore ?? null } : {}) })
+    if (readOnly) {
+      if (current !== 'read-only') {
+        if (names.length > 0 && !names.includes('read-only')) throw new Error('当前 DSH 没有配置 read-only 权限预设，无法运行只读任务；请在设置中恢复该预设或在任务里允许修改工作区')
+        const restore = usable(current) ? current : usable(pin?.restore) ? pin.restore : fallbackWritable()
+        const wrotePin = !pin || pin.restore !== restore
+        // Persist the owner's original permission before changing the Session. A crash between the two writes then
+        // leaves a recoverable pin; if the pin cannot be saved we do not switch and latch a visible failure instead.
+        if (wrotePin) {
+          try { savePin(true, restore) } catch (error) { throw new Error(`无法记录任务原来的权限预设，未切换为只读模式：${String(error?.message ?? error)}`) }
+        }
+        try { presets.set(session, 'read-only') } catch (error) {
+          if (wrotePin) try { savePin(false) } catch (clearError) { this.ctx.logger?.warn?.('mira-projects: clearing the unsaved task permission pin failed', clearError) }
+          throw new Error(`只读任务无法进入只读沙箱：${String(error?.message ?? error)}`)
+        }
+        return 'read-only'
+      }
+      if (!pin) {
+        // Unknown prior preset (for example a newly started Session already on read-only): record the safe writable
+        // fallback as the pin. Without a durable pin an allow-write step would have nothing it could restore from.
+        try { savePin(true, fallbackWritable()) } catch (error) { throw new Error(`无法记录任务原来的权限预设，无法运行只读任务：${String(error?.message ?? error)}`) }
+      }
+      return 'read-only'
+    }
+    if (pin) {
+      const target = usable(pin.restore) && pin.restore !== 'read-only' ? pin.restore : fallbackWritable()
+      if (target === null) throw new Error('当前 DSH 没有可用的可写权限预设；无法把任务切回允许修改工作区')
+      try { if (current !== target) presets.set(session, target) } catch (error) { throw new Error(`任务切回可写权限失败：${String(error?.message ?? error)}`) }
+      try { savePin(false) } catch (error) { this.ctx.logger?.warn?.('mira-projects: clearing the task permission pin failed', error) }
+      return target
+    }
+    // Legacy or externally pinned Sessions may still be read-only after a crash that lost the pin. Never report a
+    // writable task as ready while leaving its Session confined; restore the least-privileged writable preset.
+    if (current === 'read-only') {
+      const target = fallbackWritable()
+      if (target === null) throw new Error('当前 DSH 没有可用的可写权限预设；无法把任务切回允许修改工作区')
+      try { presets.set(session, target) } catch (error) { throw new Error(`任务切回可写权限失败：${String(error?.message ?? error)}`) }
+      return target
+    }
+    return current
   }
 
   /** What this plugin last recorded on a Session, from the project log so it also survives a restart. */
@@ -814,8 +1022,8 @@ export class Driver {
       if (!agent?.session) return false
       const routed = agent.session.requestHeader?.()?.config
       const current = this.currentModel(agent)
-      const provider = routed?.provider ?? agent?.options?.provider ?? current?.provider
-      const model = routed?.model ?? agent?.options?.model ?? current?.model
+      const provider = current?.provider ?? routed?.provider ?? agent?.options?.provider
+      const model = current?.model ?? routed?.model ?? agent?.options?.model
       if (!provider || !model) return false
       const llm = this.ctx.get('llm')
       if (!llm) return false
@@ -835,6 +1043,13 @@ export class Driver {
     const materials = this.materials
     if (!materials || typeof materials.image !== 'function' || !thread) return []
     const events = Array.isArray(unread) ? unread : []
+    const snapshot = eventSnapshot(events)
+    const currentThread = () => {
+      const projectNow = this.store.projects?.get(project.id)
+      if (projectNow?.threads && projectNow.threads.get(thread.id) !== thread) throw staleWake()
+      if (snapshotChanged(snapshot, true)) throw staleWake()
+      return thread
+    }
     const carried = []
     for (const event of events) {
       for (const item of [
@@ -852,20 +1067,99 @@ export class Driver {
       if (typeof item.id === 'string') wanted.add(item.id)
     }
     const candidates = (Array.isArray(thread.materials) ? thread.materials : [])
-      .filter(item => item && item.kind === 'image' && (item.source === 'shared' || (typeof item.attachmentId === 'string' && item.attachmentId !== '')) && (wanted.size === 0 || wanted.has(item.id)))
+      .filter(item => item && item.kind === 'image' && (item.source === 'shared' || (typeof item.attachmentId === 'string' && item.attachmentId !== '')) && wanted.has(item.id))
       .slice(0, 4)
     // Do not call the model catalog when there is no picture to send; a text-only task must keep its ordinary wake.
-    if (candidates.length === 0 || !(await this.imageCapable(agent))) return []
+    if (candidates.length === 0) return []
+    const capable = await this.imageCapable(agent)
+    if (!capable) return []
+    currentThread()
     const blocks = []
     for (const material of candidates) {
+      let attachment
       try {
-        const attachment = await materials.image(project.id, material)
-        if (attachment) blocks.push({ type: 'image', attachment })
+        attachment = await materials.image(project.id, material)
       } catch (error) {
         this.ctx.logger?.warn?.('mira-projects: sending a task picture with its wake failed', error)
+        currentThread()
+        continue
       }
+      currentThread()
+      // A withdrawal during the read removes it from the material ledger; a replacement is a different snapshot.
+      const live = (thread.materials ?? []).find(item => item?.id === material.id)
+      if (!sameMaterial(material, live)) throw staleWake()
+      if (attachment) blocks.push({ type: 'image', attachment })
     }
     return blocks
+  }
+
+  /** The snapshot is still the same unread work: no edits, withdrawals, or acknowledgement since it was built. */
+  verifyWake(projectId, key, snapshot) {
+    const project = this.store.projects?.get(projectId)
+    if (!project || snapshotChanged(snapshot)) throw staleWake()
+    const present = new Set(this.store.unread(project, key).map(event => event.seq))
+    if (snapshot.some(item => !present.has(item.seq))) throw staleWake()
+    return project
+  }
+
+  /** stop: wait for the owner/computer; switch: a newer route must start this round instead. */
+  nativeRoute(projectId, key, agent) {
+    if (this.stopped) return 'stop'
+    const project = this.store.projects?.get?.(projectId) ?? this.store.get?.(projectId)
+    if (!project) return 'stop'
+    if (key.startsWith('w:') && project.threads) {
+      const thread = project.threads.get(key.slice(2))
+      if (!thread || thread.heldAt) return 'stop'
+    }
+    if (this.computers?.waiting(project, key)) return 'stop'
+    if ((this.external?.provider?.(project, key) ?? 'dsh') !== 'dsh') return 'switch'
+    const binding = project.sessions?.get(key)
+    if (!agent || (binding && (binding.sessionId !== agent.id || (binding.runtime ?? 'dsh') !== 'dsh'))) return 'switch'
+    return null
+  }
+
+  /** Synchronous guard immediately before an external executor receives any work. */
+  externalRoute(projectId, key, provider, snapshot, turn) {
+    const project = this.verifyWake(projectId, key, snapshot)
+    if (key.startsWith('w:') && project.threads?.get(key.slice(2))?.heldAt) throw staleWake()
+    if (this.computers?.waiting(project, key)) throw staleWake()
+    if ((this.external?.provider?.(project, key) ?? 'dsh') !== provider) throw staleWake()
+    const binding = project.sessions?.get(key)
+    if (!binding || (binding.runtime ?? 'dsh') !== provider) throw staleWake()
+    if (!turn || typeof turn !== 'object') throw staleWake()
+    if ((turn.projectId !== undefined && turn.projectId !== projectId) || (turn.key !== undefined && turn.key !== key)) throw staleWake()
+    return binding
+  }
+
+  /** Durable before the executor is called: a crash afterwards is ambiguous, never silently replayed. */
+  checkpoint(projectId, key, through, runtime, sessionId, slot, before) {
+    this.store.append(projectId, { type: 'turn.dispatched', key, through, runtime, sessionId })
+    slot.wokenThrough = through
+    slot.lastThrough = through
+    slot.inflight = true
+    slot.undo = () => { slot.wokenThrough = before;slot.inflight = false }
+    this.consumeSignal(slot)
+  }
+
+  failTurn(projectId, key, slot, sessionId, turn, error) {
+    const message = String(error?.message ?? error ?? '未知错误')
+    this.store.append(projectId, { type: 'turn.ended', key, sessionId, silent: !turn.platform, nudged: false, failed: true, error: message, through: turn.dispatchThrough })
+    slot.halted = true
+    slot.again = false
+    slot.inflight = false
+    slot.undo = undefined
+    slot.consumedSignals = slot.signals ?? 0
+  }
+
+  /** Schedule tasks waiting for a writer on any shared directory; a released directory may be shared across projects. */
+  wakeWorkspaceWaiters() {
+    for (const [id, waiting] of this.slots) {
+      if (!waiting.waitingWorkspace || waiting.halted || waiting.running || this.stopped) continue
+      const cut = id.indexOf('|')
+      if (cut < 1) continue
+      waiting.waitingWorkspace = false
+      this.schedule(id.slice(0, cut), id.slice(cut + 1), waiting.reason ?? 'workspace')
+    }
   }
 
   async run(projectId, key, slot) {
@@ -873,20 +1167,33 @@ export class Driver {
     this.store.touch()
     try {
       for (let round = 0; round < MAX_ROUNDS && !this.stopped; round++) {
-        slot.again = false
         const project = this.store.get(projectId)
-        // v4 harness: the owner is driving this task. Nothing is dispatched to an executor, and what arrives stays
-        // unread, until the owner hands it back (which wakes this key again).
-        if (key.startsWith('w:') && project.threads?.get(key.slice(2))?.heldAt) break
-        // It runs on one of the owner's computers, and that one cannot take work now: what arrives stays unread until it can.
-        if (this.computers?.waiting(project, key)) break
+        // Owner takeover and an unreachable computer wait for an explicit release/return, never a polling loop.
+        if ((key.startsWith('w:') && project.threads?.get(key.slice(2))?.heldAt) || this.computers?.waiting(project, key)) {
+          this.consumeSignal(slot)
+          break
+        }
         let unread = this.store.unread(project, key)
         let newest = unread.at(-1)?.seq ?? 0
-        if (unread.length === 0 || newest <= slot.wokenThrough) break
+        if (unread.length === 0 || newest <= slot.wokenThrough) { this.consumeSignal(slot);break }
+        // Two write-capable tasks sharing one folder cannot safely edit concurrently (native editors and shells bypass
+        // the plugin file tools). Keep this task's unread work and run it as soon as the current writer finishes.
+        if (key.startsWith('w:')) {
+          // The owner can move a running task to another computer or shared folder. Re-evaluate the place every round
+          // so the lease covers where this round actually writes, not wherever the run first started.
+          const lease = this.workspaceLeases.acquire(project, key, placeOf(project, key))
+          if (!lease.ok) {
+            slot.waitingWorkspace = true
+            if (lease.released !== undefined) this.wakeWorkspaceWaiters()
+            this.consumeSignal(slot);break
+          }
+          slot.waitingWorkspace = false
+          if (lease.movedFrom !== undefined) this.wakeWorkspaceWaiters()
+        }
         const before = slot.wokenThrough
+        const wakeReason = slot.needsBackground && !['recover', 'spawn', 'computer'].includes(slot.reason) ? 'recover' : slot.reason
         if (this.external?.handles(project, key)) {
-          // The task's DSH session may still be finishing a turn from before the switch (or one the owner typed into
-          // it). Two executors never work on one task at once: wait, then look at everything again.
+          // A native turn from before the switch gets to settle first; two executors never work on one task at once.
           const bound = project.sessions.get(key)
           const native = bound !== undefined && (bound.runtime ?? 'dsh') === 'dsh' ? this.ctx.agents.get(bound.sessionId) : undefined
           if (native?.status === 'running') {
@@ -894,111 +1201,195 @@ export class Driver {
             if (this.stopped) break
             continue
           }
-          slot.wokenThrough = newest
-          slot.undo = () => { slot.wokenThrough = before }
+          const provider = this.external.provider?.(project, key) ?? bound?.runtime ?? 'external'
+          const snapshot = eventSnapshot(unread)
           const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && Array.isArray(e.to) && e.to.includes(key))
-          const { binding, turn, unanswered } = await this.external.run({ project, key, unread, reason: slot.reason, notice: false, addressed })
-          if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
-          this.store.append(projectId, { type: 'turn.ended', key, sessionId: binding.sessionId, silent: !turn.platform, nudged: false, ...(unanswered ? { unanswered: true } : {}) })
+          let dispatched = false
+          let result
+          try {
+            result = await this.external.run({ project, key, unread, reason: wakeReason, notice: false, addressed, beforeDispatch: (turn) => {
+              if (this.stopped) throw staleWake()
+              const live = this.externalRoute(projectId, key, provider, snapshot, turn)
+              if (dispatched) return
+              const through = snapshot.at(-1).seq
+              this.checkpoint(projectId, key, through, live.runtime ?? provider, live.sessionId, slot, before)
+              turn.projectId ??= projectId
+              turn.key ??= key
+              turn.dispatchThrough = through
+              dispatched = true
+            } })
+          } catch (error) {
+            if (error?.stale) {
+              // Before handoff the checkpoint was never written, so another executor may safely take the same work.
+              if (!dispatched) {
+                slot.wokenThrough = before;slot.inflight = false;slot.undo = undefined
+                if (this.stopped) break
+                continue
+              }
+              // After the external executor was actually dispatched its effects are unknown. Never roll back the
+              // checkpoint or replay automatically: fall through to the ambiguous failure latch and explicit retry.
+            }
+            throw error
+          }
+          if (!result?.binding || !result?.turn) throw new Error('外部执行器没有返回本轮回执')
+          if (!dispatched) throw new Error('外部执行器绕过了派发检查点；未确认本轮结果')
+          const { binding, turn, unanswered } = result
+          if (turn.failure) { this.failTurn(projectId, key, slot, binding.sessionId, turn, turn.failure);break }
+          const ackedBefore = project.cursors?.get(key) ?? 0
+          const rawRead = Number.isSafeInteger(turn.readThrough) ? turn.readThrough : 0
+          const through = Math.min(rawRead, this.inboxLimit(project, key, turn))
+          if (through > ackedBefore) {
+            this.store.append(projectId, { type: 'inbox.acked', key, cursor: through })
+            slot.wokenThrough = through
+          }
           slot.lost = 0
+          slot.inflight = false
+          slot.undo = undefined
+          this.store.append(projectId, { type: 'turn.ended', key, sessionId: binding.sessionId, silent: !turn.platform, nudged: false, through: slot.wokenThrough, ...(unanswered ? { unanswered: true } : {}) })
+          slot.needsBackground = false
           continue
         }
         await this.devices?.assertStopped(projectId, key)
+        if (this.stopped) break
+        if ((this.external?.provider?.(this.store.get(projectId), key) ?? 'dsh') !== 'dsh') continue
         const { agent, continuity, returning } = await this.ensureAgent(project, key)
         this.registerScoped(agent)
+        let route = this.nativeRoute(projectId, key, agent)
+        if (route) { if (route === 'stop') { this.consumeSignal(slot);break } continue }
         if (agent.status === 'running') {
-          // A native continuation owns its own tool calls until it settles.
-          // It may itself consume inbox entries; recalculate after waiting.
+          // Native work not started by this loop owns its tools until it settles, and may consume inbox entries itself.
           await agent.whenIdle()
           if (this.stopped) break
-          unread = this.store.unread(project, key)
-          newest = unread.at(-1)?.seq ?? 0
-          if (unread.length === 0 || newest <= slot.wokenThrough) break
+          continue
         }
-        slot.wokenThrough = newest
-        // The tasks whose news woke this turn: a chat post in a turn woken by one task alone is about that task (actions.assistantPost).
-        const turn = { projectId, key, platform: false, replied: false, readThrough: 0, wokenBy: [...new Set(unread.map(e => e.threadId).filter(id => typeof id === 'string'))],
-          // The owner's own chat words that woke it: a task it opens carries them even when none was cited (open_thread).
-          ownerWords: unread.filter(e => e.type === 'message.posted' && e.author?.kind === 'human' && !e.threadId).map(e => e.messageId) }
-        // A human message addressed to this member (an @, or a line in its thread) deserves a visible answer or an explicit no_reply.
-        const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && Array.isArray(e.to) && e.to.includes(key)) || this.text.addressed?.(unread) === true
-        this.turns.set(agent.id, turn)
-        const notice = this.pendingContinuity.delete(agent.id) || continuity
+        this.applyConfiguredModel(agent)
+        if (this.modelFailure(agent)) throw this.modelFailure(agent)
+        route = this.nativeRoute(projectId, key, agent)
+        if (route) { if (route === 'stop') { this.consumeSignal(slot);break } continue }
+        // Include messages that arrived while the session was being opened or resumed.
+        unread = this.store.unread(project, key)
+        newest = unread.at(-1)?.seq ?? 0
+        if (unread.length === 0 || newest <= before) { this.consumeSignal(slot);break }
+        const snapshot = eventSnapshot(unread)
+        const thread = key.startsWith('w:') && project.threads ? project.threads.get(key.slice(2)) : undefined
+        let blocks = []
+        if (thread) {
+          try {
+            blocks = await this.wakeImages(project, thread, agent, unread)
+            this.verifyWake(projectId, key, snapshot)
+          } catch (error) { if (error?.stale) continue;throw error }
+        }
+        route = this.nativeRoute(projectId, key, agent)
+        if (route) { if (route === 'stop') { this.consumeSignal(slot);break } continue }
+        if (this.modelFailure(agent)) throw this.modelFailure(agent)
+        const notice = this.pendingContinuity.has(agent.id) || continuity
         const where = this.computers?.note(project, key) ?? ''
-        const text = this.text.wakeText(project, key, unread, slot.reason, [returning ? RETURN_NOTICE : notice ? this.text.continuityNotice(project, key) : '', where, cutNotice(project, key)].filter(Boolean).join('\n\n'))
+        const repeated = slot.reason === 'retry' || project.turns?.get(key)?.failed === true
+        const extra = [returning ? RETURN_NOTICE : notice ? this.text.continuityNotice(project, key) : '', where, cutNotice(project, key), repeated ? RETRY_NOTE : ''].filter(Boolean).join('\n\n')
+        const text = this.text.wakeText(project, key, unread, wakeReason, extra)
+        const turn = { projectId, key, platform: false, replied: false, readThrough: 0, wokenBy: [...new Set(unread.map(e => e.threadId).filter(id => typeof id === 'string'))],
+          ownerWords: unread.filter(e => e.type === 'message.posted' && e.author?.kind === 'human' && !e.threadId).map(e => e.messageId) }
+        const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && Array.isArray(e.to) && e.to.includes(key)) || this.text.addressed?.(unread) === true
+        this.checkpoint(projectId, key, newest, 'dsh', agent.id, slot, before)
+        turn.dispatchThrough = newest
+        this.pendingContinuity.delete(agent.id)
+        this.turns.set(agent.id, turn)
+        const content = [{ type: 'text', text }, ...blocks]
+        const interruptedNow = () => { if (!slot.interrupted) return false;slot.interrupted = false;return true }
+        const recordInterrupted = () => {
+          const through = Math.min(Number.isSafeInteger(turn.readThrough) ? turn.readThrough : 0, this.inboxLimit(project, key, turn))
+          const ackedBefore = project.cursors?.get(key) ?? 0
+          if (through > ackedBefore) this.store.append(projectId, { type: 'inbox.acked', key, cursor: through })
+          this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged: false, interrupted: true, through: slot.wokenThrough })
+          slot.inflight = false;slot.undo = undefined
+        }
+        const failureNow = () => turn.failure ?? this.modelFailure(agent)
+        const stopFailed = () => { const error = failureNow();if (!error) return false;this.failTurn(projectId, key, slot, agent.id, turn, error);return true }
         try {
-          const interruptedNow = () => { if (!slot.interrupted) return false;slot.interrupted = false;return true }
-          const recordInterrupted = () => {
-            if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
-            this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged: false, interrupted: true })
-          }
-          const thread = key.startsWith('w:') && project.threads ? project.threads.get(key.slice(2)) : undefined
-          const content = [{ type: 'text', text }]
-          if (thread) {
-            // Pictures are an enhancement: if one cannot be prepared, the task still gets its text wake.
-            try { content.push(...await this.wakeImages(project, thread, agent, unread)) } catch (error) {
-              this.ctx.logger?.warn?.('mira-projects: preparing a task wake picture failed', error)
-            }
-          }
           try {
             agent.followup(this.makeMessage(content))
           } catch (error) {
             if (content.length === 1) throw error
-            // An image block the host rejects must not cost the task its whole turn; the text names the tools that can
-            // still read the material.
+            // A host rejecting a picture must not cost the task its whole turn; the words still name material tools.
             this.ctx.logger?.warn?.('mira-projects: a task wake with pictures was rejected; sending its text alone', error)
             agent.followup(this.makeMessage([{ type: 'text', text }]))
           }
           await this.ctx.sessions.flush(agent.session)
           await agent.whenIdle()
-          if (interruptedNow()) { recordInterrupted(); continue }
+          if (interruptedNow()) { recordInterrupted();continue }
+          if (stopFailed()) break
           let nudged = false
           let unanswered = false
           if (!turn.platform && !this.stopped) {
             nudged = true
             agent.followup(this.makeMessage([{ type: 'text', text: this.text.nudge }]))
             await agent.whenIdle()
-            if (interruptedNow()) { recordInterrupted(); continue }
+            if (interruptedNow()) { recordInterrupted();continue }
+            if (stopFailed()) break
           } else if ((addressed || turn.published) && !turn.replied && !this.stopped) {
-            // bug 19 (cloud-run-10 R6): 「@Mira 帮我记一句」 got a memory_write and no reply, so the owner saw nothing.
-            // One follow-up asks for a line (or an explicit no_reply); the turn is recorded as unanswered either way.
-            unanswered = true
-            nudged = true
+            unanswered = true;nudged = true
             agent.followup(this.makeMessage([{ type: 'text', text: addressed ? this.text.unanswered : this.text.delivered }]))
             await agent.whenIdle()
-            if (interruptedNow()) { recordInterrupted(); continue }
+            if (interruptedNow()) { recordInterrupted();continue }
+            if (stopFailed()) break
           }
           await this.devices?.assertStopped(projectId, key)
-          // Its computer went away in the middle: what it was asked stays unread and is taken up again when that one is back.
-          if (turn.away && (slot.lost = (slot.lost ?? 0) + 1) <= 5) {
-            this.store.append(projectId, { type: 'turn.cut', key, error: turn.away })
-            slot.wokenThrough = before;slot.again = true;slot.reason = 'computer'
+          if (stopFailed()) break
+          // Its computer went away mid-turn: retain unread work and retry a bounded number of times on return.
+          if (turn.away) {
+            if ((slot.lost = (slot.lost ?? 0) + 1) <= 5) {
+              this.store.append(projectId, { type: 'turn.cut', key, error: turn.away })
+              slot.undo?.()
+              slot.undo = undefined;slot.inflight = false
+              slot.again = true;slot.reason = 'computer'
+              slot.signals = (slot.signals ?? 0) + 1
+            } else {
+              // Exhausted retry budget: keep the work unread and surface a failure. Never fall through to the success path.
+              this.failTurn(projectId, key, slot, agent.id, turn, new Error('电脑连续多次在执行中断开，已暂停自动重试；请确认电脑恢复后手动重试任务。'))
+            }
             break
           }
           slot.lost = 0
-          if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
-          // Words handed to this round in the middle, which it ended without answering: let them wake it properly.
-          if (turn.steered && !turn.replied && turn.steeredFrom !== undefined) slot.wokenThrough = turn.steeredFrom
-          this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged, ...(unanswered ? { unanswered: true } : {}) })
+          const ackedBefore = project.cursors?.get(key) ?? 0
+          const rawRead = Number.isSafeInteger(turn.readThrough) ? turn.readThrough : 0
+          const through = Math.min(rawRead, this.inboxLimit(project, key, turn))
+          if (through > ackedBefore) {
+            this.store.append(projectId, { type: 'inbox.acked', key, cursor: through })
+            slot.wokenThrough = through
+          }
+          slot.inflight = false;slot.undo = undefined
+          this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged, through: slot.wokenThrough, ...(unanswered ? { unanswered: true } : {}) })
+          slot.needsBackground = false
         } finally {
           this.turns.delete(agent.id)
-          // An interrupt that arrived after the turn's last check has nothing left to abort; never carry it to the next one.
           if (slot.interrupted) slot.interrupted = false
         }
       }
     } catch (error) {
       this.ctx.logger.warn(`mira-projects: delivering to ${key} failed`, error)
-      // Cut off by the computer (paused, out of reach, its program restarted), not by the work: the same items are taken up
-      // again, at once if it can take work, else when it comes back (computerReady). Not for ever.
+      const wasInflight = Boolean(slot.inflight)
       const cut = Boolean(error?.lost) && (slot.lost = (slot.lost ?? 0) + 1) <= 5
       try {
-        this.store.append(projectId, { type: cut ? 'turn.cut' : 'turn.failed', key, error: String(error?.message ?? error) })
+        this.store.append(projectId, { type: cut ? 'turn.cut' : 'turn.failed', key, error: String(error?.message ?? error), ...(wasInflight ? { through: slot.lastThrough } : {}) })
       } catch { /* the project may be gone */ }
-      if (cut) { slot.undo?.(); slot.again = true; slot.reason = 'computer' }
+      if (cut) {
+        slot.undo?.()
+        slot.undo = undefined;slot.inflight = false
+        slot.again = true;slot.reason = 'computer'
+        slot.signals = (slot.signals ?? 0) + 1
+      } else {
+        // An error after dispatch is ambiguous. Stop automatic retries; the owner must verify and retry explicitly.
+        if (wasInflight) slot.halted = true
+        slot.again = false;slot.inflight = false;slot.undo = undefined
+        slot.consumedSignals = slot.signals ?? 0
+      }
     } finally {
       slot.running = false
+      const released = this.workspaceLeases.release(this.store.projects?.get?.(projectId) ?? this.store.get(projectId) ?? { id: projectId }, key)
       this.store.touch()
-      if (slot.again && !this.stopped) this.schedule(projectId, key, slot.reason)
+      const pending = (slot.signals ?? 0) > (slot.consumedSignals ?? 0)
+      if ((slot.again || pending) && !slot.halted && !this.stopped) this.schedule(projectId, key, slot.reason)
+      if (released) this.wakeWorkspaceWaiters()
     }
   }
 
@@ -1019,16 +1410,27 @@ export class Driver {
     if (event?.type !== 'message.posted' || event.author?.kind !== 'human' || !Number.isSafeInteger(event.seq)) return false
     const project = this.store.projects?.get(projectId), binding = project?.sessions.get(key)
     if (!project || !binding || (binding.runtime ?? 'dsh') !== 'dsh') return false
+    // A thread can still point at its old DSH binding after choosing another executor or owner handover.
+    if ((this.external?.provider?.(project, key) ?? 'dsh') !== 'dsh') return false
+    if (project.threads?.get(key.slice(2))?.heldAt) return false
+    if (this.computers?.waiting(project, key)) return false
     const agent = this.ctx.agents.get(binding.sessionId)
     if (agent?.status !== 'running') return false
     const turn = this.turns.get(agent.id)
-    if (turn === undefined || turn.key !== key) return false
-    try { agent.followup(this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])) }
-    catch (error) { this.ctx.logger.warn(`mira-projects: could not hand ${key} the owner's words mid-round`, error); return false }
+    if (turn === undefined || turn.key !== key || turn.projectId !== projectId) return false
+    // Idempotent HTTP retries must not steer the same message twice, and a withdrawn message must never be injected.
+    if (event.removed === true || event.seq <= (turn.steered ?? 0)) return false
+    if (turn.dispatchThrough !== undefined && !Number.isSafeInteger(turn.dispatchThrough)) return false
+    if (turn.failure || this.modelFailure(agent)) return false
+    try {
+      const message = this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])
+      // Current hosts deliver at the next step boundary; old hosts only expose followup and still get the words.
+      if (typeof agent.steer === 'function') agent.steer(message)
+      else agent.followup(message)
+    } catch (error) { this.ctx.logger.warn(`mira-projects: could not hand ${key} the owner's words mid-round`, error); return false }
     turn.steered = Math.max(turn.steered ?? 0, event.seq)
-    const slot = this.slots.get(`${projectId}|${key}`)
-    // That round now carries these words: no second round for them, unless it ends without answering him.
-    if (slot) { turn.steeredFrom ??= slot.wokenThrough; slot.wokenThrough = Math.max(slot.wokenThrough, event.seq) }
+    // Delivery is not acknowledgement: expand only what this round may read, and keep wokenThrough until inbox_read.
+    turn.steerThrough = Math.max(turn.steerThrough ?? 0, event.seq)
     this.store.touch()
     return true
   }

@@ -23,7 +23,7 @@ function world(t, { status = 'running' } = {}) {
   return { root, store, project, driver, agent, got, say }
 }
 
-test('words said mid-round go into that round, and no second round is woken for them', t => {
+test('words said mid-round go into that round, while unconfirmed inbox items stay pending', t => {
   const w = world(t)
   // The round that is running, as the driver tracks it.
   w.driver.turns.set('session-c', { projectId: w.project.id, key: 'coordinator', platform: false, replied: false, readThrough: 0 })
@@ -34,8 +34,9 @@ test('words said mid-round go into that round, and no second round is woken for 
   assert.match(w.got[0], /reason="steer"/); assert.match(w.got[0], /用户在你做事的中途说：\n先别弄那个了，装 Elfy/)
   assert.match(w.got[0], /要你停下或改做别的，就按新的来/)
   const turn = w.driver.turns.get('session-c'), slot = w.driver.slots.get(`${w.project.id}|coordinator`)
-  assert.equal(turn.steered, said.seq); assert.equal(slot.wokenThrough, said.seq, 'that round carries them: no second one for the same words')
-  assert.equal(slot.again, true, 'the loop still looks again, and finds nothing new')
+  assert.equal(turn.steered, said.seq); assert.equal(turn.steerThrough, said.seq)
+  assert.equal(slot.wokenThrough, 0, 'delivery is not acknowledgement: only inbox_read may advance the announcement cursor')
+  assert.equal(slot.again, true, 'the loop still looks again, so an unconfirmed interjection is not swallowed')
 })
 
 test('what is not the owner speaking, and a round carried out elsewhere, are left to wait as before', t => {
@@ -76,14 +77,14 @@ function midRound(w, finish) {
 
 test('a round that ends without answering gives the words back, so they wake it properly', async t => {
   const w = world(t)
-  const { slot, run, go } = midRound(w, turn => { turn.platform = true; turn.readThrough = 0 })
+  const { first, slot, run, go } = midRound(w, turn => { turn.platform = true; turn.readThrough = 0 })
   await new Promise(r => setTimeout(r, 5))
   const said = w.say('装 Elfy')
   w.driver.deliver(said, 'message')
   assert.equal(w.got.filter(x => /reason="steer"/.test(x)).length, 1)
-  assert.equal(slot.wokenThrough, said.seq)
+  assert.equal(slot.wokenThrough, first.seq, 'only the initial wake was announced; the steered message is not confirmed until inbox_read')
   go(); await run
-  // It ended without answering, so those words are given back and a proper round takes them.
+  // It ended without reading its inbox, so a proper wake hands the interjection to it again.
   assert.deepEqual(w.got.slice(0, 3).map(x => /reason="steer"/.test(x) ? '插话' : '唤醒'), ['唤醒', '插话', '唤醒'])
   assert.equal(w.got.filter(x => /reason="steer"/.test(x)).length, 1, 'handed in once, not again')
   assert.equal(w.project.cursors.get('coordinator') ?? 0, 0, 'and they stay unread until one reads them')
@@ -113,7 +114,7 @@ test('a round that hands over a file and says nothing is asked for the words', a
   w.agent.whenIdle = async () => { const turn = w.driver.turns.get('session-c'); turn.platform = true; if (++round === 1) turn.published = true; else turn.replied = true }
   await w.driver.run(w.project.id, 'coordinator', slot)
   assert.equal(w.got.length, 2)
-  assert.match(w.got[1], /reason="file_without_words"/); assert.match(w.got[1], /只看到一个文件名[\s\S]*post_message/)
+  assert.match(w.got[1], /reason="file_without_words"/); assert.match(w.got[1], /仅有文件名不算交付[\s\S]*post_message/)
 })
 
 test('the task its executor runs is the one that hears it, not another task of the same project', t => {

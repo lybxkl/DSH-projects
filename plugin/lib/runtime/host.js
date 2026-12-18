@@ -2,7 +2,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createTools, visibleTo } from '../tools.js'
 import { deniedNativeTools, nativeToolNames, presentNativeTools } from '../native-tools.js'
-import { rolePrompt, wakeText, continuityNotice, NUDGE, UNANSWERED } from '../protocol.js'
+import { continuityNotice } from '../protocol.js'
+import { allowedTool, deliverWake, runtimePrompt, trackTool, turnState } from './wake.js'
 
 export class PostgresSessionHost {
   constructor(ctx, control, { defineTool, makeMessage, owner = 'dsh-' + randomUUID(), labels = ['os:linux'], leaseMs = 30000, concurrency = 4 } = {}) {
@@ -19,7 +20,7 @@ export class PostgresSessionHost {
     const { store, lease } = slot, project = store.get(lease.projectId)
     // Stubs: the tool runs in the control plane, which holds the real files and materials.
     const defs = createTools({ defineTool: d => d, store, driver: {}, actions: {}, files: this.control.blobs ? {} : null, materials: {}, devices: this.control.devices ? {} : null })
-      .filter(t => visibleTo(store, t.role)({ agent }))
+      .filter(t => visibleTo(store, t.role)({ agent }) && t.definition.name !== 'artifact_publish' && allowedTool(project, lease.key, t.definition.name))
     const allowed = new Set(defs.map(t => t.definition.name))
     // Native tools could bypass the event log and fences. Until execution is
     // containerized, both their model visibility and actual dispatch are denied.
@@ -36,16 +37,15 @@ export class PostgresSessionHost {
     for (const { definition } of defs) {
       agent.ctx.tools.register(this.defineTool({ ...definition, execute: async (args, exec) => {
         const requestId = 'tool-' + createHash('sha256').update(agent.id + '/' + exec.callId).digest('hex')
-        if (definition.name === 'inbox_read') return (await this.control.inbox(slot.lease, agent.id, { ...args, requestId })).text
-        const saved = await this.control.submit(lease.projectId, { kind: 'session', sessionId: agent.id },
-          { op: 'tool', tool: definition.name, args }, { requestId, lease: slot.lease, signal: exec.signal })
-        const value = saved.value
-        slot.platform ||= value.platform;slot.replied ||= value.replied
-        if (value.concluded) exec.concludeTurn?.()
-        return value.result
+        return trackTool(slot, definition.name, async () => {
+          if (definition.name === 'inbox_read') return this.control.inbox(slot.lease, agent.id, { ...args, requestId })
+          const saved = await this.control.submit(lease.projectId, { kind: 'session', sessionId: agent.id },
+            { op: 'tool', tool: definition.name, args, state: turnState(slot) }, { requestId, lease: slot.lease, signal: exec.signal })
+          return saved.value
+        }, exec)
       } }))
     }
-    agent.ctx.systemPrompt.section({ name: 'mira-projects:postgres-role', order: 10100, interpolate: false, text: rolePrompt(project, lease.key) })
+    agent.ctx.systemPrompt.section({ name: 'mira-projects:postgres-role', order: 10100, interpolate: false, text: runtimePrompt(project, lease.key, allowed) })
     agent.ctx.on('agent/error', ({ error }) => { slot.failed = error || new Error('DSH turn failed') })
     slot.allowed = allowed
     slot.registered = true
@@ -103,24 +103,20 @@ export class PostgresSessionHost {
       }
       if (slot.lost || this.stopped) throw new Error('Host stopped before delivery')
       const unread = slot.store.unread(project, lease.key)
-      const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && e.to?.includes(lease.key))
       const continuity = project.sessions.get(lease.key)?.continuity ? continuityNotice(project, lease.key) : ''
       const deliver = async text => {
         slot.lastEnd = null
         agent.followup(this.makeMessage([{ type: 'text', text }]))
         await this.ctx.sessions.flush(agent.session)
         await agent.whenIdle()
+        await this.ctx.sessions.flush(agent.session)
         if (slot.failed || slot.lost || this.stopped) throw slot.failed || new Error('Host stopped during delivery')
         if (slot.lastEnd !== 'completed') throw new Error(`DSH turn did not complete normally: ${slot.lastEnd ?? 'missing end'}`)
       }
-      await deliver(wakeText(project, lease.key, unread, lease.reason, continuity))
-      let nudged = false, unanswered = false
-      if (!slot.platform) { nudged = true;await deliver(NUDGE) }
-      else if (addressed && !slot.replied) { nudged = true;unanswered = true;await deliver(UNANSWERED) }
-      if (!slot.platform) throw new Error('No platform tool concluded this wake')
+      const receipt = await deliverWake(project, lease.key, unread, lease.reason, continuity, slot, deliver)
       clearInterval(timer);await renewal
       if (slot.lost || this.stopped) throw new Error('Lease lost before completion')
-      await this.runtime.finish(slot.lease, { turn: { sessionId, silent: false, nudged, unanswered } })
+      await this.runtime.finish(slot.lease, { turn: { sessionId, ...receipt } })
     } catch (error) {
       agent?.cancel({ kind: 'hook', reason: 'runtime turn interrupted' })
       if (agent) await agent.whenIdle()

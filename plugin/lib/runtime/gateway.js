@@ -93,9 +93,9 @@ export class NodeGateway {
       case 'ready': return this.control.submit(lease.projectId, { kind: 'host' }, { op: 'sessionReady', sessionId: entry.sessionId },
         { requestId: 'ready-' + hash(entry.sessionId + '/' + lease.fence), lease, authorize })
       case 'tool': return this.control.submit(lease.projectId, { kind: 'session', sessionId: entry.sessionId },
-        { op: 'tool', tool: input.tool, args: input.args }, { requestId: input.requestId, lease, authorize, signal })
+        { op: 'tool', tool: input.tool, args: input.args, state: input.state }, { requestId: input.requestId, lease, authorize, signal })
       case 'publishArtifact': return this.control.submit(lease.projectId, { kind: 'session', sessionId: entry.sessionId },
-        { op: 'tool', tool: 'artifact_publish', args: input.args }, { requestId: input.requestId, lease, authorize, uploadedArtifact: { sha256: input.blobSha } })
+        { op: 'tool', tool: 'artifact_publish', args: input.args, state: input.state }, { requestId: input.requestId, lease, authorize, uploadedArtifact: { sha256: input.blobSha } })
       case 'native': return this.control.submit(lease.projectId, { kind: 'host' },
         { op: 'executionCall', sessionId: entry.sessionId, callId: input.callId, tool: input.tool, stage: input.stage, fingerprint: input.fingerprint, ...(input.stage === 'finished' ? { ok: input.ok } : {}) },
         { requestId: input.requestId, lease, authorize, signal })

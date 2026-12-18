@@ -29,6 +29,25 @@ export const MEMORY_SECTIONS = ['now', 'decisions', 'openLoops', 'facts']
 
 const isOwnerConversation = message => message.author?.kind === 'human' && message.trust === 'principal' && Number.isFinite(message.at)
 
+// Live inbox rendering applies edits/withdrawals to the original posted event. Keep its append-only snapshot and
+// removal sequence out of enumeration so as-of-cutoff background replay can reconstruct the state at that time.
+const EVENT_ORIGIN = Symbol('miraProjectsEventOrigin')
+function rememberEvent(event, removedAt) {
+  if (event === null || typeof event !== 'object') return
+  let origin = event[EVENT_ORIGIN]
+  if (origin === undefined) {
+    const snapshot = { ...event }
+    for (const field of ['media', 'attachments', 'mentions']) if (Array.isArray(event[field])) snapshot[field] = [...event[field]]
+    origin = { snapshot, removedAt: undefined }
+    Object.defineProperty(event, EVENT_ORIGIN, { value: origin, enumerable: false, writable: false, configurable: false })
+  }
+  if (Number.isFinite(removedAt) && origin.removedAt === undefined) origin.removedAt = removedAt
+}
+export function eventOrigin(event) {
+  const origin = event?.[EVENT_ORIGIN]
+  return origin === undefined ? { snapshot: event, removedAt: undefined } : origin
+}
+
 /**
  * Where each task material came from. A message or relay withdrawn before it was read must take back what only it
  * brought; materials pinned when the task opened or still carried by another live message/relay stay. The ledger is
@@ -47,12 +66,17 @@ function addThreadMaterials(thread, owner, items) {
     owners.add(owner)
   }
 }
+
+/** Task concurrency token: only changes to the task's own durable record advance it. */
+function bumpTask(thread, seq) {
+  if (thread !== undefined && Number.isSafeInteger(seq)) thread.taskRevision = seq
+}
 /**
  * A message/relay that reopened a finished task but was withdrawn before anyone read it must not leave the task
  * reopened or its executor woken by a reopening whose content no longer exists. Only undo while the reopen is still
  * the latest surviving change; any later message, relay, decision or state update means the task legitimately moved on.
  */
-function undoStaleReopen(project, thread, cause, at) {
+function undoStaleReopen(project, thread, cause, at, seq) {
   if (cause === undefined || thread === undefined || thread.state !== 'working' || thread.resolved !== false) return
   const index = project.events.findLastIndex(e => e.type === 'thread.reopened' && e.threadId === thread.id && e.cause?.kind === cause.kind && e.cause?.id === cause.id)
   if (index < 0 || project.events[index].removed === true) return
@@ -65,6 +89,7 @@ function undoStaleReopen(project, thread, cause, at) {
     if (moved.has(e.type) && (e.threadId === thread.id || (e.type === 'card.acted' && e.card?.threadId === thread.id))) return
   }
   const reopened = project.events[index], restore = reopened.restore ?? { state: reopened.from, resolved: reopened.archived === true }
+  rememberEvent(reopened, seq)
   reopened.removed = true
   thread.state = restore.state
   thread.resolved = restore.resolved === true
@@ -199,7 +224,9 @@ export class ProjectStore {
           this.logger.warn(`mira-projects: skipped a malformed line in ${file}`)
           continue
         }
-        this.apply(event)
+        if (event && event.type === '__batch' && Array.isArray(event.events)) {
+          for (const part of event.events) this.apply(part)
+        } else this.apply(event)
       }
     }
     this.rev = 1
@@ -239,6 +266,28 @@ export class ProjectStore {
     this.rev++
     for (const listener of this.listeners) {
       try { listener(committed) } catch (error) { this.logger.warn('mira-projects: change listener failed', error) }
+    }
+    return committed
+  }
+
+  /**
+   * Commit several related events as one JSONL record. Readers never observe half a delivery after a crash or restart;
+   * the in-memory projections and listeners receive ordinary events in order.
+   */
+  appendBatch(projectId, events) {
+    if (!Array.isArray(events) || events.length === 0) return []
+    const project = this.projects.get(projectId)
+    if (project === undefined) throw new Error('没有这个项目：' + projectId)
+    const at = Date.now(), base = project.seq
+    const committed = events.map((event, index) => ({ ...event, projectId, seq: base + index + 1, at }))
+    const dir = join(this.root, projectId)
+    mkdirSync(dir, { recursive: true })
+    const lead = this.torn.delete(projectId) ? '\n' : ''
+    try { appendFileSync(join(dir, 'events.jsonl'), lead + JSON.stringify({ type: '__batch', projectId, at, events: committed }) + '\n') } catch (error) { this.torn.add(projectId);throw error }
+    for (const event of committed) this.apply(event)
+    this.rev++
+    for (const event of committed) for (const listener of this.listeners) {
+      try { listener(event) } catch (error) { this.logger.warn('mira-projects: change listener failed', error) }
     }
     return committed
   }
@@ -415,7 +464,7 @@ export class ProjectStore {
     project.seq = Math.max(project.seq, event.seq)
     // Bookkeeping about which model a Session was given, or whether its last turn stopped, is not owner activity:
     // it never reorders projects. An abnormal stop still bumps its task updatedAt below so it stays visible in 最近.
-    if (event.type !== 'model.applied' && event.type !== 'turn.abnormal' && event.type !== 'turn.recovered') project.updatedAt = event.at
+    if (!['model.applied', 'turn.abnormal', 'turn.recovered', 'thread.sandbox'].includes(event.type)) project.updatedAt = event.at
     project.events.push(event)
     switch (event.type) {
       case 'personal.protocol': project.personalVersion = event.version;project.configRevision = event.seq;break
@@ -430,6 +479,7 @@ export class ProjectStore {
         file.versions.push({ id: event.fileId, path: event.path, revision: event.revision, sha256: event.sha256, size: event.size,
           mime: event.mime, ...(event.sourcePath ? { sourcePath: event.sourcePath } : {}), by: event.by, at: event.at, seq: event.seq })
         project.files.set(event.path, file)
+        if (event.by?.threadId) bumpTask(project.threads.get(event.by.threadId), event.seq)
         break
       }
       case 'project.updated': {
@@ -480,10 +530,38 @@ export class ProjectStore {
             const thread = project.threads.get(key.slice(2))
             if (thread === undefined) continue
             addThreadMaterials(thread, `message:${message.id}`, carried)
+            bumpTask(thread, event.seq)
           }
         }
         if (message.author?.kind === 'human' && message.mentions.includes(MIRA)) project.miraAskSeq = message.seq
         if (message.author?.id === MIRA) project.miraReplySeq = message.seq
+        if (message.threadId !== null) bumpTask(project.threads.get(message.threadId), event.seq)
+        break
+      }
+      case 'message.attachments': {
+        // Native files import asynchronously: update only this message's material refs, never its words or position.
+        const message = project.messages.get(event.messageId)
+        if (message === undefined) break
+        const media = Array.isArray(event.media) ? event.media : [], attachments = Array.isArray(event.attachments) ? event.attachments : []
+        if (media.length) message.media = media; else delete message.media
+        if (attachments.length) message.attachments = attachments; else delete message.attachments
+        const raw = project.events.find(entry => entry.type === 'message.posted' && entry.messageId === message.id)
+        const carried = [...media, ...messageAttachments(project, message)]
+        for (const thread of project.threads.values()) dropThreadMaterials(thread, 'message:' + message.id)
+        const targets = new Set(raw?.to ?? [])
+        if (typeof message.threadId === 'string') targets.add('w:' + message.threadId)
+        for (const key of targets) {
+          if (typeof key !== 'string' || !key.startsWith('w:')) continue
+          const thread = project.threads.get(key.slice(2))
+          if (thread === undefined) continue
+          if (carried.length) addThreadMaterials(thread, 'message:' + message.id, carried)
+          bumpTask(thread, event.seq)
+        }
+        if (raw !== undefined) {
+          rememberEvent(raw)
+          if (media.length) raw.media = media; else delete raw.media
+          if (attachments.length) raw.attachments = attachments; else delete raw.attachments
+        }
         break
       }
       case 'message.edited': {
@@ -492,7 +570,8 @@ export class ProjectStore {
         if (message !== undefined && typeof event.text === 'string') { message.text = event.text; message.editedAt = event.at }
         // Inbox renderers read the raw event: an edit must not leave the old words readable to a later wake.
         const raw = project.events.find(entry => entry.type === 'message.posted' && entry.messageId === event.messageId)
-        if (raw !== undefined && typeof event.text === 'string') { raw.text = event.text; raw.editedAt = event.at }
+        if (raw !== undefined && typeof event.text === 'string') { rememberEvent(raw);raw.text = event.text; raw.editedAt = event.at }
+        if (message?.threadId != null) bumpTask(project.threads.get(message.threadId), event.seq)
         break
       }
       case 'message.removed': {
@@ -502,7 +581,7 @@ export class ProjectStore {
         // The raw event is what inbox and digest renderers read; without this flag a withdrawn message still wakes
         // someone up and shows its old text. Edits update that same event's text for the same reason.
         const raw = project.events.find(entry => entry.type === 'message.posted' && entry.messageId === message.id)
-        if (raw !== undefined) raw.removed = true
+        if (raw !== undefined) { rememberEvent(raw, event.seq);raw.removed = true }
         project.messages.delete(message.id)
         if (isOwnerConversation(message) && message.at === project.lastConversationAt) {
           // A withdrawn queued message must not keep the project recent. Replay derives the same value.
@@ -518,8 +597,15 @@ export class ProjectStore {
         if (at >= 0) ids.splice(at, 1)
         // Materials only this message brought are withdrawn with it; shared/pinned ones stay until their last owner goes.
         const ownThread = message.threadId === null ? undefined : project.threads.get(message.threadId)
+        const affected = new Set([ownThread])
+        for (const key of raw?.to ?? []) {
+          if (typeof key !== 'string' || !key.startsWith('w:')) continue
+          const thread = project.threads.get(key.slice(2))
+          if (thread !== undefined) affected.add(thread)
+        }
         for (const thread of project.threads.values()) dropThreadMaterials(thread, `message:${message.id}`)
-        undoStaleReopen(project, ownThread, { kind: 'message', id: message.id }, event.at)
+        undoStaleReopen(project, ownThread, { kind: 'message', id: message.id }, event.at, event.seq)
+        for (const thread of affected) bumpTask(thread, event.seq)
         break
       }
       case 'thread.opened': {
@@ -541,8 +627,12 @@ export class ProjectStore {
           openedAt: event.at,
           updatedAt: event.at,
           cited: event.cited ?? [],
+          sandboxPin: null,
           // The exact materials the cited words carried, pinned to the version the task opened from.
           materials: [],
+          envelope: event.envelope ?? null,
+          taskRevision: event.seq,
+          delivery: null,
           inputs: [],
           cardMessageId: event.cardMessageId,
           relatedThreadId: event.relatedThreadId ?? null,
@@ -665,6 +755,8 @@ export class ProjectStore {
           thread.gitlab = { ...thread.gitlab, approvedSha: null, approvalSeq: null }
         }
         thread.updatedAt = event.at
+        if (event.delivery) thread.delivery = event.delivery
+        bumpTask(thread, event.seq)
         break
       }
       case 'wake.scheduled':
@@ -685,6 +777,16 @@ export class ProjectStore {
         // Accepted again later, it lands again (worktrees.js land skips a workspace already landed).
         if (thread.workspace?.landed) thread.workspace = { ...thread.workspace, landed: undefined }
         thread.updatedAt = event.at
+        bumpTask(thread, event.seq)
+        break
+      }
+      case 'thread.mode': {
+        const thread = project.threads.get(event.threadId)
+        if (!thread) break
+        const mode = event.mode ?? thread.envelope?.mode ?? 'execution'
+        thread.envelope = { ...(thread.envelope ?? { version: 1, cutoffSeq: thread.taskRevision ?? event.seq }), mode,
+          readOnly: event.readOnly === true, modeBy: 'owner', modeSourceIds: [], modeSeq: event.seq }
+        bumpTask(thread, event.seq)
         break
       }
       case 'thread.runner': {
@@ -692,12 +794,13 @@ export class ProjectStore {
         if (thread === undefined) break
         thread.runner = event.provider
         thread.handoff = { kind: 'switch', at: event.at, from: event.from ?? null, to: event.provider, facts: event.facts ?? null }
+        bumpTask(thread, event.seq)
         break
       }
       // 2026-12-02: the owner's own computers as places to run (computers.js).
       case 'thread.computer': {
         const thread = project.threads.get(event.threadId)
-        if (thread !== undefined) thread.computer = typeof event.computerId === 'string' ? event.computerId : null
+        if (thread !== undefined) { thread.computer = typeof event.computerId === 'string' ? event.computerId : null;bumpTask(thread, event.seq) }
         break
       }
       case 'project.computer':
@@ -719,7 +822,7 @@ export class ProjectStore {
       }
       case 'thread.model': {
         const thread = project.threads.get(event.threadId)
-        if (thread !== undefined) thread.modelSelection = event.modelSelection ?? null
+        if (thread !== undefined) { thread.modelSelection = event.modelSelection ?? null;bumpTask(thread, event.seq) }
         break
       }
       case 'thread.runner_model': {
@@ -729,12 +832,21 @@ export class ProjectStore {
           if (typeof event.model === 'string' && event.model) next[event.runner] = event.model
           else delete next[event.runner]
           thread.runnerModels = next
+          bumpTask(thread, event.seq)
         }
+        break
+      }
+      case 'thread.sandbox': {
+        // Runtime-only permission pin for a read-only task Session, not a content change to the task.
+        const thread = project.threads.get(event.threadId)
+        if (thread !== undefined) thread.sandboxPin = event.pinned && typeof event.sessionId === 'string'
+          ? { sessionId: event.sessionId, restore: typeof event.restore === 'string' && event.restore !== '' ? event.restore : null }
+          : null
         break
       }
       case 'thread.held': {
         const thread = project.threads.get(event.threadId)
-        if (thread !== undefined) thread.heldAt = event.at
+        if (thread !== undefined) { thread.heldAt = event.at;bumpTask(thread, event.seq) }
         break
       }
       case 'thread.released': {
@@ -742,18 +854,19 @@ export class ProjectStore {
         if (thread === undefined) break
         thread.handoff = { kind: 'return', at: event.at, from: 'owner', to: event.runner ?? null, heldAt: thread.heldAt, facts: event.facts ?? null }
         thread.heldAt = null
+        bumpTask(thread, event.seq)
         break
       }
       case 'thread.workspace.preparing':
       case 'thread.workspace.ready':
       case 'thread.workspace.failed': {
         const thread = project.threads.get(event.threadId)
-        if (thread) thread.workspace = { ...event.workspace, updatedAt: event.at }
+        if (thread) { thread.workspace = { ...event.workspace, updatedAt: event.at };bumpTask(thread, event.seq) }
         break
       }
       case 'thread.workspace.landed': {
         const thread = project.threads.get(event.threadId)
-        if (thread?.workspace) thread.workspace = { ...thread.workspace, landed: { ...event.landed, at: event.at } }
+        if (thread?.workspace) { thread.workspace = { ...thread.workspace, landed: { ...event.landed, at: event.at } };bumpTask(thread, event.seq) }
         break
       }
       case 'mr.publish.requested':
@@ -771,6 +884,7 @@ export class ProjectStore {
         for (const field of ['sha', 'iid', 'url', 'branch', 'targetBranch']) if (event[field] !== undefined) thread.gitlab[field] = event[field]
         if (event.type === 'mr.accept.requested') { thread.gitlab.approvedSha = event.sha; thread.gitlab.approvalSeq = event.seq; thread.gitlab.approvalResolved = event.resolved ?? true }
         if (event.type === 'mr.published' && previous.approvedSha !== event.sha) { thread.gitlab.approvedSha = null; thread.gitlab.approvalSeq = null }
+        bumpTask(thread, event.seq)
         break
       }
       case 'mr.close.requested':
@@ -778,6 +892,7 @@ export class ProjectStore {
       case 'mr.closed': {
         const thread = project.threads.get(event.threadId)
         if (thread) thread.gitlab = { ...thread.gitlab, status: event.type === 'mr.closed' ? event.notCreated ? 'cancelled' : 'closed' : event.type === 'mr.close.failed' ? 'close_error' : 'closing', error: event.error ?? null, approvedSha: null, approvalSeq: null, updatedAt: event.at }
+        if (thread) bumpTask(thread, event.seq)
         break
       }
       case 'decision.requested': {
@@ -798,6 +913,7 @@ export class ProjectStore {
           if (thread.state !== 'blocked') thread.blockedFrom = thread.state
           thread.state = 'blocked'
           thread.updatedAt = event.at
+          bumpTask(thread, event.seq)
         }
         break
       }
@@ -808,6 +924,8 @@ export class ProjectStore {
         decision.chosenBy = event.by
         decision.answeredAt = event.at
         const thread = project.threads.get(decision.threadId)
+        // An answer changes the task record even when another pending question keeps it blocked.
+        if (thread !== undefined) bumpTask(thread, event.seq)
         // The worker acts on the answer, so the thread works again — unless another question still waits (bug 15).
         if (thread !== undefined && thread.state === 'blocked' && this.pendingDecisions(project, thread.id).length === 0) {
           thread.state = 'working'
@@ -824,6 +942,8 @@ export class ProjectStore {
         decision.withdrawReason = event.reason ?? ''
         decision.withdrawnBy = event.by ?? null
         const thread = project.threads.get(decision.threadId)
+        // Withdrawing any pending question changes what the task must account for, even if another question remains.
+        if (thread !== undefined) bumpTask(thread, event.seq)
         // The thread waited only for this; with nothing else pending it goes back to what it was doing before the
         // question. A delivered thread is still delivered (cloud-run-03 #166 bounced one to working; bug 14).
         if (thread !== undefined && thread.state === 'blocked' && this.pendingDecisions(project, thread.id).length === 0) {
@@ -837,6 +957,7 @@ export class ProjectStore {
         const target = event.toThreadId ? project.threads.get(event.toThreadId) : undefined
         const source = event.fromThreadId ? project.threads.get(event.fromThreadId) : undefined
         const relay = { id: event.relayId, seq: event.seq, at: event.at, from: event.from, fromThreadId: event.fromThreadId, toThreadId: event.toThreadId, text: event.text, cited: event.cited ?? [],
+          ...(event.modeChange ? { modeChange: event.modeChange, previousEnvelope: target?.envelope ?? null } : {}),
           ...(event.materials?.length ? { materials: event.materials } : {}) }
         project.relayIndex.set(relay.id, relay)
         project.relayEvents.set(relay.id, event)
@@ -848,6 +969,12 @@ export class ProjectStore {
           addThreadMaterials(target, `relay:${relay.id}`, event.materials)
         }
         if (source !== undefined && source !== target) source.relays.push(relay)
+        if (target !== undefined && event.modeChange) {
+          const change = event.modeChange
+          target.envelope = { ...(target.envelope ?? { version: 1 }), mode: change.mode, readOnly: change.readOnly === true,
+            modeSourceIds: change.sourceIds ?? [], modeSeq: change.cutoffSeq ?? event.seq, modeBy: 'owner' }
+        }
+        if (target !== undefined) bumpTask(target, event.seq)
         break
       }
       case 'relay.edited': {
@@ -857,7 +984,8 @@ export class ProjectStore {
         relay.text = event.text
         relay.editedAt = event.at
         const raw = project.relayEvents.get(event.relayId)
-        if (raw !== undefined) { raw.text = event.text;raw.editedAt = event.at }
+        if (raw !== undefined) { rememberEvent(raw);raw.text = event.text;raw.editedAt = event.at }
+        bumpTask(project.threads.get(relay.toThreadId), event.seq)
         break
       }
       case 'relay.removed': {
@@ -866,8 +994,25 @@ export class ProjectStore {
         if (relay === undefined) break
         project.relayIndex.delete(event.relayId)
         const raw = project.relayEvents.get(event.relayId)
-        if (raw !== undefined) { raw.removed = true;project.relayEvents.delete(event.relayId) }
-        undoStaleReopen(project, relay.toThreadId === undefined ? undefined : project.threads.get(relay.toThreadId), { kind: 'relay', id: relay.id }, event.at)
+        if (raw !== undefined) { rememberEvent(raw, event.seq);raw.removed = true;project.relayEvents.delete(event.relayId) }
+        undoStaleReopen(project, relay.toThreadId === undefined ? undefined : project.threads.get(relay.toThreadId), { kind: 'relay', id: relay.id }, event.at, event.seq)
+        const changed = relay.toThreadId === undefined ? undefined : project.threads.get(relay.toThreadId)
+        if (changed && relay.modeChange) {
+          // Withdrawing an earlier mode relay must also repair every later relay's previousEnvelope; restoring the
+          // withdrawn relay's cached snapshot would otherwise resurrect the mode of another relay already withdrawn.
+          const changes = (changed.relays ?? []).filter(item => item.modeChange)
+          const first = changes[0]
+          let envelope = first?.id === relay.id ? relay.previousEnvelope ?? null : first?.previousEnvelope ?? null
+          for (const item of changes) {
+            if (item.id === relay.id) continue
+            item.previousEnvelope = envelope
+            const change = item.modeChange
+            envelope = { ...(envelope ?? { version: 1 }), mode: change.mode, readOnly: change.readOnly === true,
+              modeSourceIds: change.sourceIds ?? [], modeSeq: change.cutoffSeq ?? item.seq, modeBy: 'owner' }
+          }
+          changed.envelope = envelope
+        }
+        bumpTask(changed, event.seq)
         for (const thread of project.threads.values()) {
           const at = thread.relays.findIndex(item => item.id === event.relayId)
           if (at >= 0) thread.relays.splice(at, 1)
@@ -935,14 +1080,20 @@ export class ProjectStore {
         // kind until DSH reports the Session started or ended another turn (turn.recovered).
         {
           const stop = project.abnormal.get(event.key)
-          if (stop && stop.source === 'wake' && (!stop.sessionId || !event.sessionId || stop.sessionId === event.sessionId)) project.abnormal.delete(event.key)
+          if (event.failed === true) {
+            if (!stop || stop.source === 'wake') project.abnormal.set(event.key, { key: event.key, sessionId: project.sessions.get(event.key)?.sessionId ?? event.sessionId ?? null, at: event.at, error: { message: typeof event.error === 'string' && event.error ? event.error.slice(0, 600) : '执行未正常完成' }, source: 'wake' })
+          } else if (stop && stop.source === 'wake' && (!stop.sessionId || !event.sessionId || stop.sessionId === event.sessionId)) project.abnormal.delete(event.key)
         }
         break
       }
       case 'turn.failed': {
         // A failed wake, recorded separately so Mira can see it as an observation.
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: true, error: event.error })
-        project.abnormal.set(event.key, { key: event.key, sessionId: project.sessions.get(event.key)?.sessionId ?? null, at: event.at, error: { message: typeof event.error === 'string' && event.error ? event.error.slice(0, 600) : '未知错误' }, source: 'wake' })
+        {
+          const stop = project.abnormal.get(event.key), sessionId = project.sessions.get(event.key)?.sessionId ?? null
+          const keepDetailed = stop && (stop.source === 'model' || stop.source === 'model-switch') && (!stop.sessionId || !sessionId || stop.sessionId === sessionId)
+          if (!keepDetailed) project.abnormal.set(event.key, { key: event.key, sessionId, at: event.at, error: { message: typeof event.error === 'string' && event.error ? event.error.slice(0, 600) : '未知错误' }, source: 'wake' })
+        }
         if (typeof event.key === 'string' && event.key.startsWith('w:')) {
           const thread = project.threads.get(event.key.slice(2))
           if (thread) thread.updatedAt = Math.max(thread.updatedAt ?? 0, event.at)

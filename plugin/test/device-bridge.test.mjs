@@ -31,7 +31,7 @@ test('project device calls derive session authority and audit only metadata',asy
 test('ended threads and replaced sessions cannot keep their device authority',async t=>{
   const f=setup(t);f.store.append(f.p.id,{type:'session.bound',key:f.key,sessionId:'replacement',assignee:'engineer'})
   await assert.rejects(f.call(),{code:'FORBIDDEN'});assert.equal(f.calls(),0)
-  f.actions.ownerUpdateThread({projectId:f.p.id,threadId:f.thread.id,state:'done'})
+  f.actions.ownerUpdateThread({projectId:f.p.id,threadId:f.thread.id,resolved:true})
   await assert.rejects(f.call({sessionId:'replacement'}),{code:'FORBIDDEN'});assert.equal(f.calls(),0)
 })
 test('coordinator can read a granted file but cannot write or execute',async t=>{

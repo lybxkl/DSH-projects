@@ -5,7 +5,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { ProjectStore } from '../store.js'
 import { createTools, visibleTo } from '../tools.js'
 import { deniedNativeTools, nativeToolNames, presentNativeTools, warmNativeTools } from '../native-tools.js'
-import { rolePrompt, wakeText, continuityNotice, NUDGE, UNANSWERED } from '../protocol.js'
+import { continuityNotice } from '../protocol.js'
+import { allowedTool, deliverWake, runtimePrompt, trackTool, turnState } from './wake.js'
 import { NodeClient } from './node-client.js'
 import { readWorkspaceFile, FILE_CHUNK_BYTES } from '../files.js'
 
@@ -27,8 +28,10 @@ export async function applyContainerNode(ctx) {
   }
   const project = store.get(hello.projectId), turn = { platform: false, replied: false, end: null, error: null }
   // A stub is enough here: every call is forwarded to the supervisor, which runs the real tool with the real services.
-  const defs = createTools({ defineTool: d => d, store, driver: {}, actions: {}, files: hello.projectFiles ? {} : null, materials: {}, devices: hello.projectDevices ? {} : null }).filter(t => visibleTo(store, t.role)({ agent: { id: hello.sessionId } }))
-  const platform = new Set(defs.map(t => t.definition.name)), allowed = new Set([...platform, ...(hello.nativeExecution ? NATIVE : [])])
+  const defs = createTools({ defineTool: d => d, store, driver: {}, actions: {}, files: hello.projectFiles ? {} : null, materials: {}, devices: hello.projectDevices ? {} : null })
+    .filter(t => visibleTo(store, t.role)({ agent: { id: hello.sessionId } }) && allowedTool(project, hello.key, t.definition.name))
+  const native = new Set(hello.nativeExecution ? [...NATIVE].filter(name => allowedTool(project, hello.key, name)) : [])
+  const allowed = new Set([...defs.map(t => t.definition.name), ...native])
   const preset = 'mira-container-session'
   let controller, presetReady = false, running = false
   ctx.tools.guard(exec => exec.agent?.id !== hello.sessionId || !allowed.has(exec.name) ? 'Container node only permits its assigned session capabilities' : undefined)
@@ -43,25 +46,25 @@ export async function applyContainerNode(ctx) {
     if (!mounted && nativeNames.every(name => name === 'run_code')) throw new Error('容器 DSH 只有 PTC 的 run_code 根，无法提供项目平台工具')
     // The preset's native file/shell tools are part of what this container is allowed to do when the host granted
     // nativeExecution; deny only the tools inherited from outside the preset (and run_code) in that case.
-    const inherited = deniedNativeTools(agent, hello.nativeExecution ? NATIVE : new Set())
+    const inherited = deniedNativeTools(agent, native)
     if (inherited.length) agent.ctx.tools.restrict({ deny: inherited })
-    agent.ctx.systemPrompt.section({ name: 'mira-projects:container-role', order: 10100, interpolate: false, text: rolePrompt(project, hello.key) })
+    agent.ctx.systemPrompt.section({ name: 'mira-projects:container-role', order: 10100, interpolate: false, text: runtimePrompt(project, hello.key, allowed) })
     agent.ctx.on('agent/error', ({ error }) => { turn.error = error || new Error('DSH turn failed') })
     for (const { definition } of defs) agent.ctx.tools.register(defineTool({ ...definition, execute: async (args, exec) => {
       const requestId = 'tool-' + digest(agent.id + '/' + exec.callId)
-      let blobSha
-      if (definition.name === 'inbox_read') return (await remote.rpc({ op: 'inbox', requestId, limit: args.limit, peek: args.peek })).text
-      if (definition.name === 'artifact_publish') {
-        const bytes = await readWorkspaceFile('/workspace/project', args.source_path ?? args.path), chunks = []
-        for (let offset = 0; offset < bytes.length; offset += FILE_CHUNK_BYTES) chunks.push((await remote.rpc({ op: 'fileChunk', data: bytes.subarray(offset, offset + FILE_CHUNK_BYTES).toString('base64') })).sha256)
-        const sha256 = digest(bytes)
-        await remote.rpc({ op: 'fileAssemble', chunks, sha256, size: bytes.length })
-        blobSha = sha256
-      }
-      const saved = await remote.rpc(blobSha ? { op: 'publishArtifact', requestId, args, blobSha } : { op: 'tool', requestId, tool: definition.name, args })
-      turn.platform ||= saved.value.platform;turn.replied ||= saved.value.replied
-      if (saved.value.concluded) exec.concludeTurn?.()
-      return saved.value.result
+      return trackTool(turn, definition.name, async () => {
+        let blobSha
+        if (definition.name === 'inbox_read') return remote.rpc({ op: 'inbox', requestId, limit: args.limit, peek: args.peek })
+        if (definition.name === 'artifact_publish') {
+          const bytes = await readWorkspaceFile('/workspace/project', args.source_path ?? args.path), chunks = []
+          for (let offset = 0; offset < bytes.length; offset += FILE_CHUNK_BYTES) chunks.push((await remote.rpc({ op: 'fileChunk', data: bytes.subarray(offset, offset + FILE_CHUNK_BYTES).toString('base64') })).sha256)
+          const sha256 = digest(bytes)
+          await remote.rpc({ op: 'fileAssemble', chunks, sha256, size: bytes.length })
+          blobSha = sha256
+        }
+        const saved = await remote.rpc(blobSha ? { op: 'publishArtifact', requestId, args, blobSha, state: turnState(turn) } : { op: 'tool', requestId, tool: definition.name, args, state: turnState(turn) })
+        return saved.value
+      }, exec)
     } }))
     const nativeRecord = (exec, stage, ok) => remote.rpc({ op: 'native', requestId: 'native-' + digest(agent.id + '/' + exec.callId + '/' + stage),
       callId: exec.callId, tool: exec.name, stage, fingerprint: digest(JSON.stringify(exec.arguments)), ...(stage === 'finished' ? { ok } : {}) })
@@ -102,19 +105,15 @@ export async function applyContainerNode(ctx) {
     await ctx.sessions.flush(agent.session)
     await remote.rpc({ op: 'ready' })
     const unread = store.unread(project, hello.key)
-    const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && e.to?.includes(hello.key))
     const deliver = async text => {
       turn.end = null
       agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'mira-projects-container' } }))
       await agent.whenIdle();await ctx.sessions.flush(agent.session)
       if (turn.error || turn.end !== 'completed') throw turn.error || new Error('DSH did not complete the node turn normally')
     }
-    await deliver(wakeText(project, hello.key, unread, 'container', hello.resume ? '' : project.sessions.get(hello.key)?.continuity ? continuityNotice(project, hello.key) : ''))
-    let nudged = false, unanswered = false
-    if (!turn.platform) { nudged = true;await deliver(NUDGE) }
-    else if (addressed && !turn.replied) { nudged = true;unanswered = true;await deliver(UNANSWERED) }
-    if (!turn.platform) throw new Error('Node wake ended without a platform tool')
-    await remote.rpc({ op: 'complete', turn: { silent: false, nudged, unanswered } })
+    const continuity = !hello.resume && project.sessions.get(hello.key)?.continuity ? continuityNotice(project, hello.key) : ''
+    const receipt = await deliverWake(project, hello.key, unread, 'container', continuity, turn, deliver)
+    await remote.rpc({ op: 'complete', turn: receipt })
     // The supervisor must still verify Docker has stopped before it acknowledges.
     setImmediate(() => process.exit(0))
   }

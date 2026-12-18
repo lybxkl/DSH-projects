@@ -78,11 +78,11 @@ test('Mira answers the one open decision on the owner\'s request, by label or in
 test('accepting through Mira needs the owner\'s confirmation after Mira asked, once, and only for a delivered task', async t => {
   const f = fixture(t)
   const early = f.say('帮我把写简介验收了')
-  await assert.rejects(f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: early }), /先用hub_reply/)
-  f.say('合并后收不回，回「确认」我就去验收', 'assistant')
-  const confirm = f.say('确认')
-  await assert.rejects(f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: confirm }), /不在「待验收」/)
+  await assert.rejects(f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: early }), /待验收|验收前要先/)
   f.deliver()
+  f.say('「写简介」写好了，核对后回复「确认验收」我就去验收', 'assistant')
+  const confirm = f.say('确认验收')
+  await assert.rejects(f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: early }), /待验收|验收前要先|明确回复/)
   await f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: confirm })
   const thread = f.project.threads.get(f.threadId)
   assert.equal(thread.state, 'done')
@@ -102,8 +102,8 @@ test('Mira reads a project event with what its task is now, so a finished task i
   const event = { seq: 9, type: 'project.attention', ref: `${f.projectId}#3`, projectName: '试玩', projectRef: f.projectId, threadId: f.threadId, kind: 'review', text: '「写简介」交付，待验收' }
   const now = threadNow(f.store)
   assert.match(renderHubItem(f.hubStore.get(HUB_ID), event, now), /now="待验收"/)
-  f.say('合并后收不回，回「确认」我就去验收', 'assistant')
-  await f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: f.say('确认') })
+  f.say('「写简介」已经交付，确认验收吗？', 'assistant')
+  await f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: f.say('确认验收') })
   assert.match(renderHubItem(f.hubStore.get(HUB_ID), event, now), /now="已完成，已归档"/, 'the same old event now says the task is done')
   assert.doesNotMatch(renderHubItem(f.hubStore.get(HUB_ID), event), /now=/, 'without a resolver the item is as before')
   assert.match(hubRolePrompt(f.hubStore.get(HUB_ID)), /now=/)
@@ -192,15 +192,15 @@ test('in a task session the executor answers the owner in plain text, and no rol
   const worker = rolePrompt(f.project, workerKey(f.threadId))
   // The executor answers through one outlet: plain text for a direct owner turn, post_message for a woken turn.
   assert.match(worker, /一轮只用一个出口，同一件事不说两遍/)
-  assert.match(worker, /他直接在这里说话的那一轮：直接用文字回答，答完就结束，不用 no_reply/)
-  assert.match(worker, /被 <mira-wake> 唤醒的回合：要说的用一次 post_message 发，没要说的就 no_reply/)
-  assert.match(worker, /每轮新做或更新的成品都要逐份 artifact_publish 或 project_files_write/)
+  assert.match(worker, /直接对话答完即止/)
+  assert.match(worker, /被唤醒需要说明的用一次 post_message，没要说的就 no_reply/)
+  assert.match(worker, /每轮逐份发布成品（artifact_publish 或 project_files_write）/)
   assert.match(worker, /只把本地路径写进消息不算交付/)
-  assert.match(worker, /右侧「交付文件」只显示明确发布过的共享文件/)
-  assert.match(worker, /若因路径未发布而失败，补发布后再带同一批 file_paths 重发/)
+  assert.match(worker, /发布后文件就会进「交付文件」/)
+  assert.match(worker, /发布失败先补发布再带同一批路径重发/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /别讲幕后怎么运作：不说「线程」「群聊」「卡片」「收件箱」「任务消息」/)
-  assert.match(worker, /被 <mira-wake> 唤醒的回合，要让用户知道的事只用平台工具发/)
-  assert.match(worker, /回合里写下的纯文本不算回复，但用户打开这个会话也看得到/)
+  assert.match(worker, /被唤醒需要说明的用一次 post_message/)
+  assert.match(worker, /工具后不再用纯文本复述/)
   assert.doesNotMatch(worker, /谁也看不到/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /不写内部编号：消息 id（m_ 开头）、线程 id（t_ 开头）/)
 })
@@ -277,7 +277,7 @@ test('no roles: a task without an assignee goes to the project\'s one executor, 
   const prompt = rolePrompt(project, COORDINATOR)
   assert.match(prompt, /没有“角色”这一层/)
   assert.match(prompt, /不填 assignee/)
-  assert.match(prompt, /跑在哪台机器上现在还不能选/)
+  assert.match(prompt, /open_thread 提供 computer 参数时/)
   assert.doesNotMatch(prompt, /add_member/)
   // Executors are per task and not in the roster; an older project's stored persona gets the new wording.
   assert.doesNotMatch(prompt, /@执行者（/)
@@ -313,6 +313,7 @@ test('a removed executor stays removed: the next task gets a fresh one, and a na
   assert.deepEqual([project.members.find(m => m.id === EXECUTOR_ID).active, project.members.find(m => m.id === EXECUTOR_ID).modelSelection], [true, { provider: 'ds', model: 'pro' }])
   assert.equal(f.actions.executorOf(project).id, EXECUTOR_ID)
   // The owner removes the project's executor once its task is closed; the next task gets a new one under a fresh id.
+  f.actions.updateCard(project, workerKey(threadId), { state: 'review_ready', summary: '第一件做好了' })
   f.actions.ownerUpdateThread({ projectId, threadId, state: 'done' })
   f.store.append(projectId, { type: 'inbox.acked', key: workerKey(threadId), cursor: project.seq })
   const others = project.members.filter(m => m.kind === 'assistant' && m.active !== false && m.id !== EXECUTOR_ID).map(({ id, name, role, persona }) => ({ id, name, role, persona }))
@@ -378,7 +379,7 @@ test('a coordinator citation resolves the native user message to its project rec
 test('reopening a closed task tells its executor, except for its own continuation or a direct native owner turn', t => {
   const f = fixture(t), thread = f.project.threads.get(f.threadId), key = workerKey(f.threadId)
   const reopened = since => f.project.events.find(event => event.type === 'thread.reopened' && event.seq > since)
-  const close = () => { f.actions.ownerUpdateThread({ projectId: f.projectId, threadId: f.threadId, state: 'done' });return f.project.seq }
+  const close = () => { f.actions.updateCard(f.project, key, { state: 'review_ready', summary: '做好了，待验收' });f.actions.ownerUpdateThread({ projectId: f.projectId, threadId: f.threadId, state: 'done' });return f.project.seq }
   let since = close()
   f.actions.ownerPost({ projectId: f.projectId, threadId: f.threadId, text: '再补一处' })
   let event = reopened(since)
@@ -416,7 +417,9 @@ test('words the owner types in the project conversation are recorded as the owne
   assert.equal(f.store.unread(f.project, COORDINATOR).some(e => e.messageId === messageId), false)
   // A thread message is not "latest" for the project conversation.
   f.actions.mirrorNativeMessage({ projectId: f.projectId, threadId: f.threadId, text: '这是任务里的话' })
-  const { threadId } = f.actions.openThread(f.project, { title: '改首页文案', brief: '改短', assignee: '工程师', cite_message_ids: ['latest'] })
+  assert.throws(() => f.actions.openThread(f.project, { title: '未认领', brief: '改短', assignee: '工程师', cite_message_ids: ['latest'] }), /这一轮里没有用户消息/)
+  f.driver.currentOwnerMessage = () => ({ projectId: f.projectId, messageId })
+  const { threadId } = f.actions.openThread(f.project, { title: '改首页文案', brief: '改短', assignee: '工程师', cite_message_ids: ['latest'] }, { agentId: 'coord-native-test' })
   assert.deepEqual(f.project.threads.get(threadId).cited.map(c => c.id), [messageId])
   assert.equal(f.project.threads.get(threadId).cited[0].text, '帮我把首页文案改短一点', 'the words are frozen with the task')
   // Nothing typed yet in a project's conversation: "latest" refuses rather than quietly citing nothing.
@@ -437,8 +440,8 @@ test('in its own conversation the project assistant speaks in plain text every t
   assert.match(worker, /一轮只用一个出口，同一件事不说两遍/)
   const event = f.actions.ownerPost({ projectId: f.projectId, text: '进展怎么样' })
   const unread = f.store.unread(f.project, COORDINATOR)
-  assert.match(wakeText(f.project, COORDINATOR, unread, 'message'), /你写的文字用户看得到：要对他说的直接用文字说/)
-  assert.match(wakeText(f.project, workerKey(f.threadId), unread, 'message'), /要让用户知道的事用 post_message 发，发完用 no_reply 结束这一轮/)
+  assert.match(wakeText(f.project, COORDINATOR, unread, 'message'), /你写的文字用户看得到：需要回复时直接用文字说/)
+  assert.match(wakeText(f.project, workerKey(f.threadId), unread, 'message'), /仅进展或问答用 post_message。需说明时只发一次，之后用 no_reply/)
   void event
   // Only a turn's final answer counts: text that comes with a tool call is the model thinking aloud.
   assert.equal(finalText({ content: [{ type: 'text', text: '我先看看' }, { type: 'tool-call', id: 'c', name: 'list_threads' }] }), '')
@@ -472,10 +475,10 @@ test('Mira\'s conversation is her own DSH session: words typed there are the own
   assert.deepEqual([event.author.kind, event.trust, event.native], ['human', 'principal', true])
   assert.deepEqual(event.to, [])
   // Before she has said anything, "latest" cannot confirm an acceptance.
-  await assert.rejects(f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: 'latest' }), /先用hub_reply/)
-  const reply = f.personal.mirrorReply({ text: '合并后收不回，回「确认」我就去验收' })
+  await assert.rejects(f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: 'latest' }), /验收前要先/)
+  const reply = f.personal.mirrorReply({ text: '「写简介」已经交付，确认验收吗？' })
   assert.equal(hub.events.find(e => e.messageId === reply.messageId).author.id, MIRA)
-  f.personal.mirrorNative({ text: '确认' })
+  f.personal.mirrorNative({ text: '确认验收' })
   await f.personal.acceptTask({ projectId: f.projectId, threadId: f.threadId, confirmMessageId: 'latest' })
   assert.equal(f.project.threads.get(f.threadId).state, 'done')
   assert.match(f.personal.snapshot().actions.at(-1).sourceMessageId, /^m_/, '"latest" is recorded as the real message')

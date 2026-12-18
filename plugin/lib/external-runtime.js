@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -10,6 +10,7 @@ import { defaultFolder, folderName as folderNameFor } from './folders.js'
 import { COMPUTER_EXECUTORS, COMPUTER_PLATFORMS, placeOf, cutNotice } from './computers.js'
 import { decodeFileChunk } from './files.js'
 import { launch, killPid } from '../computer/system.mjs'
+import { isReadOnlyEnvelope } from './workspace-lease.js'
 
 /** Run by this file's own launchers; they also have a takeover command for a terminal. */
 export const LEGACY_PROVIDERS = ['claude', 'codex']
@@ -37,7 +38,7 @@ const SIGNED_OUT = /refresh token|access token|sign(ed)? ?in|log(ged)? ?(in|out)
 
 /** The runner's sign-in failure, said as what happened and the way out; other errors unchanged. */
 export function signInError(runtime, error, computer = null) {
-  if (error?.lost || !EXTERNAL_PROVIDERS.includes(runtime) || !SIGNED_OUT.test(String(error?.message ?? error))) return error
+  if (error?.stale || error?.lost || error?.cancelled || !EXTERNAL_PROVIDERS.includes(runtime) || !SIGNED_OUT.test(String(error?.message ?? error))) return error
   const label = RUNTIME_LABELS[runtime]
   if (computer) return new Error(`「${computer}」上的 ${label} 没登录或登录已过期。在那台电脑上${runtime === 'codex' ? '打开终端运行 codex login' : `打开终端运行 ${runtime}，再输入 /login`}，登录后再试；或者在任务里把执行方式换回 DSH。`, { cause: error })
   return new Error(`这台机器上的 ${label} 没登录或登录已过期。${runtime === 'codex' ? '在这台机器上运行 codex login 重新登录' : `在这台机器上重新登录 ${label} `}后再试，或者在任务里把执行方式换回 DSH。`, { cause: error })
@@ -47,6 +48,28 @@ export function signInError(runtime, error, computer = null) {
 const RUNNER_TOOL = ({ role, hands }) => hands !== true && (role === 'any' || role === 'worker' || role === 'project')
 const MCP_PATH = fileURLToPath(new URL('./external-mcp.js', import.meta.url))
 const MAX_ERROR = 4000
+const deliveryHint = '交付前先发布成品；若有 complete_delivery，用它一次提交说明、附件和待验收状态，不要重复发消息；没有时使用 post_message 和 update_card。'
+
+function checkRunnerAccess(project, key) {
+  if (key.startsWith('w:') && isReadOnlyEnvelope(project.threads?.get(key.slice(2))?.envelope)) throw new Error('这是只读任务，外部执行者无法保证只读。请在任务里切换为 DSH 后重试。')
+}
+
+// A retried MCP request can arrive before its first execution resolves. Share the outcome, not the side effect.
+function oncePerCall() {
+  const calls = new Map()
+  return (id, input, execute) => {
+    const fingerprint = createHash('sha256').update(JSON.stringify(input)).digest('hex')
+    const known = calls.get(id)
+    if (known) {
+      if (known.fingerprint !== fingerprint) throw new Error('同一工具调用编号的参数不一致')
+      return known.promise
+    }
+    if (calls.size >= 2048) throw new Error('本轮工具调用过多，请开启下一轮')
+    const promise = Promise.resolve().then(execute)
+    calls.set(id, { fingerprint, promise })
+    return promise
+  }
+}
 /** Said to a runner that picks its own earlier session of this task back up, in place of the "new session" notice. */
 export const RETURN_NOTICE = '## 回到这个任务\n这个任务之前由你做过一段，现在又交回给你。你自己的对话记录还在，但你不在的这段时间里，别的执行者可能动过任务卡和工作区，项目配置也可能改过（以这次给你的角色说明为准）。先 inbox_read，再看任务卡和工作区现在的样子，然后接着做；不用在回复里宣布这件事。'
 
@@ -333,6 +356,7 @@ export class ExternalRuntime {
   }
 
   ensure(project, key) {
+    checkRunnerAccess(project, key)
     const provider = this.provider(project, key)
     if (!EXTERNAL_PROVIDERS.includes(provider)) throw new Error('这个成员没有配置外部 runtime')
     const previous = project.sessions.get(key), node = placeOf(project, key) ?? 'local'
@@ -368,8 +392,26 @@ export class ExternalRuntime {
     }))
   }
 
+  assertCurrent(project, key, binding) {
+    if (this.stopped) throw new Error('外部 runtime 已停止')
+    checkRunnerAccess(project, key)
+    if (project.sessions.get(key)?.sessionId !== binding.sessionId || this.provider(project, key) !== binding.runtime
+      || (placeOf(project, key) ?? 'local') !== (binding.node ?? 'local') || project.threads.get(key.slice(2))?.heldAt) {
+      throw Object.assign(new Error('任务已切换执行方式或由用户接管，旧执行者不能继续操作'), { stale: true })
+    }
+  }
+
   async startBridge(project, key, binding) {
     const dir = mkdtempSync(join(tmpdir(), 'mira-runtime-'))
+    try {
+      return await this.listen(project, key, binding, dir)
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true })
+      throw error
+    }
+  }
+
+  async listen(project, key, binding, dir) {
     // chmod on the temp directory is a POSIX hardening step; Windows named pipes carry their own ACL.
     if (process.platform !== 'win32') chmodSync(dir, 0o700)
     const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\mira-runtime-${randomUUID()}` : join(dir, 'bridge.sock')
@@ -379,7 +421,7 @@ export class ExternalRuntime {
     writeFileSync(configPath, JSON.stringify({ mcpServers: { 'mira-project': {
       command: process.execPath, args: [MCP_PATH, socketPath],
     } } }), { mode: 0o600 })
-    const callPrefix = randomUUID()
+    const bridgePrefix = randomUUID(), bridgeOnce = oncePerCall()
     const tools = this.tools.filter(tool => RUNNER_TOOL(tool))
     const server = createServer(async (req, res) => {
       const reply = (status, value) => {
@@ -391,6 +433,7 @@ export class ExternalRuntime {
         if (req.url === '/tools') { reply(200, { tools: this.toolList(key) }); return }
         if (req.url !== '/call') { reply(404, { error: 'not found' }); return }
         let body = ''
+        req.setEncoding('utf8')
         for await (const chunk of req) {
           body += chunk
           if (body.length > 1_000_000) throw new Error('工具请求过大')
@@ -398,8 +441,13 @@ export class ExternalRuntime {
         const input = JSON.parse(body)
         const tool = tools.find(({ definition }) => definition.name === input.name)
         if (!tool) throw new Error('这个工具不对当前执行者开放')
-        const value = await tool.definition.execute(input.args ?? {}, {
-          agent: { id: binding.sessionId }, callId: `external-${callPrefix}-${input.clientId ?? 'native'}-${input.callId || randomUUID()}`, concludeTurn() {},
+        // A bridge may outlive one round for terminal takeover: scope dedup and capability checks to its current owner.
+        const current = this.active.get(`${project.id}|${key}`), once = current?.once ?? bridgeOnce
+        const prefix = current?.callPrefix ?? bridgePrefix
+        const callId = `external-${prefix}-${input.clientId ?? 'native'}-${input.callId ?? randomUUID()}`
+        const value = await once(callId, input, () => {
+          this.checkCall(project, key, binding, current, input.name)
+          return tool.definition.execute(input.args ?? {}, { agent: { id: binding.sessionId }, callId, concludeTurn() {} })
         })
         // A material read returns an envelope plus (for DSH only) a picture; MCP carries text, so the envelope is the answer.
         const text = toolText(value)
@@ -412,7 +460,8 @@ export class ExternalRuntime {
       server.once('error', reject)
       server.listen(socketPath, () => { server.removeListener('error', reject); resolve() })
     })
-    if (process.platform !== 'win32') chmodSync(socketPath, 0o600)
+    try { if (process.platform !== 'win32') chmodSync(socketPath, 0o600) }
+    catch (error) { await new Promise(resolve => server.close(() => resolve()));throw error }
     return {
       socketPath, configPath, closed: false,
       close: async function () {
@@ -425,14 +474,32 @@ export class ExternalRuntime {
     }
   }
 
+  checkCall(project, key, binding, slot, name) {
+    this.assertCurrent(project, key, binding)
+    if (this.active.get(`${project.id}|${key}`) !== slot) throw new Error('该执行轮次已结束')
+    if (!slot) return // an explicitly requested terminal takeover
+    slot.started = true
+    if (slot.needsRead && !slot.turn.readThrough && name !== 'inbox_read') throw new Error('请先用 inbox_read 读取本轮消息（不要使用 peek）')
+  }
+
   async bridgeFor(project, key, binding) {
     const id = `${project.id}|${key}|${binding.sessionId}`
-    if (!this.bridges.has(id)) this.bridges.set(id, LEGACY_PROVIDERS.includes(binding.runtime) || OAR_SOCKET_PROVIDERS.includes(binding.runtime) ? await this.startBridge(project, key, binding) : await this.serveForOar(binding))
+    if (!this.bridges.has(id)) {
+      const bridge = LEGACY_PROVIDERS.includes(binding.runtime) || OAR_SOCKET_PROVIDERS.includes(binding.runtime)
+        ? await this.startBridge(project, key, binding) : await this.serveForOar(binding, project, key)
+      try {
+        this.assertCurrent(project, key, binding)
+        if (!this.bridges.has(id)) this.bridges.set(id, bridge)
+      } finally {
+        if (this.bridges.get(id) !== bridge) await bridge.close()
+      }
+    }
     return this.bridges.get(id)
   }
 
   /** The project tools for a runner oar starts: oar serves them on 127.0.0.1 behind a random token, over MCP. */
-  async serveForOar(binding) {
+  async serveForOar(binding, project, key) {
+    const slot = this.active.get(`${project.id}|${key}`)
     const oar = await this.loadOar()
     if (!oar?.serveMcpTools) throw new Error(`这台机器上没有 oar，用不了 ${RUNTIME_LABELS[binding.runtime]}`)
     const callPrefix = randomUUID()
@@ -441,13 +508,15 @@ export class ExternalRuntime {
       description: definition.description ?? '',
       inputSchema: jsonSchema(definition.parameters),
       handler: async input => {
+        const current = this.active.get(`${project.id}|${key}`)
+        this.checkCall(project, key, binding, current, definition.name)
         const value = await definition.execute(input ?? {}, { agent: { id: binding.sessionId }, callId: `external-${callPrefix}-oar-${randomUUID()}`, concludeTurn() {} })
         return toolText(value)
       },
     }))
     const served = await oar.serveMcpTools({
       name: 'mira-project', tools,
-      instructions: '这些工具只操作当前项目任务。被唤醒后先 inbox_read；对用户说话用 post_message；交付用 update_card。',
+      instructions: '这些工具只操作当前项目任务。先 inbox_read；对用户说话用 post_message。' + deliveryHint,
     })
     return { served, closed: false, close: async function () { if (this.closed) return; this.closed = true; await served.close?.() } }
   }
@@ -455,8 +524,8 @@ export class ExternalRuntime {
   async closeBridges(projectId, key, keepSessionId) {
     for (const [id, bridge] of this.bridges) {
       if (!id.startsWith(`${projectId}|${key}|`) || id.endsWith(`|${keepSessionId}`)) continue
-      await bridge.close().catch(() => {})
       this.bridges.delete(id)
+      await bridge.close().catch(() => {})
     }
   }
 
@@ -525,11 +594,15 @@ export class ExternalRuntime {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-MAX_ERROR) })
+    const timeout = () => {
+      if (active) active.started = true // no safe resume retry once a process timed out
+      kill()
+    }
     const resetInactivity = () => {
       clearTimeout(inactivity)
-      inactivity = setTimeout(kill, this.inactivityMs)
+      inactivity = setTimeout(timeout, this.inactivityMs)
     }
-    timer = setTimeout(kill, this.timeoutMs)
+    timer = setTimeout(timeout, this.timeoutMs)
     resetInactivity()
     try {
       const result = await new Promise((resolve, reject) => {
@@ -570,8 +643,8 @@ export class ExternalRuntime {
       if (event.type === 'assistant') {
         const blocks = event.message?.content ?? []
         for (const block of blocks) {
-          if (block.type === 'text' && block.text) output = block.text
-          if (block.type === 'tool_use') this.noteEvent(project, key, 'tool', { tool: block.name, input: block.input })
+          if (block.type === 'text' && block.text) output += block.text
+          if (block.type === 'tool_use') { output = '';this.noteEvent(project, key, 'tool', { tool: block.name, input: block.input }) }
         }
       }
       if (event.type === 'control_request') {
@@ -583,13 +656,13 @@ export class ExternalRuntime {
       }
       if (event.type === 'result') {
         sawResult = true
-        if (event.result) output = event.result
-        if (event.is_error) resultError = event.result || 'Claude Code 返回了错误'
+        if (typeof event.result === 'string' && event.result) output = event.result
+        if (event.is_error || (event.subtype && event.subtype !== 'success')) resultError = event.result || 'Claude Code 返回了错误'
         child.stdin.end()
       }
     }, child => {
       child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: prompt }] } }) + '\n')
-    }).catch(error => { throw resultError ? new Error(resultError) : error })
+    }).catch(error => { throw resultError && !/No conversation found/i.test(error.message) ? new Error(resultError) : error })
     if (!sawResult) throw new Error('Claude Code 没有返回完整回合')
     if (resultError) throw new Error(resultError)
     return { output }
@@ -601,7 +674,7 @@ export class ExternalRuntime {
     const model = this.modelFor(project, key, 'codex')
     if (model) args.push('-m', model)
     args.push('--json', '--dangerously-bypass-approvals-and-sandbox', ...codexMcpArgs(bridge.socketPath), prompt)
-    let output = '', failure = ''
+    let output = '', failure = '', completed = false
     await this.runProcess(project, key, binding, this.executables.codex, args, cwd, line => {
       const event = JSON.parse(line)
       if (event.type !== 'error' && event.type !== 'turn.failed') this.started(project, key)
@@ -609,15 +682,16 @@ export class ExternalRuntime {
       if (event.type === 'item.completed') {
         const item = event.item ?? {}
         if (item.item_type === 'agentMessage' || item.item_type === 'agent_message' || item.type === 'agent_message') {
-          if (item.text) output = item.text
-        } else this.noteEvent(project, key, 'tool', item)
+          output = item.text ?? ''
+        } else { output = '';this.noteEvent(project, key, 'tool', item) }
       }
       if (event.type === 'turn.failed') failure = event.error?.message || 'Codex 返回了错误'
       if (event.type === 'error') failure = event.message || failure
       // A dropped connection Codex picks up again by itself is an `error` event too; the turn's own verdict comes last.
-      if (event.type === 'turn.completed') failure = ''
+      if (event.type === 'turn.completed') { failure = '';completed = true }
     }, child => child.stdin.end()).catch(error => { throw failure ? new Error(failure) : error })
     if (failure) throw new Error(failure)
+    if (!completed) throw new Error('Codex 没有返回完整回合')
     return { output }
   }
 
@@ -641,27 +715,28 @@ export class ExternalRuntime {
     })
     const slot = this.active.get(`${project.id}|${key}`)
     if (slot) slot.session = session
-    this.noteSession(project, key, binding, session.id, cwd, bridge)
-    // What it said last, after its last tool call: its answer, as the legacy launchers take the final message.
-    let output = '', current = ''
-    const unsubscribe = session.events(event => {
-      if (Array.isArray(event.agentPath) && event.agentPath.length > 0) return
-      if (event.kind === 'text_delta') { this.started(project, key); current += event.text ?? '' }
-      else if (event.kind === 'tool_call_started') {
-        this.started(project, key)
-        if (current.trim()) output = current
-        current = ''
-        this.noteEvent(project, key, 'tool', { tool: event.tool, input: event.input })
-      } else if (event.kind === 'turn_ended' && current.trim()) { output = current; current = '' }
-    }, { coalesceText: true })
+    let unsubscribe, output = '', current = '', usedTool = false
     try {
+      slot?.dispatch()
+      this.noteSession(project, key, binding, session.id, cwd, bridge)
+      unsubscribe = session.events(event => {
+        if (Array.isArray(event.agentPath) && event.agentPath.length > 0) return
+        if (event.kind === 'text_delta') { this.started(project, key); current += event.text ?? '' }
+        else if (event.kind === 'tool_call_started') {
+          this.started(project, key)
+          usedTool = true;output = ''
+          current = ''
+          this.noteEvent(project, key, 'tool', { tool: event.tool, input: event.input })
+        } else if (event.kind === 'turn_ended' && current.trim()) { output = current; current = '' }
+      }, { coalesceText: true })
       const run = await oar.promptAndWait(session, prompt, { timeoutMs: this.timeoutMs })
       if (current.trim()) output = current
       if (run.kind === 'rejected') throw new Error(`${label} 没有接这一轮：${run.reason}`)
       if (run.kind === 'interrupted') throw new Error(`${label} 这一轮超时，已经停下`)
       if (run.kind === 'ended' && run.outcome?.kind === 'failed') throw new Error(`${label} 执行失败：${run.outcome.reason ?? run.outcome.failure ?? '没有给原因'}`)
       if (run.kind === 'ended' && run.outcome?.kind === 'aborted') throw new Error(`${label} 这一轮被中止了`)
-      return { output: output || (typeof run.text === 'string' ? run.text : '') }
+      if (run.kind !== 'ended' || run.outcome?.kind !== 'completed') throw new Error(`${label} 没有返回完整回合`)
+      return { output: output || (!usedTool && typeof run.text === 'string' ? run.text : '') }
     } finally {
       try { unsubscribe?.() } catch { /* already closed */ }
       await session.dispose().catch(() => {})
@@ -669,28 +744,44 @@ export class ExternalRuntime {
     }
   }
 
-  async run({ project, key, unread, reason, notice, addressed }) {
+  async run({ project, key, unread = [], reason, notice, addressed, beforeDispatch }) {
     if (this.stopped) throw new Error('外部 runtime 已停止')
     const place = placeOf(project, key)
     if (place && !this.computers) throw new Error('当前环境没有开启电脑')
+    const id = `${project.id}|${key}`
+    if (this.active.has(id)) throw new Error('这个任务已有外部执行者在运行')
     const { binding, continuity, returning } = this.ensure(project, key)
-    const thread = project.threads.get(key.slice(2))
     const cwd = place ? null : this.folderFor(project, key, binding)
     if (cwd) mkdirSync(cwd, { recursive: true })
-    const turn = { projectId: project.id, key, platform: false, replied: false, readThrough: 0 }
+    const turn = { projectId: project.id, key, platform: false, replied: false, readThrough: 0,
+      wokenBy: [...new Set(unread.map(e => e.threadId).filter(Boolean))],
+      ownerWords: unread.filter(e => e.type === 'message.posted' && e.author?.kind === 'human' && e.threadId === key.slice(2)).map(e => e.messageId) }
+    const slot = { child: null, started: false, dispatched: false, remote: null, needsRead: unread.length > 0, turn, once: oncePerCall(), callPrefix: randomUUID(), dispatch: () => {
+      this.assertCurrent(project, key, binding)
+      beforeDispatch?.(turn)
+      slot.dispatched = true
+    } }
+    const bridgeId = `${project.id}|${key}|${binding.sessionId}`, hadBridge = this.bridges.has(bridgeId)
+    this.active.set(id, slot)
     this.driver.turns.set(binding.sessionId, turn)
-    await this.closeBridges(project.id, key, binding.sessionId)
-    const bridge = place ? null : await this.bridgeFor(project, key, binding)
-    const slot = { child: null, started: false, remote: null }, cut = place ? cutNotice(project, key) : ''
-    this.active.set(`${project.id}|${key}`, slot)
     try {
-      const attempt = (extra, resume) => {
+      await this.closeBridges(project.id, key, binding.sessionId)
+      this.assertCurrent(project, key, binding)
+      const bridge = place ? null : await this.bridgeFor(project, key, binding)
+      const cut = place ? cutNotice(project, key) : ''
+      const names = new Set(this.toolList(key).map(tool => tool.name))
+      const attempt = async (extra, resume) => {
         const prompt = [
           this.driver.text.rolePrompt(project, key),
-          `你这次由 ${RUNTIME_LABELS[binding.runtime]} 执行${place ? `，跑在用户的电脑「${this.computers.get(place)?.name ?? ''}」（${COMPUTER_PLATFORMS[this.computers.get(place)?.platform] ?? ''}）上，当前文件夹就是这个项目在这台电脑上的文件夹` : ''}。平台工具在名为 mira-project 的 MCP 服务里。先 inbox_read 读取收件箱。最终文字不会自动进入项目记录；要对用户说就用 post_message，要更新任务就用 update_card，不需要回复就用 no_reply。要交文件，先把工作目录里的成品 artifact_publish 或 project_files_write（发布后进「交付文件」），再用 post_message 的 file_paths 附上；只发本地路径不算交付。用户随原话发来的图片和文件用 project_materials 看清单、project_material_read 读：文本直接读；图片和二进制文件在能落盘时会给一份工作目录里的副本路径，以工具返回为准，副本在 .mira-materials/ 下。你只能操作当前任务。${place ? '只在当前文件夹里改东西。做好的文件要交到项目里用 artifact_publish，source_path 写相对当前文件夹的路径；要用项目的共享文件，用 project_files_fetch 取到当前文件夹。' : ''}`,
+          `你这次由 ${RUNTIME_LABELS[binding.runtime]} 执行${place ? `，跑在用户的电脑「${this.computers.get(place)?.name ?? ''}」（${COMPUTER_PLATFORMS[this.computers.get(place)?.platform] ?? ''}）上，当前文件夹就是这个项目在这台电脑上的文件夹` : ''}。平台工具在名为 mira-project 的 MCP 服务里。先 inbox_read 读取本轮消息，不用 peek。用 post_message 回复，确实无需回复才用 no_reply。没有平台回复时会将最终文字作为普通消息补发一次，不会据此标记交付。你只能操作当前任务。`,
+          deliveryHint,
+          names.has('artifact_publish') && '文件先 artifact_publish（source_path 必须相对当前文件夹）或 project_files_write，再在交付时带上 file_paths。本地路径不是交付。',
+          names.has('project_material_read') && '用 project_materials 和 project_material_read 核实材料。此通道只返回文本；图片、二进制文件能否在当前工作区打开以返回的副本路径为准，未读到要说明。',
+          place && '只在当前文件夹里改东西。' + (this.files ? '用 project_files_fetch 将共享文件取到当前文件夹。' : ''),
           this.computers?.hereText?.('executor'),
           this.driver.text.wakeText(project, key, unread, reason, extra),
         ].filter(Boolean).join('\n\n')
+        if (place || LEGACY_PROVIDERS.includes(binding.runtime)) slot.dispatch()
         if (place) return this.runOnComputer(project, key, binding, prompt, place, resume)
         if (binding.runtime === 'claude') return this.runClaude(project, key, binding, prompt, cwd, bridge, resume)
         if (binding.runtime === 'codex') return this.runCodex(project, key, binding, prompt, cwd, bridge, resume)
@@ -705,20 +796,31 @@ export class ExternalRuntime {
         // up before doing anything: start a fresh one, once. A failure after it got going is a real failure.
         // A cancelled/timed-out round was accepted already (or waited in the computer's queue): starting a fresh session
         // would submit duplicate work and drop continuity. Only a fast refusal before any work keeps the fresh retry.
-        if (!resume || slot.started || this.stopped || error?.lost || error?.cancelled) throw signInError(binding.runtime, error, place ? this.computers.get(place)?.name : null)
+        const refused = /no such session|no conversation found|(?:conversation|session|thread|rollout).{0,40}(?:not found|does not exist)|找不到.{0,16}会话/i.test(error?.message ?? '')
+        if (!resume || !refused || slot.started || this.stopped || error?.started || error?.stale || error?.lost || error?.cancelled) throw signInError(binding.runtime, error, place ? this.computers.get(place)?.name : null)
         this.ctx.logger?.warn?.(`${RUNTIME_LABELS[binding.runtime]} 没能接上原来的会话，改为新开一个`, error)
         result = await attempt([this.driver.text.continuityNotice(project, key), cut].filter(Boolean).join('\n\n'), null).catch(error => { throw signInError(binding.runtime, error, place ? this.computers.get(place)?.name : null) })
       }
-      if (addressed && !turn.replied && result.output.trim()) {
-        this.actions.assistantPost(project, key, result.output)
+      this.assertCurrent(project, key, binding)
+      if (slot.needsRead && !turn.readThrough) throw new Error('外部执行者没有通过 inbox_read 读取本轮消息，消息仍未确认，请重试')
+      if (turn.deliveryFailed) throw new Error('外部执行者未成功交付，请核对交付记录后重试')
+      const output = typeof result?.output === 'string' ? result.output.trim() : ''
+      if (!turn.replied && output) {
+        this.actions.assistantPost(project, key, output)
         turn.platform = true
         turn.replied = true
       }
-      this.noteEvent(project, key, 'result', result.output)
-      return { binding, turn, unanswered: addressed && !turn.replied }
+      if (!turn.platform || ((addressed || turn.published) && !turn.replied)) throw new Error('外部执行者没有给出有效回复，请重试或切换执行方式')
+      this.noteEvent(project, key, 'result', output)
+      return { binding, turn, unanswered: false }
     } finally {
       this.driver.turns.delete(binding.sessionId)
-      this.active.delete(`${project.id}|${key}`)
+      this.active.delete(id)
+      // A bridge opened for a dispatch that never happened must not stay reachable. Keep a terminal takeover bridge.
+      if (!place && !hadBridge && !slot.dispatched) {
+        const bridge = this.bridges.get(bridgeId)
+        if (bridge) { this.bridges.delete(bridgeId); await bridge.close().catch(() => {}) }
+      }
     }
   }
 
@@ -742,7 +844,7 @@ export class ExternalRuntime {
       guard.unref?.()
     }
     const run = this.computers.startRun(place, {
-      projectId: project.id, key, context: { binding },
+      projectId: project.id, key, context: { binding, slot, once: oncePerCall() },
       job: {
         runtime: binding.runtime, prompt, ...(model ? { model } : {}), ...(resume ? { resume } : {}),
         folder: project.computers?.get(place)?.folderId ?? null, project: { id: project.id, name: folderNameFor(project) },
@@ -779,14 +881,21 @@ export class ExternalRuntime {
 
   /** The agent there calls a project tool. A file it publishes was sent up in pieces first (`upload`). */
   async remoteCall(run, { name, args, callId, upload }) {
-    const { binding } = run.context, project = this.store.get(run.projectId)
-    const id = `external-${run.id}-${typeof callId === 'string' && callId ? callId.slice(0, 120) : randomUUID()}`
+    const { binding, slot, once } = run.context, project = this.store.get(run.projectId)
+    const id = `external-${run.id}-${typeof callId === 'string' && callId ? callId : randomUUID()}`
+    return once(id, { name, args, upload }, () => {
+      this.checkCall(project, run.key, binding, slot, name)
+      return this.remoteTool(project, run, binding, id, name, args, upload)
+    })
+  }
+
+  async remoteTool(project, run, binding, id, name, args, upload) {
     if (name === 'artifact_publish') {
       if (!this.files) throw new Error('项目文件服务尚未就绪')
       if (!upload || typeof upload !== 'object') throw new Error('没有收到要发布的文件')
       const file = await this.files.commitUpload(project.id, run.key, { path: args?.path, expected_revision: args?.expected_revision, chunks: upload.chunks, sha256: upload.sha256, size: upload.size, requestId: id.slice(0, 160) })
       const turn = this.driver.turnOf(binding.sessionId)
-      if (turn) turn.platform = true
+      if (turn) { turn.platform = true;turn.published = true }
       this.store.append(project.id, { type: 'tool.called', key: run.key, tool: name, ok: true, ms: 0 })
       return JSON.stringify(file)
     }
@@ -812,6 +921,7 @@ export class ExternalRuntime {
    * Made when asked for, because the bridge it points at does not outlive a restart of this process.
    */
   async takeover(project, key) {
+    checkRunnerAccess(project, key)
     if (this.stopped) throw new Error('外部 runtime 已停止')
     const binding = project.sessions.get(key)
     if (!binding || !LEGACY_PROVIDERS.includes(binding.runtime) || !binding.externalSessionId) throw new Error('这个任务还没有可以接着做的 Claude Code / Codex 会话')

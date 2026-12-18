@@ -7,7 +7,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { ProjectStore, COORDINATOR, MIRA, DEFAULT_MEMBERS } from '../store.js'
 import { Actions } from '../actions.js'
 import { createTools, visibleTo } from '../tools.js'
-import { renderItem } from '../protocol.js'
+import { renderItem, taskContext, taskDigest } from '../protocol.js'
+import { allowedTool } from './wake.js'
 import { planMiraWake } from '../mira.js'
 import { RuntimeError, inputBatch } from './postgres.js'
 import { ProjectFiles, decodeFileChunk } from '../files.js'
@@ -41,6 +42,8 @@ class CommandStore extends ProjectStore {
     this.apply(committed);this.pending.push(committed)
     return committed
   }
+  // The enclosing DB transaction, not ProjectStore’s JSONL writer, owns the batch.
+  appendBatch(projectId, events) { return events.map(event => this.append(projectId, event)) }
   createProject({ name, instructions, members = DEFAULT_MEMBERS }) {
     return this.append(this.projectId, {
       type: 'project.created', name, instructions, nonce: randomBytes(4).toString('hex'),
@@ -89,7 +92,7 @@ export class ProjectControl {
     return rt.transaction(async c => {
       if (authorize) await authorize(c)
       const head = await rt.head(c, projectId, actor.kind === 'owner' && input.op === 'createProject')
-      if (lease) await rt.lockLease(c, lease)
+      const target = lease ? await rt.lockLease(c, lease) : null
       const at = Number((await c.query('SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS at')).rows[0].at)
       const store = await this.projection(c, projectId, at)
       if (actor.kind === 'session') this.session(store, lease, actor.sessionId)
@@ -97,8 +100,24 @@ export class ProjectControl {
       // successful execution (e.g. the decision has already been answered).
       const replay = await rt.command(c, projectId, requestId, fingerprint)
       if (replay) return replay
-      if (expectedSeq !== undefined && head !== expectedSeq) throw new RuntimeError('HEAD_CONFLICT', '项目已变化，请刷新后重试')
       const turn = { platform: false, replied: false, concluded: false }
+      if (actor.kind === 'session') {
+        // Reconstruct only the lease's actually observed messages; not a later message or a peek.
+        const project = store.get(projectId), key = lease.key
+        const heard = store.unread(project, key).filter(e => e.seq <= Number(target.read_through))
+        turn.projectId = projectId; turn.key = key; turn.readThrough = Number(target.read_through)
+        turn.wokenBy = [...new Set(heard.map(e => e.threadId).filter(Boolean))]
+        const own = key === COORDINATOR ? undefined : key.startsWith('w:') ? key.slice(2) : null
+        turn.ownerWords = heard.filter(e => e.type === 'message.posted' && e.author?.kind === 'human' && own === undefined ? !e.threadId : e.threadId === own).map(e => e.messageId)
+      }
+      if (expectedSeq !== undefined && head !== expectedSeq) throw new RuntimeError('HEAD_CONFLICT', '项目已变化，请刷新后重试')
+      if (actor.kind === 'session' && input.state && typeof input.state === 'object' && !Array.isArray(input.state)) {
+        const prior = input.state
+        if (prior.published === true) turn.published = true
+        if (prior.deliveryFailed === true) turn.deliveryFailed = true
+        if (Number.isSafeInteger(prior.lastPostSeq) && prior.lastPostSeq >= 0) turn.lastPostSeq = prior.lastPostSeq
+        if (prior.delivery && typeof prior.delivery === 'object' && !Array.isArray(prior.delivery)) turn.delivery = prior.delivery
+      }
       const driver = { deliver() {}, turnOf: () => turn, status: () => 'idle' }
       const files = this.blobs ? new ProjectFiles(store, driver, { blobs: this.blobs, uploadedArtifact }) : null
       const actions = new Actions(store, driver, { files })
@@ -126,6 +145,7 @@ export class ProjectControl {
           }
           case 'forgetMemory': value = actions.memoryForget({ ...input, projectId });break
           default: throw new RuntimeError('UNSUPPORTED', '此运行时尚不支持该 owner 操作')
+          if (!allowedTool(store.get(projectId), lease.key, input.tool)) deny('只读任务不允许执行命令或修改文件')
         }
       } else if (actor.kind === 'host') {
         if (input.op === 'sessionReady') {
@@ -165,9 +185,13 @@ export class ProjectControl {
         const selected = definitions.find(t => t.definition.name === input.tool)
         const agent = { id: actor.sessionId }
         if (!selected || !visibleTo(store, selected.role)({ agent })) deny('当前角色不能调用这个工具')
+        if (!allowedTool(store.get(projectId), lease.key, input.tool)) deny('只读任务不允许执行命令或修改文件')
+        if (input.tool === 'artifact_publish' && !uploadedArtifact) deny('需要从节点上传文件后再发布')
         if (input.tool === 'update_card' && input.args?.state === 'done') deny('线程完成需要用户验收')
-        const result = await selected.definition.execute(input.args ?? {}, { agent, concludeTurn: () => { turn.concluded = true } })
-        value = { result, platform: turn.platform, replied: turn.replied, concluded: turn.concluded }
+        const result = await selected.definition.execute(input.args ?? {}, { agent, callId: requestId, concludeTurn: () => { turn.concluded = true } })
+        value = { result, platform: turn.platform, replied: turn.replied, concluded: turn.concluded, ...(turn.published ? { published: true } : {}),
+          ...(Number.isSafeInteger(turn.lastPostSeq) ? { lastPostSeq: turn.lastPostSeq } : {}),
+          ...(turn.delivery ? { delivery: turn.delivery } : {}), ...(turn.deliveryFailed ? { deliveryFailed: true } : {}) }
       }
       if (!store.pending.length) store.append(projectId, { type: 'command.completed', actor: actor.kind, op: input.op })
       const wakes = []
@@ -200,8 +224,16 @@ export class ProjectControl {
       const store = await this.projection(c, lease.projectId), project = this.session(store, lease, sessionId)
       const replay = await rt.command(c, lease.projectId, requestId, fingerprint)
       if (replay) return replay.value
-      const batch = await rt.readInboxLocked(c, lease, { limit, peek })
-      const value = { ...batch, text: batch.events.length ? batch.events.map(e => renderItem(project, e)).join('\n') + '\n需要时继续 inbox_read；正常结束回合后才确认。' : '收件箱没有未读条目。' }
+      const unread = store.unread(project, lease.key)
+      const batch = await rt.readInboxLocked(c, lease, { limit, peek }, unread)
+      const digested = e => lease.key === COORDINATOR && e.digest === true && !(e.to ?? []).includes(lease.key)
+      const lines = batch.events.filter(e => !digested(e)).map(e => renderItem(project, e))
+      const digest = taskDigest(project, batch.events.filter(digested))
+      if (digest) lines.push(digest)
+      if (batch.events.some(e => e.type === 'thread.opened' && lease.key === 'w:' + e.threadId)) lines.push(taskContext(project, lease.key.slice(2)))
+      const rest = unread.filter(e => e.seq > (batch.events.at(-1)?.seq ?? batch.readThrough)).length
+      const hint = peek ? '本次只看未确认，请再用 inbox_read 读取。' : rest > 0 ? `还有 ${rest} 条未读，请继续 inbox_read。` : '已读完，正常结束回合后才确认。'
+      const value = { ...batch, text: batch.events.length ? [...lines, hint].join('\n') : '收件箱没有未读条目。' }
       if (authorize) await authorize(c)
       await rt.persist(c, lease.projectId, head, [{ type: 'tool.called', key: lease.key, tool: 'inbox_read', ok: true, ms: 0 }], requestId, fingerprint, { value })
       return value

@@ -131,9 +131,9 @@ test('interrupting a driver wake skips the nudge and acknowledges only what the 
   assert.equal(driver.interrupt('p', 'w:t'), true)
   await run
   assert.equal(turns.length, 1, 'the aborted wake is not followed by a nudge')
-  assert.deepEqual(events.map(item => item.type), ['cancelled', 'inbox.acked', 'turn.ended'])
-  assert.equal(events[1].cursor, 1)
-  assert.equal(events[2].interrupted, true)
+  assert.deepEqual(events.map(item => item.type), ['turn.dispatched', 'cancelled', 'inbox.acked', 'turn.ended'])
+  assert.equal(events[2].cursor, 1)
+  assert.equal(events[3].interrupted, true)
 })
 
 test('flushQueued does not stop a turn when the owner queued nothing', async t => {
@@ -191,6 +191,7 @@ test('flushQueued action refuses a closed task and delegates an open DSH task', 
   actions.holdTask({ projectId: project.id, threadId })
   await assert.rejects(actions.flushQueued({ projectId: project.id, threadId }), /接手/)
   actions.releaseTask({ projectId: project.id, threadId })
+  actions.updateCard(project, workerKey(threadId), { state: 'review_ready', summary: '测试完成' })
   actions.ownerUpdateThread({ projectId: project.id, threadId, state: 'done' })
   await assert.rejects(actions.flushQueued({ projectId: project.id, threadId }), /已经结束/)
 })

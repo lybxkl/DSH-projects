@@ -185,6 +185,10 @@ test('an executor marking its task done after the owner says 验收通过 lands 
   const changed = env.project.threads.get(env.open()), untouched = env.project.threads.get(env.open())
   env.workspaces.ensure(env.project, changed); env.workspaces.ensure(env.project, untouched)
   writeFileSync(join(changed.workspace.path, 'plugin/file.txt'), 'worker change\n')
+  fixture:for (const thread of [changed, untouched]) {
+    env.actions.updateCard(env.project, workerKey(thread.id), { state: 'review_ready', summary: '交付完成' })
+    env.actions.ownerPost({ projectId: env.project.id, threadId: thread.id, text: '验收通过' })
+  }
   env.actions.updateCard(env.project, workerKey(changed.id), { state: 'done' })
   assert.equal(changed.workspace.landed.status, 'committed')
   assert.deepEqual(changed.workspace.landed.files, ['plugin/file.txt'])
@@ -194,6 +198,7 @@ test('an executor marking its task done after the owner says 验收通过 lands 
   // A commit that cannot happen never blocks the acceptance; the record says it did not commit.
   const lost = env.project.threads.get(env.open())
   env.workspaces.ensure(env.project, lost)
+  env.actions.updateCard(env.project, workerKey(lost.id), { state: 'review_ready', summary: '已交付' })
   rmSync(lost.workspace.path, { recursive: true })
   env.actions.ownerUpdateThread({ projectId: env.project.id, threadId: lost.id, resolved: true, state: 'done' })
   assert.equal(lost.state, 'done')
@@ -203,6 +208,7 @@ test('an executor marking its task done after the owner says 验收通过 lands 
   const sharedId = env.actions.createProject({ name: '共享', cwd: env.repo, workspaceMode: 'shared' }).projectId
   const shared = env.store.get(sharedId)
   const sharedThread = shared.threads.get(env.actions.openThread(shared, { title: '共享', brief: '共享', assignee: '工程师' }).threadId)
+  env.actions.updateCard(shared, workerKey(sharedThread.id), { state: 'review_ready', summary: '已交付' })
   env.actions.ownerUpdateThread({ projectId: sharedId, threadId: sharedThread.id, resolved: true, state: 'done' })
   assert.equal(sharedThread.workspace, undefined)
   assert.match(landingNote(sharedThread), /直接在项目目录里/)

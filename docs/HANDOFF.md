@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-17
+更新时间：2026-12-18
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.19`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.20`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.19`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.19`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.19
+- 最新发布：`v0.1.20`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.20`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.20
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.20 内容：派单、任务上下文、交付验收与执行恢复全链路修复，以及连续第二轮、第三轮全方位复查：本回合引用与全量任务包、材料隔离、只读沙箱与权限恢复、跨项目共享目录串行租约、原子开单/重开/交付、失败保留未读与显式恢复、外部与远程同一规则、任务恢复界面与真实工具参数门禁、截止背景时间切面（见 2.21–2.23）
 - v0.1.19 内容：修复项目会话鼠标移到文字上时下方消息上下跳动：移除把较早轮次原生尾行（用量、时间、操作按钮）折叠并在悬停时撑开的旧插件样式，恢复 DSH 原生尾行布局，悬停不再改变高度或间距（见 2.20）
 - v0.1.18 内容：任务列表「产物」与任务附件改为精简文件卡片：五类类型色片、真实图片缩略图与可读文本摘录、两行文件名与一行元信息、流式两列/三列网格、悬停/键盘聚焦浮出预览/打开所在文件夹/下载，触屏常显；超出 6/5 个改为文字链接「查看全部 N 个 →」「还有 N 个 →」，独立项目视图同样可达；项目文件页与右栏交付文件复用同套缩略图；CSV 等文本行内预览一致可用；修复大小缺失误判、源码绕过、长扩展名截断及定位返回值防御（见 2.19）
 - v0.1.17 内容：会话异常停止提醒：监听 DSH 的模型调用/切换失败与插件唤醒失败，在侧栏项目、最近任务、个人助理显示红色「异常停止」与真实错误，重启后保留，恢复或换会话后清除（见 2.18）
@@ -343,6 +344,57 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 - **回归**：`plugin/test/ui-polish.test.mjs` 原先只检查「带 `.mp4-turnposts` 的尾行不被淡出/折叠」；现改为防回流回归：`plugin/lib/client.js` 不得再包含 `turn-tail`，且插件主样式表中任何以 `assistant-step`、`turn-tail`、`[data-chat-flow` 为目标的 `:hover` 规则只要声明 `max-height/height/margin*/padding*/display/overflow/position/top/bottom` 就失败，附注释记录此次 44px 位移的原因。
 - **验证**：`plugin/test/ui-polish.test.mjs` **4/4** 通过；`turn-posts`、`wake-view`、`file-cards`、`project-panel`、`client-navigation`、`task-banner`、`parity`、`package-root` 连同 `ui-polish` 共 **66 例：65 通过、1 既有跳过、0 失败**；`node --check`、`git diff --check` 通过。真实 DSH 桌面进程热更新后读取样式表，含 `turn-tail` 的规则只剩 DSH 原生的 `.V4vHZW_flowItem[data-chat-flow-kind="turn-tail"] + .V4vHZW_running{display:none}`；全簿匹配 `assistant-step/turn-tail/data-chat-flow` 的 `:hover` 规则只剩 DSH 原生的 `opacity:1`。此时 `运营` 会话中 10 条可见回复对应 10 条可见尾行，可见尾行计算样式为 `display:block; max-height:none; margin-top:12px; opacity:1; height:32px`。该机系统指针注入的授权等待超时，未真正移动系统鼠标；位移结论来自原规则声明的实机重放，修复结论来自热更新后实机样式表与计算样式核对。
 
+### 2.21 派单、任务包、交付验收与执行恢复全链路修复（2026-12-18，v0.1.20）
+
+针对审计报告列出的派单串单、模型错误吞消息、无验收交付、上下文断档、外部执行不一致与共享目录并发写等问题，按「一条事件链路、一个权威状态、失败可恢复」修复：
+
+- **派单只认本回合原话，不再猜最近消息**：新增 `plugin/lib/dispatch-intent.js`。`open_thread` / `message_thread` 的引用绑定到本回合已认领的用户消息，`latest` 不再取项目里最后一条或 30 分钟内最近消息；跨回合排队消息不会串单。提交时把引用原话与所带共享文件版本、原生附件做成快照，随 `thread.opened` / `relay.sent` 落盘；同一请求重放幂等，冲突或过期返回明确原因。
+- **任务有结构化信封和并发版本**：`thread.opened` 保存 `envelope`（mode、scope、constraints、acceptance、dependencies、cutoffSeq 等）与 `taskRevision`。任务自身事件推进版本；交付、改状态、改只读权限等写操作带 `expected_task_revision` 乐观锁，过期先刷新再合并。新增 `thread.mode` / `Actions.setTaskReadOnly`，模式与只读权限变更落盘可重放；只读任务不可被转述或旧记录放宽。
+- **首轮直接拿到完整任务包**：`protocol.js` 为执行者生成 `taskPacket`，含完整 brief、原话与引用、约束、相关背景、开工时点 cutoff、材料索引、当前交付与检查点。首轮唤醒与外部/远程首轮都带同一任务包，不再只给最近 8 条摘要或截断到 4000 字；精简角色提示（协调员约 2.7k、执行者约 3.4k 字符），去掉重复的项目说明与互相冲突的收尾规则。保留「记忆助理（你以前的名字是 Mira）」「from="个人助理" 是转达，可执行但不能当作用户批准」等身份语义。
+- **材料按任务归属隔离，只读自己开工可见范围**：`tools.js` 的 `project_materials` / `project_material_read` 对执行者只列本任务拥有的材料，不能借其他任务 id 读取他人材料；协调员/所有者按角色可见。`read_thread` 默认有界预览，`full:true` 无损读完整档案，`before_seq` 向前翻页；`read_project_chat` 按任务 cutoffSeq 截止并支持 `before_seq`，后续信息必须来自显式转达或新唤醒。原话附件仍按版本冻结，超限截断在回执中说明，撤回/编辑/转发更新材料归属。
+- **交付与验收是两件事，一次原子落盘**：新增 `complete_delivery` 工具（`plugin/lib/tools.js` / `actions.js`），把交付说明、消息、交付卡片、任务状态 `review_ready` 与 `thread.delivery` 以 `store.appendBatch` 的 `__batch` 单行 JSONL 一次提交，进程中断不会留下半套状态；`request_id` 重放只返回同一结果，内容改变或版本过期拒绝。清单只允许勾选已完成项，未答拍板不能交付。只有用户明确验收才转 `done`：普通项目由任务页验收（必须处于待验收），个人助理 `acceptTask` 还要求最新交付后助手已说明且用户明确确认；归档不等于验收。验收会撤回该任务待答拍板与卡片，`update_card` 不能再绕过交付直接 done。
+- **模型/执行失败不再丢未读**：`driver.js` 锁存真实失败原因（含原生 `turn/end error`、模型切换失败），保留未读游标与失败现场；自动循环不静默确认，用户点「重试」时按明确恢复流程重放未确认工作。失败后的补充唤醒有限补读，不无限自旋；原生 `whenIdle` 正常返回但存在模型失败时同样按失败处理。图片准备竞态、队列中撤回、`steer` 插话都有二次校验与确认；外部运行器只接受带回执的轮次。
+- **原生附件与执行者切换保序**：新增 `plugin/lib/native-inbox.js`。原生消息到达先同步占位、异步导入附件后按原消息顺序回填，不因慢下载乱序；消息在导入期间被撤回、编辑或转成插话时丢弃过时结果；切换执行者时把尚未交付的图文上下文一并转交，不再只转文字。
+- **共享目录写任务串行**：新增 `plugin/lib/workspace-lease.js`。同一业务目录的写任务由插件进程内队列串行，后到任务保留未读并标记等待，前一个释放后自动唤醒；只读任务、独立 worktree 或本任务子目录不占租约。这是防并发覆盖的保护，不改变任务材料与交付归属。
+- **外部与远程执行同一套规则**：`external-runtime.js` / `external-mcp.js` 与 `runtime/*` 同步支持只读拒绝、按轮去重、任务包首轮注入、确认与回执校验；远程/容器里拿不到原话或文件能力时给中文能力说明，不假装可读。
+- **界面补齐恢复入口与状态解释**：任务右栏和异常横幅显示真实失败原因与恢复按钮（调整模型后可重试），只读权限可由用户在任务中切换；任务详情展示结构化任务包与最新交付，而不只显示摘要。相关 HTTP 动作和客户端状态均在 `http.js` / `client.js`。
+
+涉及模块：`actions.js`、`store.js`、`tools.js`、`protocol.js`、`driver.js`、`personal.js`、`index.js`、`http.js`、`client.js`、`external-runtime.js`、`external-mcp.js`、`runtime/*`，新增 `dispatch-intent.js`、`native-inbox.js`、`workspace-lease.js`。未修改用户真实项目数据；仅更新测试夹具与代码。
+
+边界：租约只在当前插件进程内生效，且只管理本插件派发的任务；原生协调员、用户手动打开的终端、其他 DSH 实例或外部进程不经过该租约，不能保证跨进程互斥。已存在的运行中会话继续使用冻结的旧角色提示，新规则对新会话生效；任务包、材料隔离、交付与恢复逻辑对旧任务的新一轮唤醒立即生效。
+
+验证见第 5 节 2026-12-18 记录。
+
+### 2.22 全方位复查第二轮：只读沙箱、跨项目租约、首轮背景与版本锁一致性（2026-12-18，v0.1.20）
+
+针对上一轮修复后再做的全面复查，确认并修掉以下边界问题（发布前只在本地工作区验证，随 v0.1.20 发布）：
+
+- **只读任务必须真正限制 `run_code`**：本机 DSH 0.3.0-rc.4 默认预设 `ptc` 的根工具是 `run_code`，模型可直接 `import('node:fs')` 或子进程绕过工具名单。现在 `driver.applyTaskSandbox` 在发车与每次 `pre-step` 前通过 `permissionPresets` 把只读任务会话切到 `read-only` 预设，让 DSH 的 `sandboxPolicy` 约束 PTC 子进程；新建会话在首轮前固定，首轮后不可换预设的旧会话同样会重新固定。宿主记录原权限预设供用户在任务右栏点「允许修改工作区」后恢复（支持原本已是只读默认的宿主）；`thread.sandbox` 运行事件持久记录 pin，重启后仍能按记录释放。无 `permissionPresets` 服务时，旧原生会话仍靠逐工具 guard，PTC 会话直接拒绝运行只读任务而不假装安全。`guardReadOnlyTools` 同时拒绝 `run_code` 的 `sandbox_permissions` / `justification` 提权参数。
+- **客户端与服务器的只读判断同源**：`protocol.taskMode/taskPacket`、`actions.dispatchEnvelope`、`http.card`、`external-runtime.checkRunnerAccess` 和客户端任务右栏/信封视图全部用 `isReadOnlyEnvelope`：显式 `readOnly:false` 优先于 `mode:'analysis'`，旧记录缺标志才按模式推断。旧记录在界面能正确显示并携带相反方向的切换。
+- **只读工具门禁补全**：原生写工具/命令执行/终端/定时计划/团队任务/目标/子代理派生/外部消息等（`pwsh`、`str_replace_editor`、`terminal_*`、`document_*`、`change_host`、`subagent*`、`send_message`、`job_kill` 等）列入只读拒绝；`computer_setup` 带 `what` 的修改形态拒绝、纯查询放行；`project_material_read` 对只读任务不写 `.mira-materials` 副本，读取范围校验在取字节/远程写之前。
+- **共享目录租约跨项目互斥且不漏唤醒**：租约按真实业务目录 `realpath`（Windows 规范化小写）分组，远程优先按所选电脑的文件夹 id；同一任务跨目录/电脑变动时转移自己的租约，目标被占则等待。释放用 acquire 时记录的 owner→lease 身份，运行中切只读/改目录不会泄漏。释放后唤醒所有项目的等待任务，不再只看释放者所在项目。
+- **驱动首轮背景与策略状态不丢**：`slot.needsBackground` 在首次/恢复/电脑重试时锁存，防抖窗口里后续 `relay/message` 覆盖原因后首轮仍带 `<project-context>`，成功轮后清除；桥接 `protocol.backgroundAt` 在部分决策已答复但仍有待答时保留原状态 `blockedFrom`，最后一张撤回时还原为 `review_ready` 而非一律 `working`。
+- **交付幂等、材料版本和乐观锁闭环**：`complete_delivery` 的旧 `request_id` 仅在仍是该任务最新交付且状态为 `review_ready/done` 时返回重复成功回执；返工或新交付后旧编号明确拒绝，不覆盖当前交付。消息新增/异步回填/撤回材料时推进每个受影响任务的 `taskRevision`。`http.card` 输出 `taskRevision`，`updateThread`（含 GitLab 异步验收前校验）和 `setTaskReadOnly` 接受并转发乐观锁；客户端验收、归档、重开、改名、只读切换都带版本。
+- **派单意图与提示词一致**：`dispatch-intent` 在判定前剥离「别只分析，直接修复」「不要仅仅审查，请直接实施」「not just analyze...」等否定只读短语，并把裸「直接改」识别为实施；worker/工具描述统一为交付时未完成清单必须先调整或标失败，不再指引带未完成项交付。
+
+验证：全量插件测试 936 例 844 通过、83 失败、9 既有跳过；失败全部落在既有本机环境类（Windows 临时目录 EPERM/symlink、FTS/中文排序/SQLite、私有文件 mode 语义、缺外部 CLI、Windows CRLF 工作树、hub 时区断言等），本轮修改涉及的派单/协议/驱动/材料/目录租约/交付/界面测试全部通过。本轮新增用例覆盖只读沙箱固定/恢复/重载、无宿主机拒绝 PTC、`run_code` 提权拦截、新增写工具、只读材料不落盘、材料版本推进、跨项目租约和唤醒、首轮背景防抖、部分拍板撤回还原、旧交付编号拒绝。
+
+### 2.23 第三轮全方位复查：真实工具参数、权限固定、原子写入与截止快照（2026-12-18，v0.1.20）
+
+对第二轮修复后的工作区再做多角度只读审计与复现，确认并修掉以下问题（发布前仅在本地工作区，未改任何真实项目数据；随 v0.1.20 发布）：
+
+- **真实 DSH 工具参数与只读门禁**：DSH `ToolExecution` 用 `exec.arguments` 保存解析后的参数，原守卫读 `exec.args` 永远为 `undefined`。现读取 `exec.arguments`（仅兼容轻量测试桩的 `args`），所以 `run_code` 的 `sandbox_permissions` / `justification` 提权请求与 `computer_setup` 的修改形态在真实调用中确实被拦截。`NATIVE_WRITES` 补 `enter_worktree`、`exit_worktree` 与 `plugin_manager` 的变更动作；`plugin_manager` 的 `list_plugins` / `list_bundles` / `list_version_exemptions` 仍只读放行。插件工具拒绝表补 `task_computer`，只读任务不能迁移执行电脑或触发续跑。
+- **只读权限钉住可恢复、最小权限回退**：`applyTaskSandbox` 先把 `{pinned:true, restore}` 持久化，再调用 `permissionPresets.set(...,'read-only')`；pin 写盘失败不切换，切换失败清除新建的 pin，失败经 `modelErrors` 锁存为可见可重试的回合失败，不再从 DSH `pre-step`/创建钩子抛出异常。若上次在两步之间崩溃，下次复用已有 pin 完成切换；`readOnly:false` 且无 pin 但会话仍卡在 `read-only` 的旧记录会恢复到可写预设。未知原权限的 fallback 顺序改为 `workspace-write` 优先，再考虑宿主默认/`danger-full-access`；原权限明确时仍恢复原预设。`protocol.js` 背景投影同步 `blockedFrom`，部分拍板撤回不再误回到错误状态。
+- **驱动边界与并发**：电脑断线后第 6 次失败不再落进「确认成功」路径，而是记录失败、保留未读并停止自动重试。外部执行器在 `beforeDispatch` 写入 `turn.dispatched` 后才出的错误（包括 stale 切换）被视作结果不明，锁存失败并保留未读，不撤销 checkpoint、不自动重投；派发前失败才允许切换执行器继续。共享目录租约每轮按当前项目/电脑/文件夹重新判定，运行中迁机不会在 B 电脑无租约写作；成功 acquire 与显式重试会清除 `waitingWorkspace`，避免自己反复当等待者唤醒。`steerIn` 对已 steer 的序号幂等，并拒绝 `removed:true` 的消息，重放请求不会二次注入或发出已撤回的话。
+- **投影版本与模式回滚**：多条待答拍板中答复或撤回非最后一条时也推进 `taskRevision`，同时保持 `blocked` 直到最后一条处理完。撤回任一转达的模式变更时，按仍在生效的顺序重算后续转达的 `previousEnvelope` 与目标 `envelope`；撤回所有模式转达回到首个转达之前的原模式，重载一致。`relayMode` 升级到可写只检查上次模式时间之后的新原话，旧只读引用只作背景不再误拒明确的新实施要求。
+- **开任务、重开与消息原子落盘**：`Actions.commitBatch` 使用 `ProjectStore.appendBatch` 的单行 `__batch` 一次落盘，只给实际有收件人或 `digest` 的事件唤醒。`openThread` 把 `thread.opened` 与聊天卡片作为同一批，失败不留下半开任务，重试不返回缺少卡片的旧成功；`ownerPost`、`relay`、`mirrorNativeMessage`、`miraRelay`、`updateCard` 的自动重开都与导致重开的消息/转达/状态更新一起提交，成功后再投递；第二步写失败不再留下「已重开但无内容」或先唤醒后报错。`complete-delivery` 测试改为按原始 JSONL 行定位批次，适应开单本身也是批写。
+- **意图判定收紧**：中文全局禁止只作用于整个代码/项目/仓库/工作区/实现，不以「项目名称」「文件权限」「代码逻辑」等局部对象触发只读；英文 `do not change ...` 同样只认整对象，不把 `the config`、`database.yml` 或局部权限当成全项目禁止。`只要…就…` 是条件而非「只检查」只读提示，条件通过后明确修复/实现按实施处理。「请修复…并确认是否…」「请修复…好吗？」等带明确请求标记的祈使句不被从属问句/礼貌问号吞掉；纯能力问句（「可以修复这个按钮吗？」）仍保持中立。
+- **截止背景是真正的时间切面**：`store.js` 在实时投影覆盖原 `message.posted` / `relay.sent` / `thread.reopened` 前保留不可枚举的 append-only 快照与撤回序号；`protocol.backgroundAt` 按 `seq <= cutoffSeq` 重放原始发布、编辑、附件回填、附件更新、撤回与重开撤销，并从可见消息重建 `chat`，不再读取被后续事件改写的 live 原始对象或已 splice 的 `project.chat`。在开单时点之后发生的编辑、附件和删消息不会泄漏进任务背景；重启重放保持同一结果。
+
+新增/扩展回归：`audit3-regressions`（6 例：原子开单、失败不重开消息/转达、新原话升级、乱序撤回模式、非最后拍板推进版本、编辑/附件/撤回的截止快照与重载）、`driver-reliability` 增 6 例（第 6 次断线失败、派发后外部不确定失败与显式重试、steer 幂等/撤回、等待标志清除、pin 写盘/切换失败、旧只读恢复与最小权限）、`task-access` 增真实 `exec.arguments`、`plugin_manager`、worktree、`task_computer`；`dispatch-envelope` 扩展中英文限定对象、`只要`、从属问句、能力问句；`complete-delivery` 原始行索引适配原子开单。验证数字见第 5 节。
+
+边界补充：只读沙箱 pin 依赖项目日志可写；写盘失败或宿主不提供可用权限预设时会明确失败并保留锁存原因，不降级为裸跑。外部派发后的不确定失败必须由用户核对副作用后手动重试，不会自动再投一次。原子批写依赖真实 `ProjectStore.appendBatch`；只有不具备该方法的轻量测试替身才走逐条兼容回退，不承诺测试替身崩溃原子性。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -430,6 +482,9 @@ artifact_publish / project_files_write
 
 已验证：
 
+- 2026-12-18（第三轮全方位复查，随 v0.1.20 发布）：先定向验证新增回归 `audit3-regressions`、`dispatch-envelope`、`driver-reliability`、`task-access`，**39/39** 通过；随后把 `complete-delivery` 两处旧「按已展开事件数当 JSONL 行号」的测试定位改为读取原始记录（开单现在是批写，会影响原始行号），再跑最终相关 10 个文件 `complete-delivery`、`audit3-regressions`、`dispatch-envelope`、`driver-reliability`、`task-access`、`task-recovery-ui`、`workspace-lease`、`protocol`、`dispatch-materials`、`v4-native`，**128/128** 通过。最终全量 `node --experimental-sqlite --import ./test/setup.mjs --test --test-force-exit --test-concurrency=4 test/*.test.mjs`：**950 例，858 通过、83 失败、9 跳过**；83 个失败与此前基线同属既有本机环境类（`computers` 5、`connectors` 3、`device-sources` 3、`files` 3、`gitlab` 1、`hub` 1、`mac-files` 11、`observation-client` 18、`observations` 1、`personal-index` 3、`personal` 6、`repositories` 10、`runtime-takeover` 2、`shots` 1、`source-retention` 12、`worktrees` 3），本轮改动与新增回归所在的模块 0 失败；全新用例 13 个全部通过。`node --check`（actions/store/protocol/driver/tools/dispatch-intent 等）、`git diff --check`、`npm run test:package` 通过；临时日志已清理。
+- 2026-12-18（全方位复查第二轮，随 v0.1.20 发布）：核心相关 16 个文件 **153/153**（首次 152/153，唯一失败为新增测试污染共享夹具，已修为克隆夹具并单独复测 `workspace-lease` 5/5；包含 `complete-delivery` 7/7、`dispatch-envelope` 9/9、`dispatch-materials` 31/31、`driver-reliability` 13/13、`protocol` 13/13、`prompt-audit` 10/10、`task-access` 4/4、`workspace-lease` 5/5 及相邻交付/界面/运行时测试）。全量 `node --experimental-sqlite --import ./test/setup.mjs --test --test-force-exit --test-concurrency=4 test/*.test.mjs`：**936 例，844 通过、83 失败、9 跳过**；83 个失败均为既有环境类（`computers/connectors/device-sources/files/gitlab/hub/mac-files/observation*/personal*/repositories/runtime-takeover/shots/source-retention/worktrees`），无失败落在本轮改动模块的测试；与上一轮全量 830/87 比，新增/修正测试通过且既有环境失败未增加。`node --check`、`git diff --check`、`npm run test:package` 均通过。临时测试日志已清理，无真实项目数据改动。
+- 2026-12-18（派单与执行全链路修复，随 v0.1.20 发布）：新增与定向测试：`dispatch-envelope` 9/9、`complete-delivery` 6/6、`native-inbox` 6/6、`task-recovery-ui` 9/9、`runtime-protocol` 8/8、`prompt-audit` 9/9、`driver-reliability` 10/10、`workspace-lease` 3/3、`task-access` 4/4。核心 23 个测试文件首轮 259 例 255 过，4 个失败中 1 个为导航夹具缺 `workerKey`（已修为 `w:` 前缀）并通过，3 个为既有 `worktrees` Windows CRLF 失败。全量（98 文件，`--test-force-exit --test-concurrency=4`）926 例：830 通过、87 失败、9 跳过；失败中 4 个本次接入回归已修复并定向复测通过：`task-experience` 原生轮次精简存储夹具（`driver.nativeRoute` 兼容 `store.projects` 缺失并回退 `store.get`）、`rename` 两例（恢复提示词旧名字与个人助理转达语义）、`device-bridge` 归档夹具（改为 `resolved:true`，不绕过待验收交付门禁）。修复后 `task-experience` + `driver-reliability` + `workspace-lease` + `task-access` **29/29**，`rename` + `device-bridge` + `protocol` + `prompt-audit` **36/36**。剩余失败为既有 Windows 环境项：临时目录 `EPERM`/symlink/跨实例文件锁、SQLite FTS、缺外部 CLI、CRLF/路径分隔符与既有 `hub` 时区断言；其中 `source-retention` 12 例失败在未修改的 `HEAD`（9416ded）独立工作树逐项复现，非本次回归。修复后最终相关回归矩阵（30 个测试文件，含新增 10 个与核心/客户端/模型/交付/恢复）**314/314** 通过、0 失败、0 跳过；`node --check` 全部改动模块、`git diff --check`、`npm run test:package` 通过。
 - 2026-12-17（项目会话悬停文字上下跳动修复，随 v0.1.19 发布）：在真实 DSH `运营` 项目会话展开较早消息后重放旧 hover 最终声明，确认鼠标所在回复后面的旧尾行从高 0 展开为高 32px + 上边距 12px，下方回复下移 44px、消息流与滚动内容高各 +44px，撤销后恢复。删除四条折叠/展开 CSS 后：`ui-polish` **4/4**；消息流、卡片、导航、包结构等 9 个相关测试文件 **66 例：65 通过、1 既有跳过、0 失败**；`node --check`、`git diff --check` 通过。热更新后的实际页面样式表只余 DSH 原生 opacity-only 的 hover 规则，10 条可见回复各带 1 条可见原生尾行（计算样式无 max-height/opacity 折叠、高 32px、margin-top 12px）。系统输入授权超时，悬停位移用浏览器内临时重放原规则最终声明验证，修复后未再做真实系统指针注入。
 
 - 2026-12-16（产物重设计 · 未覆盖项补测）：真实 DSH 深色令牌下截图与计算对比度（文件名 15.03:1、元信息 7.36:1、五类色片 7.96–8.42:1、12px 摘录 12.34:1）；Chromium CDP 触摸模拟下 `hover:none`/`pointer:coarse` 成立，操作条常显、三按钮 32×32、间距 8px、不重叠不溢出（卡片 83→123px）；真实页面运行时注入外部运行时标记进入独立项目视图，CUA 点击「查看全部 34 个 →」成功切到页内「共享文件」并列出 34 行。测试后已恢复主题、fetch 与路由并 reload，无持久化改动。
@@ -504,6 +559,10 @@ artifact_publish / project_files_write
 
 10. 0.1.16 的运行条件。
     新增 `@botiverse/oar`、`zod` 依赖需在 `plugin` 目录安装（`--legacy-peer-deps`）；本机已装好并保留 `plugin/node_modules`。电脑与 OAR 外部运行器需要重启 DSH 并在设置里配置执行电脑/运行时；本机未配置相应环境时 `oar-runtime` 3 例、`computers` 中依赖真实网络/子进程的用例失败属于环境限制。发布与安装以 `fork` 的 `lybxkl/DSH-projects` 的 `main` 与 tag 为准，`origin` 未推送。
+
+11. 共享目录写租约只在插件进程内生效，只串行插件派发的写任务；原生协调员、手动终端、其他 DSH 实例或外部程序不受锁保护。跨进程协作仍需用户避免同时写入同一目录。
+12. 任务包与恢复规则对新一轮唤醒立即生效，但已经运行中的会话仍使用创建时冻结的角色提示；新角色提示只对新会话生效。旧任务不会回填历史交付状态，也不应绕过 `review_ready` 直接验收。
+13. 只读任务依赖 DSH 的逐会话权限预设限制 `run_code` 子进程：项目任务会固定到 `read-only`，并在允许修改后恢复原预设；宿主没有权限预设服务或没有 `read-only` 预设时 PTC 会话拒绝执行而不是降级裸跑。平台沙箱的实际覆盖以 DSH 为准（本机 Windows ACL 沙箱为部分边界，不等同完整无网络/无副作用的容器）；插件自身还拒绝写工具、设备写操作和 `run_code` 提权参数，保留共享文件库发布报告。
 
 ## 7. 下次发布步骤
 

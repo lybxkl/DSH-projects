@@ -424,11 +424,16 @@ export class PersonalMira {
   async acceptTask({ projectId, threadId, confirmMessageId }) {
     const confirm = this.ownerWords(confirmMessageId)
     confirmMessageId = confirm.id
-    const asked = [...this.hub.messages.values()].some(m => m.author?.kind === 'assistant' && m.seq < confirm.seq)
-    if (!asked) throw new Error('验收前要他确认：先用hub_reply向用户说明改动并请他确认（他在你会话里直接打字时，用文字说明即可），再引用他确认的那条消息（直接打字的确认填 latest）')
     if (this.hub.events.some(e => e.type === 'personal.action' && e.actionKind === 'accept' && e.sourceMessageId === confirmMessageId)) throw new Error('这条确认已经用过一次了')
     const { project, thread } = this.task(projectId, threadId)
     if (thread.resolved || thread.state !== 'review_ready') throw new Error('这个任务现在不在「待验收」')
+    const delivery = project.events.findLast(e => e.threadId === threadId && e.type === 'thread.updated' && e.patch?.state === 'review_ready')
+    if (!delivery) throw new Error('任务还没有可验收的交付')
+    const ask = [...this.hub.messages.values()].filter(m => m.author?.kind === 'assistant' && m.seq < confirm.seq).sort((a, b) => a.seq - b.seq).at(-1)
+    // Hub and project logs have independent sequence numbers; compare their wall-clock timestamps.
+    if (!ask || !Number.isFinite(ask.at) || !Number.isFinite(delivery.at) || ask.at < delivery.at || !String(ask.text ?? '').includes(thread.title)) throw new Error('验收前要先在这次交付后向用户说明改动并请他确认：用 hub_reply 回复，再引用他之后的明确确认')
+    const words = String(confirm.text ?? '').trim().replace(/^好的[，,]?\s*/, '').replace(/[。.!！]+$/, '')
+    if (!/^(?:我)?(?:已经|确认)?(?:确认验收|验收通过|同意验收|可以验收|通过验收|收下这版|接受这版|确认收下|确认接受|确认)$/.test(words)) throw new Error('请让用户明确回复「确认验收」或「验收通过」；普通应答、转述和条件句不算验收授权')
     if (project.gitlab && thread.gitlab) {
       if (!this.gitlab) throw new Error('GitLab 验收服务尚未就绪')
       await this.gitlab.accept(projectId, threadId, thread.gitlab.sha)

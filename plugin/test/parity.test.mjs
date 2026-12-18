@@ -52,7 +52,10 @@ test('1: files attached in DSH\'s own composer become project files the forwarde
   assert.equal(bytes.toString(), '# 交接\n')
   assert.deepEqual(await env.actions.importNativeFiles(env.projectId, parts, part => part.type === 'file' ? disk : undefined), attachments, 'the same file again is the same project file')
   const { messageId } = env.actions.mirrorNativeChat({ projectId: env.projectId, text: '看下这个', attachments })
-  const { threadId } = env.actions.openThread(env.project, { title: '读交接', brief: '读', cite_message_ids: ['latest'] })
+  const priorClaim = env.driver.currentOwnerMessage
+  env.driver.currentOwnerMessage = () => ({ projectId: env.projectId, messageId })
+  const { threadId } = env.actions.openThread(env.project, { title: '读交接', brief: '读', cite_message_ids: ['latest'] }, { agentId: 'native-chat' })
+  env.driver.currentOwnerMessage = priorClaim
   const opened = renderItem(env.project, env.project.events.find(e => e.type === 'thread.opened' && e.threadId === threadId))
   assert.match(opened, new RegExp(`<cited id="${messageId}"[^>]*trust="principal"[^>]*>看下这个<shared-files>.*uploads/`))
 })
@@ -96,7 +99,7 @@ test('2: a new task\'s first read brings the project memory, the other tasks and
   assert.match(first, /项目对话最近 \d+ 条[\s\S]*用户原话，id m_[0-9a-f]+）：邀请函要正式一点/)
   f.actions.relay(f.project(), COORDINATOR, { toKey: workerKey(b), text: '海报用蓝色' })
   assert.doesNotMatch(await f.call('s-' + b, 'inbox_read'), /project-context/, 'only the first read')
-  assert.match(rolePrompt(f.project(), workerKey(b)), /新任务的第一条（kind="thread_opened"）后面附着一份 <project-context>/)
+  assert.match(rolePrompt(f.project(), workerKey(b)), /首轮 <project-context> 是按开工时点整理的项目记忆、其他任务和项目对话片段/)
 })
 
 test('2: the background is held to its budget and says where the rest is', t => {
@@ -147,11 +150,13 @@ test('3: a steady stream still reaches the project assistant within the longest 
 test('4: another task can reopen a finished one by writing to it; a merged GitLab task stays closed', async t => {
   const f = withTools(t)
   const a = f.open('写邀请函'), b = f.open('做海报')
+  f.actions.updateCard(f.project(), workerKey(b), { state: 'review_ready', summary: '海报初稿已完成' })
   f.actions.ownerUpdateThread({ projectId: f.projectId, threadId: b, state: 'done' })
   await f.call('s-' + a, 'message_thread', { thread_id: b, text: '主标题改成「新品发布」了，海报跟着改' })
   assert.equal(f.project().threads.get(b).state, 'working')
   const ev = f.project().events.findLast(e => e.type === 'thread.reopened')
   assert.deepEqual([ev.why, ev.digest], ['relay', true], 'the project assistant hears of it in its digest')
+  f.actions.updateCard(f.project(), workerKey(b), { state: 'review_ready', summary: '海报按新标题改好了' })
   f.actions.ownerUpdateThread({ projectId: f.projectId, threadId: b, state: 'done' })
   f.project().gitlab = { url: 'x' };f.project().threads.get(b).gitlab = { status: 'merged' }
   await assert.rejects(f.call('s-' + a, 'message_thread', { thread_id: b, text: '再改' }), /已经合并，不能重新打开/)
@@ -248,9 +253,14 @@ test('1: a task opened without a citation still carries the owner words that ask
   await f.call('s-coord', 'open_thread', { title: '做海报', brief: '做', cite_message_ids: [] , note: '' })
   f.driver.turns.delete('s-coord')
   const typed = f.actions.mirrorNativeChat({ projectId: f.projectId, text: '再开一个做海报' })
+  await f.call('s-coord', 'open_thread', { title: '没有本轮依据', brief: '做' })
+  assert.deepEqual(f.project().events.findLast(e => e.type === 'thread.opened').cited, [], 'a recent project message is not this turn\'s claim')
+  await assert.rejects(f.call('s-coord', 'open_thread', { title: '不猜消息', brief: '做', cite_message_ids: ['latest'] }), /这一轮里没有用户消息/)
+  f.driver.ownerMessages.set('s-coord', { projectId: f.projectId, messageId: typed.messageId, at: Date.now() })
   await f.call('s-coord', 'open_thread', { title: '做海报二', brief: '做' })
-  assert.deepEqual(f.project().events.findLast(e => e.type === 'thread.opened').cited.map(c => c.id), [typed.messageId], 'typed in the project conversation: the latest owner words there')
+  assert.deepEqual(f.project().events.findLast(e => e.type === 'thread.opened').cited.map(c => c.id), [typed.messageId], 'claimed words in the project conversation are the latest owner message for this turn')
   const other = f.actions.ownerPost({ projectId: f.projectId, text: '别的' })
+  f.driver.ownerMessages.set('s-coord', { projectId: f.projectId, messageId: other.messageId, at: Date.now() })
   await f.call('s-coord', 'open_thread', { title: '写致辞', brief: '写', cite_message_ids: [other.messageId] })
   assert.deepEqual(f.project().events.findLast(e => e.type === 'thread.opened').cited.map(c => c.id), [other.messageId], 'a given citation wins')
 })

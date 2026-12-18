@@ -4,6 +4,7 @@ import { DeviceGrants, ProjectDeviceBridge, DeviceError, deviceOperation, DEVICE
 import { deviceRequestState } from '../device-state.js'
 import { escapeText } from '../protocol.js'
 import { RuntimeError } from './postgres.js'
+import { allowedTool } from './wake.js'
 
 const fail = (code, message) => { throw new RuntimeError(code, message) }
 const id = value => { if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(value)) fail('INVALID_INPUT', '设备请求身份无效');return value }
@@ -124,6 +125,7 @@ export class DeviceBroker {
       await c.query(`SELECT device_id FROM ${this.s}.devices WHERE device_id=$1 FOR UPDATE`,[grant.deviceId])
       const head=await this.runtime.head(c,projectId);await this.runtime.lockLease(c,lease)
       const store=await this.control.projection(c,projectId);this.control.session(store,lease,sessionId)
+      if (!allowedTool(store.get(projectId),lease.key,tool)) fail('FORBIDDEN','只读任务不能写设备或执行命令')
       const access=await this.access(c,projectId,store);access.authorize(projectId,lease.key,sessionId,operation.grantId,operation.op)
       const old=(await c.query(`SELECT job_id,fingerprint FROM ${this.s}.device_requests WHERE project_id=$1 AND request_id=$2`,[projectId,requestId])).rows[0]
       if (old) { if (old.fingerprint!==fingerprint) fail('IDEMPOTENCY_CONFLICT','同一设备请求内容不同');return {jobId:old.job_id,requestId} }
@@ -179,6 +181,7 @@ export class DeviceBroker {
       if (!authorized.rowCount) fail('FORBIDDEN','设备请求的执行节点已失效')
     }
     const store=await this.control.projection(c,row.project_id);this.control.session(store,lease,row.session_id)
+    if (!allowedTool(store.get(row.project_id),lease.key,row.tool)) fail('FORBIDDEN','只读任务不能写设备或执行命令')
     const access=await this.access(c,row.project_id,store),grant=access.authorize(row.project_id,row.key,row.session_id,row.grant_id,row.op)
     if (row.cancel_requested) fail('DEVICE_CANCELLED','设备请求已取消')
     if (new Date(row.deadline_at).getTime()<=Date.now()) fail('DEVICE_TIMEOUT','设备请求已超过时限')

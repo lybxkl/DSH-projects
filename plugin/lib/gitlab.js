@@ -170,8 +170,8 @@ export class GitLabWorkflow {
     }
   }
 
-  async accept(projectId, threadId, expectedSha) {
-    return this.serial(projectId, threadId, () => this.acceptNow(projectId, threadId, expectedSha))
+  async accept(projectId, threadId, expectedSha, expectedTaskRevision) {
+    return this.serial(projectId, threadId, () => this.acceptNow(projectId, threadId, expectedSha, {}, expectedTaskRevision))
   }
 
   async acceptMessage(projectId, threadId, messageId) {
@@ -182,10 +182,12 @@ export class GitLabWorkflow {
     })
   }
 
-  async acceptNow(projectId, threadId, expectedSha, actor = {}) {
+  async acceptNow(projectId, threadId, expectedSha, actor = {}, expectedTaskRevision) {
     const { project, thread, config } = this.context(projectId, threadId)
     if (thread.state === 'done' && thread.gitlab?.status === 'merged') return { ok: true, merged: true }
     if (thread.state !== 'review_ready' || thread.resolved) throw new Error('线程当前不是待验收状态')
+    // The renderer's snapshot version must still match once queued GitLab work actually starts and before merging.
+    this.actions.checkTaskRevision(thread, expectedTaskRevision)
     const review = thread.gitlab
     if (!review?.iid || !['ready', 'merge_error', 'merging'].includes(review.status)) throw new Error('MR 尚未就绪，先完成发布再验收')
     if (!expectedSha || review.sha !== expectedSha) throw new Error('验收的提交版本已变化，请重新查看当前 MR')
@@ -198,6 +200,7 @@ export class GitLabWorkflow {
       if (mr.sha !== expectedSha || mr.source_branch !== thread.workspace.branch || mr.target_branch !== config.targetBranch) throw new Error('GitLab MR 的提交或分支已变化，停止合并')
       if (mr.state !== 'merged') {
         if (mr.state !== 'opened') throw new Error('GitLab MR 已关闭，不能合并')
+        this.actions.checkTaskRevision(thread, expectedTaskRevision)
         if (thread.state !== 'review_ready' || thread.resolved || await this.git(thread.workspace.path, 'rev-parse', 'HEAD') !== expectedSha || await this.git(thread.workspace.path, 'status', '--porcelain')) throw new Error('验收期间线程或代码发生变化，停止合并')
         mr = await this.request(config, `/merge_requests/${review.iid}/merge`, 'PUT', { sha: expectedSha, should_remove_source_branch: false })
       }

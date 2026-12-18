@@ -77,6 +77,7 @@ test('follow-up tasks keep a durable source link without reopening or modifying 
   const actions = new Actions(store, driver)
   const { projectId } = actions.createProject({ name: '关联任务' }), p = store.get(projectId)
   const old = actions.openThread(p, { title: '原交付', brief: '原结果', assignee: '工程师' })
+  actions.updateCard(p, 'w:' + old.threadId, { state: 'review_ready', summary: '原结果已交付' })
   actions.ownerUpdateThread({ projectId, threadId: old.threadId, state: 'done', resolved: true })
   const seq = p.seq
   assert.throws(() => actions.openThread(p, { title: '越界来源', brief: '无效', assignee: '工程师', related_thread_id: 't_other_project' }), /当前项目/)

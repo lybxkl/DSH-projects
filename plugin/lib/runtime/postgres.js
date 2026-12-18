@@ -307,11 +307,11 @@ export class PostgresRuntime {
   }
 
   /** Internal transaction seam for control-plane authorization before reading. */
-  async readInboxLocked(c, lease, { limit = 30, peek = false } = {}) {
+  async readInboxLocked(c, lease, { limit = 30, peek = false } = {}, projected) {
     leaseIdentity(lease);integer(limit, 'limit', 1, 50)
     if (typeof peek !== 'boolean') fail('INVALID_INPUT', 'peek 须为布尔值')
     const row = await this.lockLease(c, lease), after = Math.max(sequence(row.cursor), sequence(row.read_through))
-    const events = (await c.query(`SELECT data FROM ${this.s}.events WHERE project_id=$1 AND seq>$2 AND
+    const events = projected ? projected.filter(event => event.seq > after).slice(0, limit) : (await c.query(`SELECT data FROM ${this.s}.events WHERE project_id=$1 AND seq>$2 AND
       CASE WHEN $3=$4 THEN (event_type=ANY($5::text[]) AND NOT from_mira)
         ELSE $3=ANY(recipients) END ORDER BY seq LIMIT $6`, [lease.projectId, after, lease.key, MIRA, [...OBSERVABLE], limit])).rows.map(row => JSON.parse(row.data))
     if (!peek && events.length) await c.query(`UPDATE ${this.s}.wake_targets SET read_through=$3 WHERE project_id=$1 AND key=$2`, [lease.projectId, lease.key, events.at(-1).seq])

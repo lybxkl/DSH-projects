@@ -318,7 +318,7 @@ test('a picture the owner sends to a running task is that task\'s material, even
   assert.deepEqual(listed.materials.map(item => item.name), ['shot.png'], 'the worker sees it without being told an id')
 })
 
-test('reading a material that first appeared in another task copies it into the asking task\'s own workspace', async t => {
+test('a worker cannot read a material that belongs only to another task', async t => {
   const base = mkdtempSync(join(tmpdir(), 'mira-ws-'))
   const mine = join(base, 'mine'), theirs = join(base, 'theirs')
   mkdirSync(mine);mkdirSync(theirs)
@@ -331,11 +331,11 @@ test('reading a material that first appeared in another task copies it into the 
   const material = f.project.threads.get(other).materials[0]
   f.store.append(f.projectId, { type: 'session.bound', key: workerKey(f.threadId), sessionId: 'w-a', node: 'local', assignee: 'executor', generation: 1 })
   const tools = createTools({ defineTool: d => d, store: f.store, driver: f.driver, actions: f.actions, materials: materialService(f) })
-  const read = await tools.find(tool => tool.definition.name === 'project_material_read').definition.execute({ material_id: material.id }, { agent: { id: 'w-a' }, callId: 'c1' })
-  const value = JSON.parse(/<untrusted[^>]*>([\s\S]*)<\/untrusted>/.exec(read.text)[1])
-  assert.equal(value.text, 'hello')
-  assert.match(value.path, /mine/)
-  assert.doesNotMatch(value.path, /theirs/)
+  const readTool = tools.find(tool => tool.definition.name === 'project_material_read').definition
+  await assert.rejects(readTool.execute({ material_id: material.id }, { agent: { id: 'w-a' }, callId: 'c1' }), /不属于当前任务/)
+  await assert.rejects(readTool.execute({ material_id: material.id }, { agent: { id: 'w-a' }, callId: 'c2' }), /不属于当前任务/)
+  const listedTool = tools.find(tool => tool.definition.name === 'project_materials').definition
+  await assert.rejects(listedTool.execute({ thread_id: other }, { agent: { id: 'w-a' }, callId: 'c3' }), /只能查看自己任务的材料/)
 })
 
 test('open_thread respects an explicit empty citation list and still binds an omitted list to the claimed owner turn', async t => {
@@ -480,4 +480,43 @@ test('withdrawing an unread relay takes back the pinned material only the relay 
   const again = new ProjectStore(f.root, { warn() {} })
   again.load()
   assert.deepEqual(again.get(f.projectId).threads.get(f.threadId).materials, [])
+})
+
+test('a read-only task reads material bytes without writing a copy, and invalid ranges never reach I/O', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mira-readonly-material-'));t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const f = fixture(t)
+  const messageId = f.say({ text: '只读核对说明', media: [attachmentMaterial(FILE)] })
+  const { threadId } = f.actions.openThread(f.project, { title: '只读读材料', brief: '读说明并汇报', mode: 'analysis', cite_message_ids: [messageId] })
+  f.store.append(f.projectId, { type: 'thread.workspace.ready', threadId, workspace: { status: 'ready', cwd: dir, branch: 'task/read', baseCommit: 'c0' } })
+  f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 'w-rmat', node: 'local', assignee: 'executor', generation: 1 })
+  const material = f.store.get(f.projectId).threads.get(threadId).materials.find(item => item.kind === 'file')
+  const materials = materialService(f)
+  const tools = createTools({ defineTool: d => d, store: f.store, driver: f.driver, actions: f.actions, materials })
+  const readTool = tools.find(tool => tool.definition.name === 'project_material_read').definition
+  const exec = { agent: { id: 'w-rmat', session: { requestHeader: () => ({ config: { provider: 'ds', model: 'flash' } }) } }, callId: 'ro-read-1' }
+  const read = await readTool.execute({ material_id: material.id }, exec)
+  assert.match(read.text, /hello/)
+  assert.match(read.text, /"path":null/)
+  assert.equal(existsSync(join(dir, '.mira-materials')), false, 'a read never creates a workspace material copy for a read-only task')
+  await assert.rejects(readTool.execute({ material_id: material.id, offset: -1 }, exec), /材料读取范围无效/)
+  await assert.rejects(readTool.execute({ material_id: material.id, limit: 40000 }, exec), /材料读取范围无效/)
+  assert.equal(existsSync(join(dir, '.mira-materials')), false)
+})
+
+test('attaching, refining or withdrawing materials advances every affected task revision', t => {
+  const f = fixture(t)
+  const other = f.actions.openThread(f.project, { title: '接收材料', brief: '等待材料', cite_message_ids: [] })
+  const aRev = f.project.threads.get(f.threadId).taskRevision, bRev = f.project.threads.get(other.threadId).taskRevision
+  f.store.append(f.projectId, { type: 'file.published', fileId: 'f_mat', path: 'docs/note.md', revision: 1, sha256: 'c'.repeat(64), size: 6, mime: 'text/markdown', by: { kind: 'human', id: 'owner' } })
+  const messageId = 'm_material_revision'
+  const posted = f.store.append(f.projectId, { type: 'message.posted', messageId, threadId: null, author: { kind: 'human', id: 'owner' }, trust: 'principal', text: '看图', mentions: [], to: [workerKey(other.threadId)], media: [attachmentMaterial(IMAGE)] })
+  assert.equal(f.project.threads.get(other.threadId).taskRevision, posted.seq)
+  assert.equal(f.project.threads.get(f.threadId).taskRevision, aRev, 'an unrelated task keeps its optimistic-lock version')
+  const refined = f.store.append(f.projectId, { type: 'message.attachments', messageId, media: [attachmentMaterial(IMAGE)], attachments: [{ fileId: 'f_mat', path: 'docs/note.md', revision: 1 }] })
+  assert.equal(f.project.threads.get(other.threadId).taskRevision, refined.seq)
+  assert.deepEqual(f.project.threads.get(other.threadId).materials.map(item => item.name), ['shot.png', 'note.md'])
+  const removed = f.store.append(f.projectId, { type: 'message.removed', messageId })
+  assert.equal(f.project.threads.get(other.threadId).taskRevision, removed.seq)
+  assert.deepEqual(f.project.threads.get(other.threadId).materials, [])
+  assert.equal(f.project.threads.get(f.threadId).taskRevision, aRev)
 })

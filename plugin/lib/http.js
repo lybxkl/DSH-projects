@@ -22,6 +22,7 @@ import { placeOf } from './computers.js'
 import { agentProfile } from './agent-profile.js'
 import { findMaterial, materialView } from './materials.js'
 import { activeStops, stopView } from './anomaly.js'
+import { isReadOnlyEnvelope } from './workspace-lease.js'
 
 export const STATE_PATH = '/api/mira-projects/state'
 export const ACTION_PATH = '/api/mira-projects/action'
@@ -123,6 +124,12 @@ function card(project, thread, driver, deviceExecutions) {
   return {
     id: thread.id, title: thread.title, brief: thread.brief, note: thread.note,
     relatedThreadId: thread.relatedThreadId ?? null,
+    envelope: thread.envelope ?? null,
+    readOnly: isReadOnlyEnvelope(thread.envelope),
+    taskRevision: Number.isSafeInteger(thread.taskRevision) ? thread.taskRevision : null,
+    // The local driver owns the unread checkpoint. Remote views must not promise recovery.
+    retrySupported: typeof driver.retryTask === 'function',
+    canRetry: typeof driver.retryTask === 'function' && driver.canRetryTask?.(project.id, thread.id) === true,
     assignee: thread.assignee, assigneeName: project.members.find(m => m.id === thread.assignee)?.name ?? thread.assignee,
     priority: thread.priority, state: thread.state, summary: thread.summary, checklist: thread.checklist,
     workspace: thread.workspace ?? null,
@@ -136,6 +143,10 @@ function card(project, thread, driver, deviceExecutions) {
       ? (project.messages.has(item) ? message(project, item) : null)
       : { id: item.id, seq: item.seq, at: item.at, text: item.text, author: item.author, from: item.from, trust: item.trust,
         ...(item.media?.length ? { media: item.media.map(materialView) } : {}) }).filter(Boolean),
+    // Only the citations that changed the mode; owner switches have none. Frozen text, never another task's internal ids.
+    modeSources: (thread.envelope?.modeSourceIds ?? []).map(id => (thread.relays ?? []).flatMap(relay => relay.cited ?? []).find(item => item?.id === id)).filter(Boolean).map(item => ({
+      id: item.id, seq: item.seq, at: item.at, text: item.text, author: { kind: item.author?.kind, id: item.author?.id }, from: item.from, trust: item.trust,
+    })),
     materials: (thread.materials ?? []).map(materialView),
     timeline: timeline(project, thread, driver),
     sessionId: session?.sessionId ?? null, generation: session?.generation ?? 0, continuity: session?.continuity === true,
@@ -647,7 +658,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           if (!waiting) mira?.maybeMorning(project)
         }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()])
-        return view(request, snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, { canReveal: actions?.reveal?.available?.() === true }))
+        return view(request, snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, { canReveal: actions?.reveal?.available?.() === true, canSetReadOnly: typeof actions?.setTaskReadOnly === 'function' }))
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -844,6 +855,15 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
           case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
           case 'setTaskRunnerModel': return json(actions.setTaskRunnerModel({ projectId: body.projectId, threadId: body.threadId, runner: body.runner, model: body.model }))
+          case 'retryTask':
+            if (typeof driver.retryTask !== 'function') throw new Error('当前宿主不支持从检查点继续任务')
+            return json(await driver.retryTask(body.projectId, body.threadId))
+          case 'setTaskReadOnly': {
+            if (typeof actions?.setTaskReadOnly !== 'function') throw new Error('当前宿主不支持调整任务的工作区权限')
+            const expected = body.expectedTaskRevision ?? body.expected_task_revision
+            return json(await actions.setTaskReadOnly({ projectId: body.projectId, threadId: body.threadId, readOnly: body.readOnly,
+              ...(expected !== undefined ? { expectedTaskRevision: expected } : {}) }))
+          }
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'releaseTask': return json(actions.releaseTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'personalPost': return json(personalOnly().post(body))
@@ -907,13 +927,17 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'answerDecision': return json(actions.answerDecision(body))
           case 'cancelWake': return json(actions.ownerCancelWake(body))
           case 'updateThread': {
+            const expected = body.expectedTaskRevision ?? body.expected_task_revision
+            const payload = expected !== undefined ? { ...body, expectedTaskRevision: expected } : body
             const project = store.get(body.projectId), thread = project?.threads.get(body.threadId)
             // Merge only the task that has an MR of its own; other acceptances take the ordinary path.
             if (body.state === 'done' && project?.gitlab && thread?.gitlab) {
               if (!gitlab) throw new Error('GitLab 服务尚未就绪')
-              return json(await gitlab.accept(body.projectId, body.threadId, body.expectedSha))
+              // The asynchronous merge path must reject a stale owner snapshot before starting network work.
+              if (expected !== undefined) actions.checkTaskRevision(thread, expected)
+              return json(await gitlab.accept(body.projectId, body.threadId, body.expectedSha, expected))
             }
-            return json(actions.ownerUpdateThread(body))
+            return json(actions.ownerUpdateThread(payload))
           }
           case 'publishThread': {
             if (!gitlab) throw new Error('GitLab 服务尚未就绪')

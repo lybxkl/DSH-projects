@@ -66,6 +66,7 @@ test('a worker with unfinished or queued work cannot be removed; retirement reta
   const e = setup(t), thread = e.project.threads.get(e.actions.openThread(e.project, { title: '现有任务', brief: '测试', assignee: '工程师' }).threadId)
   const members = e.members().filter(m => m.id !== 'engineer')
   await assert.rejects(e.configure({ members }), /未完成|进行中|未读/)
+  e.actions.updateCard(e.project, workerKey(thread.id), { state: 'review_ready', summary: '测试完成' })
   e.actions.ownerUpdateThread({ projectId: e.project.id, threadId: thread.id, state: 'done' })
   e.store.append(e.project.id, { type: 'inbox.acked', key: workerKey(thread.id), cursor: e.project.seq })
   e.driver.status = () => 'queued'
@@ -104,6 +105,7 @@ test('configuration reaches the running session as live context instead of repla
 
 test('retired-member threads cannot be reactivated or relayed into and leave no orphan unread work', async t => {
   const e = setup(t), thread = e.project.threads.get(e.actions.openThread(e.project, { title: '旧任务', brief: '完成', assignee: '工程师' }).threadId)
+  e.actions.updateCard(e.project, workerKey(thread.id), { state: 'review_ready', summary: '测试完成' })
   e.actions.ownerUpdateThread({ projectId: e.project.id, threadId: thread.id, state: 'done' })
   e.store.append(e.project.id, { type: 'inbox.acked', key: workerKey(thread.id), cursor: e.project.seq })
   await e.configure({ members: e.members().filter(m => m.id !== 'engineer') })
