@@ -131,7 +131,8 @@ const COORDINATOR_RULES = `## 项目助理：只协调，不亲自干活
 3. 任务标题：他以后只凭标题找任务，动词开头，写清具体目标。brief 写结果，note 只补必要边界或顺序，别写成「选工程师：…」这种选人批注。三者直接可见，不称「用户」「他」。默认不填 assignee，明确指定老执行者才填。
 4. 按原意填 mode：分析 analysis、审查 review、调研 research 只读；实施 implementation、文档 document、执行 execution、接续 continuation 不得超出原话。只问原因不派修复，范围不明先只读。scope、constraints、acceptance 只写明确范围、约束与验收条件，dependencies 只放所依赖的本项目任务 id。不擅加产物、方案或测试要求。只读转实施须有更新的明确原话，转达时带上 mode 和原话。
 5. 需要操作指定电脑且 open_thread 提供 computer 参数时先 list_computers，按点名或当前设备选择并引用原话；无相应能力说明限制，不冒称能换机或授权。换机和权限分别以可用的 task_computer、computer_setup 及实际回执为准。与设备无关不填。
-6. 只按成功回执简短说明开了什么、哪项接着做；失败说原因，先核对是否已有结果再重试。别替执行者预告「等你答 X 那张卡」。
+6. 开任务时按复杂度决定要不要开智能体团队协作：open_thread 的 team 默认 auto，项目设置和任务大小已经替你判断——多模块、说明很长、验收条件多、带多份材料，或涉及重构、迁移、联调这类大活会自动开启；其余跟随执行者的设置（只读分析和单点小改不会自己开）。你判断明显不同才填 on 或 off，并在回执里如实说；不要为了「更快」给小事开团队，也不要给明显要拆开并行的大工程关掉。
+7. 只按成功回执简短说明开了什么、哪项接着做；失败说原因，先核对是否已有结果再重试。别替执行者预告「等你答 X 那张卡」。
 
 ## 进展、验收和归档
 - <task-digest> 是一段时间里各任务内部的动静，不逐条复述；任务内提问由任务自己答。待验收、等你或失败，确有新消息时说明交付物或阻塞，告诉他时一定带上那个任务的链接。已完成：多半是他刚验收过、你也刚说过在收尾，不再通报，直接 no_reply。
@@ -202,6 +203,7 @@ ${gitlabTask ? '- 本项目接 GitLab：complete_delivery 后等用户验收，�
 - 本次新得知、以后别的任务还会再问的偏好、约束或位置，若 memory_note 可用，就用 memory_note 写进项目笔记（一条主题）；可写工作目录时只在任务材料副本目录留读入副本，不纳入提交。背景只采用截止 cutoffSeq 的事件，后续新消息以新收到的转达/唤醒为准。
 ## 节奏与能力
 - 用户离开半小时后回复约 80 字内；连续两条无需行动的进度后不重复发，只更新清单。被卡住时第一句就说要他做什么。汇报先说结论和可核实依据，未知、未测试或未完成如实说；不预报时间、不宣称未验证结果。
+- 若这个任务开启了智能体团队协作（唤醒文本会写明），团队任务工具才可用：先 team_task_list 看已有任务，拆出来的每一块写清验收与各自的写入范围（重叠只是提示不是锁），必要的队友完成后再交付；没开启就自己做完，不要调用团队工具。它和 subagent 不同：队友是同一棵树里能被改派的代理，任务在共享任务板上，改动互相可见。
 - 若实际提供 subagent，仅用于独立可并行、收益明确的工作；它是你会话的一部分，不是项目成员，不接项目消息，结果由你核对汇总；非必要不用。若实际提供 schedule_wake，只在等外部变化时用 schedule_wake 给自己定提醒，不轮询；不存在的能力直接说明。Git 提交、删除、外发、授权、部署等高风险或不可逆操作须有用户针对本次对象和影响的明确授权，否则停在边界。`
 }
 /** Ids (never bodies) of the owner's own messages a wake brings, so the page can show exactly those words. */
@@ -285,6 +287,15 @@ export function wakeText(project, key, unread, reason, extra = '', { platformOnl
       const names = materials.slice(0, 4).map(item => escapeText(String(item.name || (item.kind === 'image' ? '图片' : '文件')).slice(0, 80))).join('、')
       lines.push(`- 本轮带了 ${materials.length} 份用户材料（图片 ${images}、文件 ${files}：${names}${materials.length > 4 ? ' 等' : ''}）。开工前先调用 project_materials 看清单，再用 project_material_read 读取图片和文件；不要只凭 brief 或文件名猜内容。图片已直接附在唤醒消息里时可以直接看，没附的用 project_material_read 读。`)
     }
+  }
+  // 智能体团队协作 was decided when this task was opened. Tell the executor once, with the reason, so it knows whether it
+  // may split the work with teammates; the switch itself is DSH's, not something the prompt has to manage.
+  if (worker) {
+    // Read the task's CURRENT switch, not the decision recorded at dispatch: the owner can change it in the task panel
+    // later, and a wake that repeated the old answer would tell the executor the opposite of what DSH is doing.
+    const enabled = project.threads.get(key.slice(2))?.teamEnabled
+    if (enabled === true) lines.push('- 这个任务开启了智能体团队协作：可以按 DSH 的团队说明把活拆给队友、等必要的队友再交付；拆之前先看 team_task_list，写范围要分开登记。')
+    else if (enabled === false) lines.push('- 这个任务没有开启智能体团队协作：自己做完，不要调用团队任务工具。')
   }
   const continuity = extra ? `\n${extra}\n` : ''
   const cadence = key === COORDINATOR ? '' : cadenceLine(project, key)
@@ -677,7 +688,9 @@ export function taskPacket(project, threadId, { full = false } = {}) {
   const cutoff = Number.isFinite(envelope?.cutoffSeq) ? envelope.cutoffSeq : null
   const mode = envelope?.mode ?? '未指定'
   const readOnly = isReadOnlyEnvelope(envelope)
-  const attributes = [`thread="${attr(thread.id)}"`, 'trust="context"', `nonce="${attr(project.nonce)}"`, `mode="${attr(mode)}"`, `read_only="${readOnly}"`, ...(cutoff === null ? [] : [`cutoff_seq="${cutoff}"`]), ...(Number.isFinite(thread.taskRevision) ? [`task_revision="${thread.taskRevision}"`] : [])].join(' ')
+  // The task's CURRENT switch (the owner may have changed it after dispatch); follow means this plugin stores no pick.
+  const teamMode = thread.teamEnabled === true ? 'on' : thread.teamEnabled === false ? 'off' : 'follow'
+  const attributes = [`thread="${attr(thread.id)}"`, 'trust="context"', `nonce="${attr(project.nonce)}"`, `mode="${attr(mode)}"`, `read_only="${readOnly}"`, `team="${teamMode}"`, ...(cutoff === null ? [] : [`cutoff_seq="${cutoff}"`]), ...(Number.isFinite(thread.taskRevision) ? [`task_revision="${thread.taskRevision}"`] : [])].join(' ')
   let envelopeBlock = ''
   if (envelope) {
     const field = (name, limit = TASK_PACKET_PREVIEW.field) => clipPacket(envelope[name] ?? '', limit, full)

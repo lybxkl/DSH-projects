@@ -106,6 +106,10 @@ export class Driver {
     /** "project|session" → the model this plugin last wrote on that Session */
     this.applied = new Map()
     this.modelErrors = new WeakMap()
+    /** agent → the last agent-team switch failure, kept apart from model failures. */
+    this.teamErrors = new WeakMap()
+    /** agent → the switch still in flight, so the pre-step hook awaits it instead of writing the mode twice. */
+    this.teamApplying = new WeakMap()
     this.selecting = new Set()
     /**
      * session id → the user message that started its current turn. `cite_message_ids: ['latest']` resolves here, so a
@@ -506,6 +510,7 @@ export class Driver {
     // DSH reads a Session's own model selection before every step; the owner's choice has to be recorded there,
     // or the first step (and every step after) runs on DSH's default while the card promises the configured model.
     this.applyConfiguredModel(agent)
+    this.applyConfiguredTeam(agent).catch(error => this.ctx.logger?.warn?.('mira-projects: could not apply the team mode', error))
     this.watchModel(agent)
     this.text.toolPolicy?.(agent)
     try {
@@ -709,6 +714,85 @@ export class Driver {
 
   modelFailure(agent) {
     return this.modelErrors.get(agent)
+  }
+
+  /** Whether this host has DSH's agent-team service at all; a page hides the switch when it does not. */
+  teamAvailable() {
+    // The same shape applyConfiguredTeam needs: a service that cannot switch or read the mode would make the switch
+    // a dead end, so it is not offered at all.
+    try {
+      const service = this.ctx.get?.('agentTeams')
+      return service !== undefined && typeof service.setEnabled === 'function' && typeof service.isEnabled === 'function'
+    } catch { return false }
+  }
+
+  /** The failure of the last agent-team switch, so a turn stops instead of running with the wrong mode. */
+  teamFailure(agent) {
+    return this.teamErrors.get(agent)
+  }
+
+  /** What this Session's team mode should be, or null when this plugin has nothing to enforce here. */
+  teamDesired(agent) {
+    const binding = this.store.bySession?.(agent.id)
+    if (binding === undefined) return null
+    const project = this.store.projects?.get?.(binding.projectId) ?? this.store.get?.(binding.projectId)
+    if (project === undefined) return null
+    // A task handed to Claude Code / Codex has no DSH turn to switch; its Session may still exist from before, and a
+    // latched failure there would only stop a turn nobody runs. The pick stays on record for when it comes back.
+    if ((binding.runtime ?? 'dsh') !== 'dsh' || (this.external?.provider?.(project, binding.key) ?? 'dsh') !== 'dsh') return null
+    const own = binding.key.startsWith('w:') ? project.threads?.get(binding.key.slice(2))?.teamEnabled : undefined
+    // Following DSH's default means this plugin has nothing to enforce, so a failure from an earlier pick must not
+    // keep stopping the turn: clearing the latch here is what makes 跟随默认 a working way out.
+    return own ?? project.members.find(m => m.id === this.assigneeOf(project, binding.key))?.teamEnabled ?? null
+  }
+
+  /**
+   * DSH's 智能体团队协作 for one Session: the task's own pick, else its executor's. Null follows DSH's default and is
+   * left alone. DSH keeps the choice on the root Session log, so switching it here is what the owner's switch promises.
+   * Awaited by the pre-step hook, so the next model request already runs with the mode the owner picked.
+   */
+  async applyConfiguredTeam(agent) {
+    if (typeof agent?.id !== 'string') return null
+    let service
+    try { service = this.ctx.get?.('agentTeams') } catch { service = undefined }
+    if (service === undefined || typeof service.setEnabled !== 'function' || typeof service.isEnabled !== 'function') { this.teamErrors.delete(agent);return null }
+    let desired = this.teamDesired(agent)
+    if (desired === null) { this.teamErrors.delete(agent);return null }
+    // One switch per Session at a time. Creation starts the switch without waiting (registerScoped) and the first
+    // pre-step awaits it; two switches running side by side could each read the old mode and then append two different
+    // modes in an order nobody chose, leaving the Session on a setting the owner never picked.
+    const inflight = this.teamApplying.get(agent)
+    if (inflight !== undefined) {
+      try { await inflight } catch { /* that attempt latched its own failure */ }
+      // The setting may have moved while the earlier switch was in flight; the latest one wins.
+      desired = this.teamDesired(agent)
+      if (desired === null) { this.teamErrors.delete(agent);return null }
+    }
+    const promise = this.switchTeam(agent, service, desired)
+    this.teamApplying.set(agent, promise)
+    try { return await promise } finally { if (this.teamApplying.get(agent) === promise) this.teamApplying.delete(agent) }
+  }
+
+  /** Write one team mode on the Session and latch a refusal; separated so a concurrent caller can await the same try. */
+  async switchTeam(agent, service, desired) {
+    // A corrupt Team projection is a real failure, not a reason to run on with an unknown mode.
+    let actual
+    try { actual = service.isEnabled(agent) === true }
+    catch (error) {
+      this.ctx.logger?.warn?.('mira-projects: reading DSH team mode failed', error)
+      this.teamErrors.set(agent, new Error(`读取智能体团队协作失败：${normalizeStopError(error).message}`))
+      return null
+    }
+    if (actual === desired) { this.teamErrors.delete(agent);return desired }
+    try {
+      await service.setEnabled(agent, desired)
+      this.teamErrors.delete(agent)
+      return desired
+    } catch (error) {
+      this.ctx.logger?.warn?.('mira-projects: switching DSH team mode failed', error)
+      this.teamErrors.set(agent, new Error(`智能体团队协作${desired ? '开启' : '关闭'}失败：${normalizeStopError(error).message}`))
+      return null
+    }
   }
 
   /** whenIdle also resolves on failures and can span several turns. A later success must not hide an earlier error. */
@@ -1263,7 +1347,11 @@ export class Driver {
           continue
         }
         this.applyConfiguredModel(agent)
+        // Retried here as well as in the pre-step hook: a latched switch failure stops the turn before any step runs,
+        // so 显式重试 must give the switch another chance or the task could never leave the failed state.
+        await this.applyConfiguredTeam(agent)
         if (this.modelFailure(agent)) throw this.modelFailure(agent)
+        if (this.teamFailure(agent)) throw this.teamFailure(agent)
         route = this.nativeRoute(projectId, key, agent)
         if (route) { if (route === 'stop') { this.consumeSignal(slot);break } continue }
         // Include messages that arrived while the session was being opened or resumed.
@@ -1303,7 +1391,9 @@ export class Driver {
           this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged: false, interrupted: true, through: slot.wokenThrough })
           slot.inflight = false;slot.undo = undefined
         }
-        const failureNow = () => turn.failure ?? this.modelFailure(agent)
+        // A model or agent-team switch that DSH refused stops the turn with its own message: running on would use a
+        // setting the owner did not choose.
+        const failureNow = () => turn.failure ?? this.modelFailure(agent) ?? this.teamFailure(agent)
         const stopFailed = () => { const error = failureNow();if (!error) return false;this.failTurn(projectId, key, slot, agent.id, turn, error);return true }
         try {
           try {
@@ -1421,7 +1511,7 @@ export class Driver {
     // Idempotent HTTP retries must not steer the same message twice, and a withdrawn message must never be injected.
     if (event.removed === true || event.seq <= (turn.steered ?? 0)) return false
     if (turn.dispatchThrough !== undefined && !Number.isSafeInteger(turn.dispatchThrough)) return false
-    if (turn.failure || this.modelFailure(agent)) return false
+    if (turn.failure || this.modelFailure(agent) || this.teamFailure(agent)) return false
     try {
       const message = this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])
       // Current hosts deliver at the next step boundary; old hosts only expose followup and still get the words.

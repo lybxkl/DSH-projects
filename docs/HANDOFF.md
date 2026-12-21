@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-18
+更新时间：2026-12-21
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.20`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.21`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.20`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.20`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.20
+- 最新发布：`v0.1.21`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.21`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.21
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.21 内容：智能体团队协作开关：个人助理「助理与模型」与项目设置（成员/任务右栏）都能选跟随 DSH 默认/开启/关闭，按任务与成员真正写入 DSH `agentTeams`，宿主没有该服务时整块隐藏而不是保存失败；个人助理可用团队任务工具按开关门禁；新增 `hub_set_team`；派单可按项目策略与任务复杂度决定新任务是否开启（`auto` 只向上提升，不覆盖按助理设的开关），唤醒文本跟随当前开关（见 2.24）
 - v0.1.20 内容：派单、任务上下文、交付验收与执行恢复全链路修复，以及连续第二轮、第三轮全方位复查：本回合引用与全量任务包、材料隔离、只读沙箱与权限恢复、跨项目共享目录串行租约、原子开单/重开/交付、失败保留未读与显式恢复、外部与远程同一规则、任务恢复界面与真实工具参数门禁、截止背景时间切面（见 2.21–2.23）
 - v0.1.19 内容：修复项目会话鼠标移到文字上时下方消息上下跳动：移除把较早轮次原生尾行（用量、时间、操作按钮）折叠并在悬停时撑开的旧插件样式，恢复 DSH 原生尾行布局，悬停不再改变高度或间距（见 2.20）
 - v0.1.18 内容：任务列表「产物」与任务附件改为精简文件卡片：五类类型色片、真实图片缩略图与可读文本摘录、两行文件名与一行元信息、流式两列/三列网格、悬停/键盘聚焦浮出预览/打开所在文件夹/下载，触屏常显；超出 6/5 个改为文字链接「查看全部 N 个 →」「还有 N 个 →」，独立项目视图同样可达；项目文件页与右栏交付文件复用同套缩略图；CSV 等文本行内预览一致可用；修复大小缺失误判、源码绕过、长扩展名截断及定位返回值防御（见 2.19）
@@ -395,6 +396,26 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 
 边界补充：只读沙箱 pin 依赖项目日志可写；写盘失败或宿主不提供可用权限预设时会明确失败并保留锁存原因，不降级为裸跑。外部派发后的不确定失败必须由用户核对副作用后手动重试，不会自动再投一次。原子批写依赖真实 `ProjectStore.appendBatch`；只有不具备该方法的轻量测试替身才走逐条兼容回退，不承诺测试替身崩溃原子性。
 
+### 2.24 智能体团队协作开关与按复杂度派单（2026-12-21，v0.1.21）
+
+DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，默认加载）与 `@deepseek-ai/dsh-tool-agent-team`（团队任务工具按根代理的开关动态注册）。原生界面只在会话模型菜单里给根代理一个「开启智能体团队协作」开关。本项目把它接到两处设置，并按任务/成员真正落到 DSH 会话：
+
+- **落盘字段**：`member.team`（`{member, enabled}`，成员级默认，`enabled:null` 表示跟随 DSH 默认）与 `thread.team`（任务级覆盖，`thread.opened` 默认 `null`）。`thread.team` 走 `bumpTask` 推进 `taskRevision`，`member.team` 不动 `configRevision`（与 `member.model` 一致，避免并发保存互相顶）。
+- **生效优先级**：任务自己的 `thread.teamEnabled` → 执行该任务的成员 `teamEnabled` → `null` 表示不改动，跟随 DSH 默认（`defaultEnabled`，本机为关闭）。
+- **新任务先按策略与复杂度定一次**（`plugin/lib/team-policy.js`）：项目设置 `teamPolicy` 是 `auto`（默认）/`always`/`never`/`inherit`；`open_thread` 另有 `team` 参数 `auto`/`on`/`off`，默认 `auto`。判定顺序是派单指定 → 项目策略 → 复杂度：`taskComplexity` 给任务打分（说明长度、验收条数、约束数、依赖数、材料数、重构/迁移/联调这类词、范围里是否多件事、P0），只读模式恒为 0 分。`auto` **只向上判定**：`high` 存 `true`（大活值得拆），其余存 `null` 跟随执行者，这样按助理设的开关仍然有效，不会被每次派单覆盖。结果写进 `thread.opened` 的 `teamEnabled` 与 `teamDecision`（含 policy/request/level/score/source/note/reasons），任务右栏与任务页显示**当前**开关加派单时的原因（两者不一致时写明「派单时 X」），回执里带一句。宿主没有该服务时一律存 `null`（`source: 'unavailable'`），不承诺一个切不动的模式。策略只影响之后新开的任务，已开的任务保持自己的 `teamEnabled`。
+- **提示词同步**：协调员提示词写明 `team` 默认 auto、什么算大活、判断明显不同才覆盖；执行者唤醒文本读**当前** `thread.teamEnabled`（业主可能派单后在右栏改过，写派单时的决策会与实际相反），开启时说明可以拆给队友、关闭时说明自己做完不要调团队工具，`null` 不提；执行者角色提示补团队工具的使用与「与 subagent 的区别」。`driver.applyConfiguredTeam(agent)` 在 `agent/created` 与每次 `agent/pre-step` 调用，`service.isEnabled(agent)` 与期望一致时不写，避免每步都 flush 会话日志。
+- **失败可见、可退出**：`setEnabled` 抛错（非根代理 `TEAM_LEAD_REQUIRED`、投影损坏、写日志失败）记进 `driver.teamErrors` 弱表，`run()` 与本轮 `failureNow` 一并抛出，任务显示红色异常停止；不会静默当成功。显式重试会在 `run()` 里重新尝试切换，选「跟随默认」或把成员设置清空会直接清掉锁存——否则一次失败会让任务永远停在异常状态。`registerScoped` 里的首次切换走 `.catch(logger.warn)`，不产生未处理拒绝。
+- **能力降级**：`driver.teamAvailable()` 要求 `ctx.get("agentTeams")` 同时有 `setEnabled` 与 `isEnabled`（与 `applyConfiguredTeam` 需要的形状一致；只有一半的服务会让开关看起来能点却永远失败，所以整块隐藏）。
+- **切换是串行的**：`applyConfiguredTeam` 按 Session 串行——创建时 `registerScoped` 先发起、首次 `agent/pre-step` 再 await 同一个 Promise。两路同时 `setEnabled` 会各自读到旧值再各写一条模式，最终停在没人选过的设置上；串行后只写一次，飞行中的切换结束后再按最新设置对齐。
+- **外部执行器不切换**：任务或成员交给 Claude Code / Codex 后没有 DSH 回合可切，`applyConfiguredTeam` 直接跳过并清掉锁存（旧会话还挂着也不该拦一个没人跑的任务）；`setTaskTeam` / `setTeam` 拒绝新的开启/关闭选择，但允许清回「跟随」，否则改执行方式前留下的选择会永远关不掉；三处界面在外部执行器下只保留「跟随」可选。宿主没有该服务（旧 DSH、容器、远程宿主）时，快照与卡片输出 `teamAvailable:false`，客户端三处开关整块不渲染；直接调 `setTaskTeam` / `setTeam` 返回中文错误「当前 DSH 没有开启智能体团队协作的服务，无法设置」，不写一条永远不生效的事件。
+- **个人助理**：`personal.setTeam` 落 `member.team`，`models()` 行带 `team` 与顶层 `teamAvailable`，`agent-profile` 同样输出；客户端「助理与模型」每个助理行有团队开关，并可用 `hub_set_team` 由个人助理代用户改某个项目助理。Mira 的角色提示（`hubRolePrompt`）与 `hub_models` 说明都写明这个开关和它的降级方式，避免用户让她改时她不知道有这个工具。
+- **团队工具门禁**：`TEAM_TOOL_NAMES`（`team_task_create/list/get/update`）并入个人助理允许集合，但 `tools.guard` 按 `agentTeams.isEnabled(agent) === true` 放行，未开启时给中文拒绝；否则会出现「开关是关闭但工具还能派团队任务」的不一致。
+- **UI**：任务右栏执行方式区在只读开关后加「智能体团队协作」（跟随执行者/开启/关闭；换成外部执行器时「开启/关闭」置灰，仍可清回「跟随」）；项目设置每个成员在思考强度前加同名三选项，并在高级区加「团队协作策略」四档下拉；「助理与模型」助理详情与列表行同步显示。改动走既有乐观锁（`expectedTaskRevision` / `expectedRevision`），未改动字段不提交，服务端保留原值。
+
+边界：开关只作用于本插件管理的任务与成员默认值，不接管用户在 DSH 原生会话里手动切换的模式；插件写的 `team/mode` 是同一份 DSH 投影，用户在原生界面改了之后，下一次 `agent/pre-step` 会按配置再对齐（配置为 `null` 时不干预）。
+
+新增回归 `team-mode`（22 例）：事件落盘与重放、`normalizeMembers` 三态校验、`setTaskTeam` 幂等/无服务拒绝/清回跟随、成员与任务优先级、真实写 DSH 模式且不重复写、失败锁存、无服务时快照/卡片/HTTP 一致降级、客户端三处 `=== true` 门禁与动作、个人助理团队工具门禁、`hub_set_team`、只有一半能力的服务不显示开关、Mira 提示词与 `hub_models` 教会她这个开关、创建与首步并发只写一次模式、外部执行器跳过切换且仍可清回跟随、个人助理自己的会话按设置切换、项目策略落盘与校验、复杂度自动判定（小改/大活/只读/手动覆盖）、无服务时存跟随、提示词与设置页接线、唤醒跟随当前开关而非派单时决策。验证数字见第 5 节。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -482,6 +503,7 @@ artifact_publish / project_files_write
 
 已验证：
 
+- 2026-12-20（智能体团队协作开关与按复杂度派单，随 v0.1.21 发布）：新增 `team-mode` **22/22**（落盘与重放、三态校验、任务/成员优先级、串行切换、外部执行器跳过并可清回跟随、个人助理自己的会话、无服务降级、Mira 提示词、项目策略 `auto/always/never/inherit`、复杂度自动判定只向上提升且小任务跟随执行者、手动 `team` 覆盖、唤醒跟随当前开关而非派单时决策、提示词与设置页接线）；模型与成员 5 文件 **59/59**；派单/提示词/界面 16 文件 **215/215**；收尾复跑 14 文件 **201/201**、9 文件 **107/107**。全量 `node --experimental-sqlite --import ./test/setup.mjs --test --test-force-exit --test-concurrency=4 test/`：**972 例，880 通过、83 失败、9 跳过**，83 个失败与 v0.1.20 基线逐文件一致（`computers` 5、`connectors` 3、`device-sources` 3、`files` 3、`gitlab` 1、`hub` 1、`mac-files` 11、`observation-client` 18、`observations` 1、`personal-index` 3、`personal` 6、`repositories` 10、`runtime-takeover` 2、`shots` 1、`source-retention` 12、`worktrees` 3），均为本机 Windows EPERM/symlink/FTS/缺外部 CLI/CRLF 类；本轮改动模块 0 失败。`node --check` 全部改动模块、`git diff --check`、`npm run test:package` 通过；临时回归日志已删除。
 - 2026-12-18（第三轮全方位复查，随 v0.1.20 发布）：先定向验证新增回归 `audit3-regressions`、`dispatch-envelope`、`driver-reliability`、`task-access`，**39/39** 通过；随后把 `complete-delivery` 两处旧「按已展开事件数当 JSONL 行号」的测试定位改为读取原始记录（开单现在是批写，会影响原始行号），再跑最终相关 10 个文件 `complete-delivery`、`audit3-regressions`、`dispatch-envelope`、`driver-reliability`、`task-access`、`task-recovery-ui`、`workspace-lease`、`protocol`、`dispatch-materials`、`v4-native`，**128/128** 通过。最终全量 `node --experimental-sqlite --import ./test/setup.mjs --test --test-force-exit --test-concurrency=4 test/*.test.mjs`：**950 例，858 通过、83 失败、9 跳过**；83 个失败与此前基线同属既有本机环境类（`computers` 5、`connectors` 3、`device-sources` 3、`files` 3、`gitlab` 1、`hub` 1、`mac-files` 11、`observation-client` 18、`observations` 1、`personal-index` 3、`personal` 6、`repositories` 10、`runtime-takeover` 2、`shots` 1、`source-retention` 12、`worktrees` 3），本轮改动与新增回归所在的模块 0 失败；全新用例 13 个全部通过。`node --check`（actions/store/protocol/driver/tools/dispatch-intent 等）、`git diff --check`、`npm run test:package` 通过；临时日志已清理。
 - 2026-12-18（全方位复查第二轮，随 v0.1.20 发布）：核心相关 16 个文件 **153/153**（首次 152/153，唯一失败为新增测试污染共享夹具，已修为克隆夹具并单独复测 `workspace-lease` 5/5；包含 `complete-delivery` 7/7、`dispatch-envelope` 9/9、`dispatch-materials` 31/31、`driver-reliability` 13/13、`protocol` 13/13、`prompt-audit` 10/10、`task-access` 4/4、`workspace-lease` 5/5 及相邻交付/界面/运行时测试）。全量 `node --experimental-sqlite --import ./test/setup.mjs --test --test-force-exit --test-concurrency=4 test/*.test.mjs`：**936 例，844 通过、83 失败、9 跳过**；83 个失败均为既有环境类（`computers/connectors/device-sources/files/gitlab/hub/mac-files/observation*/personal*/repositories/runtime-takeover/shots/source-retention/worktrees`），无失败落在本轮改动模块的测试；与上一轮全量 830/87 比，新增/修正测试通过且既有环境失败未增加。`node --check`、`git diff --check`、`npm run test:package` 均通过。临时测试日志已清理，无真实项目数据改动。
 - 2026-12-18（派单与执行全链路修复，随 v0.1.20 发布）：新增与定向测试：`dispatch-envelope` 9/9、`complete-delivery` 6/6、`native-inbox` 6/6、`task-recovery-ui` 9/9、`runtime-protocol` 8/8、`prompt-audit` 9/9、`driver-reliability` 10/10、`workspace-lease` 3/3、`task-access` 4/4。核心 23 个测试文件首轮 259 例 255 过，4 个失败中 1 个为导航夹具缺 `workerKey`（已修为 `w:` 前缀）并通过，3 个为既有 `worktrees` Windows CRLF 失败。全量（98 文件，`--test-force-exit --test-concurrency=4`）926 例：830 通过、87 失败、9 跳过；失败中 4 个本次接入回归已修复并定向复测通过：`task-experience` 原生轮次精简存储夹具（`driver.nativeRoute` 兼容 `store.projects` 缺失并回退 `store.get`）、`rename` 两例（恢复提示词旧名字与个人助理转达语义）、`device-bridge` 归档夹具（改为 `resolved:true`，不绕过待验收交付门禁）。修复后 `task-experience` + `driver-reliability` + `workspace-lease` + `task-access` **29/29**，`rename` + `device-bridge` + `protocol` + `prompt-audit` **36/36**。剩余失败为既有 Windows 环境项：临时目录 `EPERM`/symlink/跨实例文件锁、SQLite FTS、缺外部 CLI、CRLF/路径分隔符与既有 `hub` 时区断言；其中 `source-retention` 12 例失败在未修改的 `HEAD`（9416ded）独立工作树逐项复现，非本次回归。修复后最终相关回归矩阵（30 个测试文件，含新增 10 个与核心/客户端/模型/交付/恢复）**314/314** 通过、0 失败、0 跳过；`node --check` 全部改动模块、`git diff --check`、`npm run test:package` 通过。

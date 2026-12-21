@@ -127,6 +127,11 @@ function card(project, thread, driver, deviceExecutions) {
     envelope: thread.envelope ?? null,
     readOnly: isReadOnlyEnvelope(thread.envelope),
     taskRevision: Number.isSafeInteger(thread.taskRevision) ? thread.taskRevision : null,
+    // This task's own agent-team pick (null follows its executor); the page offers the switch only when the host has it.
+    teamEnabled: thread.teamEnabled ?? null,
+    // Why the task started with that mode: policy, the dispatcher's request, and the task size that decided it.
+    teamDecision: thread.teamDecision ?? null,
+    teamAvailable: driver.teamAvailable?.() === true,
     // The local driver owns the unread checkpoint. Remote views must not promise recovery.
     retrySupported: typeof driver.retryTask === 'function',
     canRetry: typeof driver.retryTask === 'function' && driver.canRetryTask?.(project.id, thread.id) === true,
@@ -512,6 +517,10 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
     ...base,
     project: {
       id: p.id, name: p.name, icon: p.icon ?? null, color: p.color ?? null, instructions: p.instructions, configRevision: p.configRevision ?? 0, cwd: p.cwd ?? null, workspace: p.workspace, gitlab: p.gitlab,
+      // Whether this host has DSH's agent-team service, so the settings page knows whether to offer the switch.
+      teamAvailable: driver.teamAvailable?.() === true,
+      // How this project starts new tasks on 智能体团队协作: follow / auto / always / never.
+      teamPolicy: p.teamPolicy ?? 'auto',
       // Keep configured next-wake selection separate from the model actually observed on a request.
       members: p.members.filter(m => m.active !== false).map(m => m.kind === 'assistant'
         ? { ...m, model: driver.memberModel?.(p, m.id) ?? null }
@@ -605,7 +614,9 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
       // v4: with personal Mira on, also every assistant's configured and running model, for the 智能体 page.
       let agents, strategies
       try { if (hub?.personal) ({ agents, strategies } = await hub.personal.models(catalog)) } catch (error) { ctx.logger.warn('mira-projects: listing assistant models failed', error) }
-      return json({ default: catalog.default, groups: catalog.groups, failures: (catalog.failures ?? []).map(f => ({ id: f.id, name: f.name })), ...(agents ? { agents } : {}), ...(strategies ? { strategies } : {}) })
+      return json({ default: catalog.default, groups: catalog.groups, failures: (catalog.failures ?? []).map(f => ({ id: f.id, name: f.name })),
+        // Whether this host has DSH's agent-team service, so the page hides the switch instead of failing on save.
+        teamAvailable: driver.teamAvailable?.() === true, ...(agents ? { agents } : {}), ...(strategies ? { strategies } : {}) })
     } catch { return json({ error: 'DSH 模型列表暂不可用' }, 503) }
   } })
   const waiters = new Set()
@@ -854,6 +865,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           }
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
           case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
+          case 'setTaskTeam': return json(await actions.setTaskTeam({ projectId: body.projectId, threadId: body.threadId, enabled: body.enabled === undefined ? null : body.enabled }))
           case 'setTaskRunnerModel': return json(actions.setTaskRunnerModel({ projectId: body.projectId, threadId: body.threadId, runner: body.runner, model: body.model }))
           case 'retryTask':
             if (typeof driver.retryTask !== 'function') throw new Error('当前宿主不支持从检查点继续任务')
@@ -872,6 +884,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           // v4: Mira's conversation is her own DSH Session; opening it makes one when needed.
           case 'openMiraChat': personalOnly(); return json({ sessionId: await hub.driver.openChat(hub.store.get(HUB_ID), MIRA) })
           case 'setModel': return json(await personalOnly().setModel({ projectId: body.projectId, member: body.member, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
+          case 'setTeam': return json(await personalOnly().setTeam({ projectId: body.projectId, member: body.member, enabled: body.enabled === undefined ? null : body.enabled }))
           case 'setAllModels': return json(await personalOnly().setAllModels({ provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort, includeTasks: body.includeTasks === true }))
           case 'setModelStrategy': return json(personalOnly().setModelStrategy({ projectId: body.projectId || null, text: body.text }))
           case 'importRepository': {

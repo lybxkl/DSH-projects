@@ -449,16 +449,50 @@ export class PersonalMira {
   async models(catalog) {
     catalog ??= await this.projectActions.driver.modelCatalog()
     const row = (project, member, driver, projectId) => ({ projectId, projectName: projectId ? project.name : null, member: member.id, name: member.name, role: member.role,
-      configured: member.modelSelection ?? null, running: driver.memberModel(project, member.id), runtime: member.runtimeSelection?.provider ?? 'dsh' })
+      configured: member.modelSelection ?? null, running: driver.memberModel(project, member.id), runtime: member.runtimeSelection?.provider ?? 'dsh',
+      team: member.teamEnabled ?? null })
     return {
       default: catalog.default ?? null,
       // The efforts travel with each model so a page (or Mira) can offer them without another request.
       groups: (catalog.groups ?? []).map(g => ({ id: g.id, name: g.name ?? g.id, models: g.models.map(m => ({ id: m.id, name: m.name ?? m.id, ...(m.reasoning ? { reasoning: m.reasoning } : {}) })) })),
+      // Whether this host has DSH's agent-team service: a page without it hides the switch instead of failing on save.
+      teamAvailable: this.projectActions.driver.teamAvailable?.() === true,
       agents: [row(this.hub, this.hub.members.find(m => m.id === MIRA), this.driver, null),
         ...[...this.projects.projects.values()].filter(p => !p.hub).flatMap(p => p.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => row(p, m, this.projectActions.driver, p.id)))],
       // The owner's model strategy in their own words: '' for the personal assistant, then each project by id.
       strategies: Object.fromEntries([['', this.hub.modelStrategy ?? ''], ...[...this.projects.projects.values()].filter(p => !p.hub).map(p => [p.id, p.modelStrategy ?? ''])]),
     }
+  }
+
+  /**
+   * DSH's 智能体团队协作 for one assistant (no projectId means the personal assistant). null follows DSH's default,
+   * which is the switch's own unset state. Like setModel it changes no config revision: open Sessions pick it up on
+   * their next step.
+   */
+  async setTeam({ projectId, member: ref, enabled }, { messageId } = {}) {
+    if (messageId !== undefined) messageId = this.ownerWords(messageId).id
+    if (!projectId && ref && String(ref).trim().toLowerCase() !== MIRA) throw new Error('改项目里助理的智能体团队协作要给 project_id；不给 project_id 只改你自己')
+    if (enabled !== null && typeof enabled !== 'boolean') throw new Error('智能体团队协作只能是开启、关闭或跟随默认')
+    const project = projectId ? this.projects.projects.get(projectId) : this.hub
+    if (!project || (projectId && project.hub)) throw new Error('没有这个项目')
+    const member = projectId ? findAssistant(project, ref) : project.members.find(m => m.id === MIRA)
+    if (!member) throw new Error('个人助理还没有建立，无法设置')
+    // 智能体团队协作 lives on a DSH Session; an assistant run by Claude Code / Codex has none, so switching it here
+    // would store a pick that never applies. The page disables the control for the same reason, and the tool path says
+    // it out loud instead of pretending. Clearing back to DSH's default stays allowed: an old pick left behind when the
+    // executor changed must not be stuck on with no way to turn it off.
+    const runner = member.runtimeSelection?.provider ?? 'dsh'
+    if (runner !== 'dsh' && enabled !== null) throw new Error(`${member.name} 由 ${RUNTIME_LABELS[runner] ?? runner} 执行，没有可切换的 DSH 会话；要开关智能体团队协作，先把执行方式改回 DSH`)
+    if (this.projectActions.driver.teamAvailable?.() !== true) throw new Error('当前 DSH 没有开启智能体团队协作的服务，无法设置')
+    const who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
+    const before = member.teamEnabled ?? null
+    if (before === enabled) return { ok: true, unchanged: true, text: `${who}的智能体团队协作已经是${enabled === null ? '跟随 DSH 默认' : enabled ? '开启' : '关闭'}` }
+    ;(projectId ? this.projects : this.hubStore).append(project.id, { type: 'member.team', memberId: member.id, enabled,
+      by: messageId !== undefined ? { kind: 'assistant', id: MIRA } : { kind: 'human', id: 'owner' }, ...(messageId !== undefined ? { sourceMessageId: messageId } : {}) })
+    const said = enabled === null ? '跟随 DSH 默认' : enabled ? '开启' : '关闭'
+    if (messageId === undefined) return { ok: true, memberId: member.id, teamEnabled: enabled }
+    return { ...this.recordAction({ kind: 'model', text: `把${who}的智能体团队协作改成${said}`, sub: '下一步起生效，不换会话', projectId: projectId ?? null, messageId }),
+      effect: `${who}已开着的会话（包括进行中的任务）下一步就按这个设置运行；正在跑的这一步先跑完。` }
   }
 
   /**
@@ -605,6 +639,12 @@ function listed(projects) {
 // allow-listed for installations on the earlier tool surface, and absent names simply never appear in registrations.
 export const PERSONAL_NATIVE_TOOLS = ['web_search', 'web_fetch', 'schedule_list', 'schedule_view', 'schedule_create', 'schedule_edit', 'schedule_update', 'schedule_delete']
 
+/**
+ * DSH's shared-task tools. They are registered only while 智能体团队协作 is on, so they are exempt from the static deny
+ * list above and gated per call instead; denying them at registration would leave the switch doing nothing for her.
+ */
+export const TEAM_TOOL_NAMES = ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update']
+
 /** True when `filePath` is an absolute path to an existing file inside `root`, after resolving `..` and symlinks. */
 function insideRoot(filePath, root) {
   if (typeof filePath !== 'string' || !isAbsolute(filePath)) return false
@@ -620,11 +660,19 @@ function insideRoot(filePath, root) {
  * `attachmentRoot` she may `read` files there and nowhere else.
  */
 export function restrictPersonalAgent(agent, hubTools, attachmentRoot) {
-  const allowed = new Set([...hubTools, ...PERSONAL_NATIVE_TOOLS, ...(attachmentRoot ? ['read'] : [])])
+  // Team tools are registered only while the mode is on, so they are exempt from the static deny list and gated
+  // per call instead.
+  const allowed = new Set([...hubTools, ...PERSONAL_NATIVE_TOOLS, ...TEAM_TOOL_NAMES, ...(attachmentRoot ? ['read'] : [])])
   const denied = agent.ctx.tools.registrations.getAll(agent).map(t => t.name).filter(name => !allowed.has(name))
   if (denied.length) agent.ctx.tools.restrict({ deny: denied })
   agent.ctx.tools.guard(exec => {
     if (exec.name === 'run_code') return
+    if (TEAM_TOOL_NAMES.includes(exec.name)) {
+      // Only reachable while the owner has 智能体团队协作 on; a stale call after switching it off is refused.
+      let on = false
+      try { on = agent.ctx.get?.('agentTeams')?.isEnabled?.(agent) === true } catch { on = false }
+      return on ? undefined : '智能体团队协作没有开启，不能用团队任务工具'
+    }
     if (!allowed.has(exec.name)) return '个人助理不直接跑命令或改文件；要动手的事用 hub_task_open 交给项目，或由用户操作'
     if (exec.name === 'read' && !insideRoot(exec.arguments?.file_path, attachmentRoot)) return `个人助理只能读用户发给她的附件（消息里给出的保存路径，绝对路径）；${hubTools.has('hub_mac_files') ? '用户自己电脑上的文件用 hub_mac_files 读，' : ''}别的文件交给项目执行者去读`
   })

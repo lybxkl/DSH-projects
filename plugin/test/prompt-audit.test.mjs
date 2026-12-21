@@ -67,7 +67,7 @@ test('task packet carries original words, envelope, materials, sources, artifact
   const project = fixture()
   const packet = taskPacket(project, 't_main')
   assert.match(packet, /trust="principal" nonce="nonce-1"/)
-  assert.match(packet, /mode="implementation" read_only="false" cutoff_seq="6" task_revision="17"/)
+  assert.match(packet, /mode="implementation" read_only="false" team="follow" cutoff_seq="6" task_revision="17"/)
   assert.match(packet, /"constraints":\["不改数据库"\]/)
   assert.match(packet, /"acceptance":\["相关测试通过"\]/)
   assert.match(packet, /"dependencies":\["t_source"\]/)

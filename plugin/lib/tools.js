@@ -390,6 +390,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       priority: { type: 'string', enum: PRIORITIES, description: '默认 P2。' },
       cite_message_ids: CITES,
       related_thread_id: { type: 'string', description: '后续任务的来源线程 id；属于同一项目。原线程保持原状态与交付。' },
+      team: { type: 'string', enum: ['auto', 'on', 'off'], description: '这个任务要不要开启智能体团队协作。默认 auto：按项目设置和任务复杂度决定——多模块、长说明、多条验收、带多份材料、涉及重构迁移这类大活会开启，其余跟随执行者的设置。任务明显是一个人就能做完的小事填 off；明显要拆开并行做的大工程填 on。' },
       ...(computers ? { computer: { type: 'string', description: '在他自己的哪台电脑上做，填电脑名（先 list_computers 看）。要动他的电脑的事（装软件、打开程序、操作屏幕、改那台上的东西）才填：他点名了哪台就填哪台，并把那句原话放进 cite_message_ids；没点名就填他现在在用的那台。和他的电脑无关的事不填。' } } : {}),
     },
     output: STRING_OUT,
@@ -399,7 +400,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       const sent = actions.openThread(project, args, { agentId: exec.agent.id, callId: exec.callId })
       platform(exec); replied(exec)
       const receipt = sent.repeated ? '已复用任务（未重复派发）' : '已开任务'
-      return `${receipt} ${sent.threadId}「${args.title}」，交给${sent.assignee}${sent.computer ? `，在「${sent.computer}」上做` : ''}，模式 ${sent.mode}${dispatchNote(sent)}。任务在右侧「项目任务」和左边栏里。`
+      return `${receipt} ${sent.threadId}「${args.title}」，交给${sent.assignee}${sent.computer ? `，在「${sent.computer}」上做` : ''}，模式 ${sent.mode}${sent.team?.note ? `，${sent.team.note}` : ''}${dispatchNote(sent)}。任务在右侧「项目任务」和左边栏里。`
     },
   })
 

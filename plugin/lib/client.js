@@ -945,12 +945,14 @@ window.__ModuleLoader__.load({
 			const [name, setName] = useState(project.name);
 			const [instructions, setInstructions] = useState(project.instructions || "");
 			const [revision] = useState(project.configRevision || 0);
-			const [members, setMembers] = useState(() => project.members.filter(m => m.kind === "assistant" && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona || "", modelSelection: m.modelSelection || null, runtimeSelection: m.runtimeSelection || null })));
+			const [members, setMembers] = useState(() => project.members.filter(m => m.kind === "assistant" && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona || "", modelSelection: m.modelSelection || null, runtimeSelection: m.runtimeSelection || null, teamEnabled: m.teamEnabled === true ? true : m.teamEnabled === false ? false : null })));
 			// The models this form opened with: an untouched member's pick is omitted on save, so a model changed
 			// meanwhile elsewhere is not rolled back by this snapshot.
 			const [baseline] = useState(() => new Map(project.members.map(m => [m.id, m])));
 			// What new tasks get; the server never retargets a task that is already open.
 			const [workspaceMode, setWorkspaceMode] = useState(project.workspace?.mode === "worktree" ? "worktree" : "shared");
+			// How new tasks start on 智能体团队协作: follow the executor, decide by task size, or always on/off.
+			const [teamPolicy, setTeamPolicy] = useState(project.teamPolicy === "always" || project.teamPolicy === "never" || project.teamPolicy === "inherit" ? project.teamPolicy : "auto");
 			const [gitlabEnabled, setGitlabEnabled] = useState(Boolean(project.gitlab));
 			const [gitlabUrl, setGitlabUrl] = useState(project.gitlab?.url || "");
 			const [gitlabProject, setGitlabProject] = useState(project.gitlab?.project || "");
@@ -973,11 +975,20 @@ window.__ModuleLoader__.load({
 				try {
 					const payload = members.map(member => {
 						const before = member.id ? baseline.get(member.id) : undefined;
-						if (!before || !sameStoredSelection(before.modelSelection, member.modelSelection)) return member;
-						const { modelSelection: _unchanged, ...rest } = member;
-						return rest;
+						if (!before) return member;
+						// Both picks are omitted when untouched, so a model or team switch moved meanwhile on another page
+						// is not rolled back by this form's opening snapshot.
+						const sameModel = sameStoredSelection(before.modelSelection, member.modelSelection);
+						const sameTeam = (before.teamEnabled ?? null) === (member.teamEnabled ?? null);
+						if (!sameModel && !sameTeam) return member;
+						const { modelSelection: _unchanged, teamEnabled: _team, ...rest } = member;
+						return {
+							...rest,
+							...(sameModel ? {} : { modelSelection: member.modelSelection }),
+							...(sameTeam ? {} : { teamEnabled: member.teamEnabled }),
+						};
 					});
-					await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members: payload, workspaceMode, gitlab: gitlabEnabled ? { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } : null }); onClose();
+					await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members: payload, workspaceMode, teamPolicy, gitlab: gitlabEnabled ? { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } : null }); onClose();
 				}
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
@@ -1019,6 +1030,12 @@ window.__ModuleLoader__.load({
 							h("option", { value: "" }, "跟随 DSH 默认模型"),
 							value && !models.some(m => m.value === value) ? h("option", { value }, `${selected.provider} / ${selected.model}（当前配置）`) : null,
 							models.map(m => h("option", { key: m.value, value: m.value }, m.label)))),
+						// DSH's agent-team mode for this assistant's Sessions; empty follows DSH's own default. An assistant run by
+						// Claude Code / Codex has no DSH Session, so only 跟随默认 stays available there — the way out of an old pick.
+						project.teamAvailable === true ? h("label", null, "智能体团队协作", h("select", { value: member.teamEnabled === true ? "on" : member.teamEnabled === false ? "off" : "", "aria-label": `${member.name}智能体团队协作`, onChange: e => update(index, { teamEnabled: e.target.value === "on" ? true : e.target.value === "off" ? false : null }) },
+							h("option", { value: "" }, "跟随 DSH 默认"),
+							h("option", { value: "on", disabled: runner !== "dsh" }, "开启"),
+							h("option", { value: "off", disabled: runner !== "dsh" }, "关闭"))) : null,
 						h("label", null, "思考强度", h("select", { value: effort, disabled: runner !== "dsh" || !listed, "aria-label": `${member.name}思考强度`, onChange: e => update(index, { modelSelection: { ...selected, reasoningEffort: e.target.value || null } }) },
 							!selected ? h("option", { value: "" }, "先选模型") : !listed ? h("option", { value: effort }, "先重新选择模型") : [
 								h("option", { key: "default", value: "" }, efforts.length ? "模型默认" : "模型默认（这个模型没有可选强度）"),
@@ -1036,7 +1053,16 @@ window.__ModuleLoader__.load({
 						h(Btn, { quiet: true, disabled: busy || members.length >= 12, onClick: () => setMembers(list => [...list, { name: `新说明${list.length - 1}`, role: "worker", persona: "", modelSelection: null }]) }, "+ 添加做事说明"))];
 				})()),
 				h("details", { id: "mp4-set-advanced", className: "mp-workers-fold mp-project-advanced" },
-					h("summary", null, "高级：工作副本与 GitLab"),
+					h("summary", null, "高级：团队协作、工作副本与 GitLab"),
+					// 智能体团队协作 for new tasks. 自动 is the default: a big task gets a team, a small one follows its executor so
+					// the per-assistant switch still counts. The row hides where the host has no such service, since nothing could
+					// switch it.
+					project.teamAvailable === true ? h("label", null, "新任务的智能体团队协作", h("select", { "aria-label": "新任务的智能体团队协作", value: teamPolicy, onChange: e => setTeamPolicy(e.target.value) },
+						h("option", { value: "auto" }, "按任务复杂度自动决定（推荐）"),
+						h("option", { value: "always" }, "总是开启"),
+						h("option", { value: "never" }, "总是关闭"),
+						h("option", { value: "inherit" }, "跟随执行者的设置"))) : null,
+					project.teamAvailable === true && teamPolicy === "auto" ? h("p", { className: "mp-create-note" }, "多模块、说明很长、验收条件多、带多份材料，或涉及重构、迁移、联调这类大活会开启；只读的分析和单点小改跟随执行者的设置（默认不开）。开任务时也能单独指定。") : null,
 					h("p", { className: "mp-create-note" }, "只影响之后新开的任务。已经在进行的任务保留它们现在的工作目录；已经提的合并请求不会被关闭，取消 GitLab 后验收只标记完成、不再合并。改地址、项目或目标分支只影响之后的提交与验收，已经提的 MR 仍在原来的 GitLab 上处理。"),
 					h("label", null, "新任务的工作目录", h("select", { "aria-label": "新任务的工作目录", value: workspaceMode, onChange: e => setWorkspaceMode(e.target.value) },
 						h("option", { value: "shared" }, "共用项目目录"),
@@ -3225,7 +3251,14 @@ window.__ModuleLoader__.load({
 			const rows = [["范围", list(packet.scope)], ["约束", list(packet.constraints)], ["验收标准", list(packet.acceptance)], ["依赖任务", dependencies]];
 			const opening = new Set(list(packet.sourceIds));
 			const modeSources = (Array.isArray(thread.modeSources) ? thread.modeSources : []).filter(m => !opening.has(m?.id) && text(m?.text)).map(m => ({ ...m, text: text(m.text), at: m.at }));
-			return { mode: envelopeReadOnly(packet) ? `${mode}（只读）` : packet.modeBy === "owner" ? `${mode}（允许修改）` : mode, objective: text(packet.objective), rows: rows.filter(([, values]) => values.length),
+			// 智能体团队协作: the switch shown is the CURRENT one (the owner can change it after dispatch), while the note
+			// explains how it was decided then. When the two no longer agree the line says both instead of repeating a stale
+			// reason that contradicts what the executor is actually running with.
+			const team = thread.teamDecision && typeof thread.teamDecision === "object" ? thread.teamDecision : null;
+			const teamNow = thread.teamEnabled === true ? "开启" : thread.teamEnabled === false ? "关闭" : "跟随执行者";
+			const teamWas = team ? (team.enabled === true ? "开启" : team.enabled === false ? "关闭" : "跟随执行者") : null;
+			const teamText = team ? `团队协作：${teamNow}` + (team.note ? `（派单时${teamWas === teamNow ? "" : `${teamWas}，`}${team.note}）` : "") : null;
+			return { mode: envelopeReadOnly(packet) ? `${mode}（只读）` : packet.modeBy === "owner" ? `${mode}（允许修改）` : mode, team: teamText, objective: text(packet.objective), rows: rows.filter(([, values]) => values.length),
 				context: new Set(list(packet.contextSourceIds)), sources: list(packet.sourceIds).length, modeSources };
 		}
 		/** The owner cannot change file permissions mid-turn or while driving the session themselves. */
@@ -3287,6 +3320,7 @@ window.__ModuleLoader__.load({
 				brief ? h("div", { className: "mp4-says" }, packet ? h("strong", null, "目标：") : null, h(Clamp, { text: brief })) : null,
 				packet?.rows.map(([label, values]) => h("div", { key: label, className: "mp4-says" }, h("strong", null, label),
 					values.map((value, i) => h("div", { key: i }, value)))),
+				packet?.team ? h("div", { className: "mp4-says mp4-task-team" }, h("strong", null, "协作："), packet.team) : null,
 				packet?.sources ? h("strong", { className: "mp4-says" }, `派单来源：${packet.sources} 条消息`) : null,
 				(packet ? asked : asked.slice(-2)).map(m => h("figure", { key: m.id, className: "mp4-quote", style: { overflowWrap: "anywhere" } },
 					h("blockquote", null, h(Clamp, { text: m.text })),
@@ -3740,6 +3774,15 @@ window.__ModuleLoader__.load({
 					title: pending === "readonly-accepted" ? "权限正在更新，等待任务状态同步。" : busy ? "正在处理其他操作。" : accessBlocker || undefined,
 					onClick: () => call("setTaskReadOnly", { readOnly: !readOnly, ...revisionOf(thread) }) },
 					pending === "setTaskReadOnly" ? "正在保存…" : pending === "readonly-accepted" ? "已更新" : busy ? "正在处理其他操作…" : readOnly ? "允许修改工作区" : "设为只读")) : null;
+			// DSH's agent-team mode for this task's own Session; empty follows the executor's setting. An outside
+			// runner has no DSH Session to switch: the row then keeps 跟随执行者 as the only choice, so a pick left behind
+			// when the task changed hands can still be cleared but a new one cannot be stored and silently ignored.
+			const teamControl = thread.teamAvailable === true ? h("div", { className: "mp4-setline" },
+				h("span", { className: "mp4-setline-k" }, "智能体团队协作", h("small", { title: thread.teamDecision && thread.teamDecision.note ? `${thread.teamDecision.note}${thread.teamEnabled === null || thread.teamEnabled === undefined ? "；现在跟随执行者" : ""}` : undefined }, thread.teamEnabled === null || thread.teamEnabled === undefined ? "跟随执行者" : thread.teamEnabled ? "开启" : "关闭")),
+				h("select", { className: "mp4-agent-select mp4-setline-select", value: thread.teamEnabled === true ? "on" : thread.teamEnabled === false ? "off" : "", disabled: busy, "aria-label": "智能体团队协作", onChange: e => call("setTaskTeam", { enabled: e.target.value === "on" ? true : e.target.value === "off" ? false : null }) },
+					h("option", { value: "" }, "跟随执行者"),
+					h("option", { value: "on", disabled: next !== "dsh" }, "开启"),
+					h("option", { value: "off", disabled: next !== "dsh" }, "关闭"))) : null;
 			return h(CardGroup, { label: "执行" },
 				anywhere ? row("place", "在哪跑", h("select", { className: "mp4-agent-select mp4-setline-select", value: place || "", disabled: busy, "aria-label": "在哪跑", onChange: e => call("setTaskComputer", { computerId: e.target.value || null }) },
 					h("option", { value: "" }, host), computers.map(c => h("option", { key: c.id, value: c.id }, c.name + (c.online ? (c.paused ? "（已暂停）" : "") : "（没连上）"))), place && !pc ? h("option", { value: place }, "已移除的电脑") : null)) : null,
@@ -3748,6 +3791,7 @@ window.__ModuleLoader__.load({
 				models ? row("model", "模型", models) : outsideModels ? row("model", "模型", outsideModels) : null,
 				effortControl ? row("effort", "思考强度", effortControl) : null,
 				readOnlyControl,
+				teamControl,
 				recovery && !recovery.unavailable ? h("div", { className: "mp4-setrow-text" },
 					h("p", { className: "mp4-says" }, "只继续处理未确认的消息。若已对外发送或修改文件，请先核对结果，避免重复操作。"),
 					h("button", { type: "button", className: "mp4-btn mp4-btn-strong", disabled: busy, onClick: () => call("retryTask") },
@@ -3973,7 +4017,7 @@ window.__ModuleLoader__.load({
 		}
 
 		/** One assistant's own page: who it is, what wakes it, what it runs on, and the instructions it reads every turn. */
-		function AgentDetail({ agent, data, label, onChange, busy, onBack }) {
+		function AgentDetail({ agent, data, label, onChange, onTeam, busy, onBack }) {
 			const [p, setP] = useState(null), [error, setError] = useState(null);
 			useEffect(() => {
 				setP(null); setError(null);
@@ -4006,6 +4050,14 @@ window.__ModuleLoader__.load({
 							h("option", { value: "" }, `跟随默认（${data.default ? label(data.default) : "DSH 默认"}）`),
 							value && !options.some(o => o.value === value) ? h("option", { value }, `${label(agent.configured)}（已不在列表里）`) : null,
 							options.map(o => h("option", { key: o.value, value: o.value }, o.label)))),
+						// DSH's agent-team mode for this assistant's Sessions; empty follows DSH's own default. An assistant run by
+						// Claude Code / Codex has no DSH Session, so only 跟随默认 stays available there — that is also the way out of a
+						// pick left behind when its executor changed.
+						data.teamAvailable === true ? h("div", { key: "team", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "智能体团队协作"),
+							h("select", { className: "mp4-agent-select mp4-setline-select", value: agent.team === true ? "on" : agent.team === false ? "off" : "", disabled: busy, "aria-label": `${where}的智能体团队协作`, onChange: e => onTeam(agent, e.target.value === "on" ? true : e.target.value === "off" ? false : null) },
+								h("option", { value: "" }, "跟随 DSH 默认"),
+								h("option", { value: "on", disabled: external }, "开启"),
+								h("option", { value: "off", disabled: external }, "关闭"))) : null,
 						external ? h("p", { className: "mp4-muted mp4-note" }, `${RUNNER_NAMES[agent.runtime] || agent.runtime} 用它自己配置的模型，这里的模型与思考强度不会生效。`) : null,
 						h("div", { key: "effort", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "思考强度"),
 							h("select", { className: "mp4-agent-select mp4-setline-select", value: effort, disabled: busy || external || !catalogKnown || !listed, "aria-label": `${where}的思考强度`, onChange: e => onChange(agent, value, e.target.value || null) },
@@ -4036,6 +4088,16 @@ window.__ModuleLoader__.load({
 			if (!data) return (error ? h("p", { className: "mp4-err" }, error) : h(Loading, null));
 			const agents = data.agents || [];
 			const label = sel => { if (!sel) return "—"; const m = (data.groups || []).find(g => g.id === sel.provider)?.models.find(x => x.id === sel.model); return m ? `${m.name || m.id}${effortTag(data.groups, sel)}` : `${sel.provider}/${sel.model}`; };
+			// DSH keeps the team choice on each Session; the page writes it next to the model so one save covers both.
+			const changeTeam = async (a, enabled) => {
+				// An outside runner has no DSH Session: only clearing back to 跟随默认 is meaningful there.
+				if (enabled !== null && a.runtime && a.runtime !== "dsh") return;
+				const key = (a.projectId || "") + ":" + a.member;
+				setBusy(key); setError(null);
+				try { await act("setTeam", { projectId: a.projectId, member: a.member, enabled }); await load(); }
+				catch (e) { setError(e.message); }
+				finally { setBusy(null); }
+			};
 			const change = async (a, value, effort = null) => {
 				if (a.runtime && a.runtime !== "dsh") return;
 				const key = (a.projectId || "") + ":" + a.member, pick = value ? JSON.parse(value) : { model: "default" };
@@ -4062,7 +4124,7 @@ window.__ModuleLoader__.load({
 			const nameOf = a => a.projectId ? (isProjectExecutor({ id: a.member }) ? "执行任务" : a.name) : "个人助理";
 			if (open) {
 				const fresh = agents.find(a => a.projectId === open.projectId && a.member === open.member) || open;
-				return h(AgentDetail, { agent: { ...fresh, name: nameOf(fresh) }, data, label, busy: busy === (fresh.projectId || "") + ":" + fresh.member, onChange: change, onBack: () => setOpen(null) });
+				return h(AgentDetail, { agent: { ...fresh, name: nameOf(fresh) }, data, label, busy: busy === (fresh.projectId || "") + ":" + fresh.member, onChange: change, onTeam: changeTeam, onBack: () => setOpen(null) });
 			}
 			const groups = [{ id: "", name: "个人助理", items: agents.filter(a => !a.projectId) },
 				...[...new Set(agents.filter(a => a.projectId).map(a => a.projectId))].map(id => ({ id, name: agents.find(a => a.projectId === id).projectName, items: agents.filter(a => a.projectId === id) }))];
@@ -4100,7 +4162,8 @@ window.__ModuleLoader__.load({
 						return h("button", { key: (a.projectId || "") + ":" + a.member, type: "button", className: "mp4-setrow", "data-agent": (a.projectId || "") + ":" + a.member, onClick: () => setOpen(a) },
 							h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, nameOf(a)),
 								(() => { const sub = parts(runtime ? `由 ${runtime} 执行` : a.projectId ? (isProjectExecutor({ id: a.member }) ? "执行者" : AGENT_ROLE[a.role] && AGENT_ROLE[a.role] !== nameOf(a) ? AGENT_ROLE[a.role] : "") : "",
-									runtime ? "模型由它自己配置" : a.configured && ran && !samePick(a.configured, ran) ? `下一步起换成 ${label(a.configured)}` : null); return sub.length ? h("span", { className: "mp4-setrow-desc" }, sub) : null; })()),
+									runtime ? "模型由它自己配置" : a.configured && ran && !samePick(a.configured, ran) ? `下一步起换成 ${label(a.configured)}` : null,
+									a.team === true ? "智能体团队协作已开启" : null); return sub.length ? h("span", { className: "mp4-setrow-desc" }, sub) : null; })()),
 							h("span", { className: "mp4-setline-v" }, model === "—" ? `跟随默认（${data.default ? label(data.default) : "DSH 默认"}）` : model),
 							h(Icon, { name: "chevron", size: 14 }));
 					})))));
@@ -7385,6 +7448,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 .mp4-frame .mp4-now{margin:0;font-size:var(--mp4-text-md);line-height:var(--mp4-leading-md);color:var(--mp4-fg2)}
 .mp4-frame .mp4-quote{margin:0;padding:10px 12px;border:.5px solid var(--mp4-line);border-radius:var(--mp4-radius-ctl);background:var(--mp4-bg)}.mp4-frame .mp4-quote blockquote{margin:0;font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg)}.mp4-frame .mp4-quote figcaption{margin-top:6px;font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}
 .mp4-frame .mp4-says{font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg2)}
+.mp4-frame .mp4-task-team{color:var(--mp4-fg3)}
 .mp4-frame .mp4-user{display:flex;flex-direction:column;align-items:flex-end;gap:4px;margin-top:20px}.mp4-frame .mp4-bubble{max-width:86%;background:var(--mp4-accent-soft);border-radius:var(--mp4-radius-card);padding:10px 14px;font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg);white-space:pre-wrap;overflow-wrap:anywhere}.mp4-frame .mp4-user>.mp4-muted{font-family:var(--mp4-font-mono);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs);color:var(--mp4-fg3)}.mp4-frame .mp4-assistant{font-size:var(--mp4-text-md);line-height:1.7;color:var(--mp4-fg);max-width:100%}.mp4-frame .mp4-srcs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.mp4-frame .mp4-src{all:unset;box-sizing:border-box;cursor:pointer;padding:2px 8px;border-radius:var(--mp4-radius-mark);background:var(--mp4-hover);color:var(--mp4-fg2);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs)}.mp4-frame .mp4-src:hover{color:var(--mp4-fg)}.mp4-frame .mp4-live{display:flex;align-items:center;gap:8px;margin:16px 0;color:var(--mp4-fg2);font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm)}.mp4-frame .mp4-sugs{display:flex;flex-wrap:wrap;gap:6px}.mp4-frame .mp4-sug{all:unset;box-sizing:border-box;cursor:pointer;padding:4px 10px;border:.5px solid var(--mp4-line-strong);border-radius:999px;color:var(--mp4-fg2);font-size:var(--mp4-text-xs);line-height:var(--mp4-leading-xs)}.mp4-frame .mp4-sug:hover{background:var(--mp4-hover);color:var(--mp4-fg)}.mp4-frame .mp4-empty{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:32px 0;color:var(--mp4-fg2)}.mp4-frame .mp4-empty>b{font-size:var(--mp4-text-xl);line-height:var(--mp4-leading-xl);font-weight:600;color:var(--mp4-fg)}.mp4-frame .mp4-empty>p{margin:0;font-size:var(--mp4-text-sm);line-height:var(--mp4-leading-sm);color:var(--mp4-fg3);max-width:560px}
 
 /* right panel: fixed third column on wide screens, overlay drawer below 1200 */

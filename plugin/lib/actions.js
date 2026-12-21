@@ -33,6 +33,7 @@ const DAILY_CARDS = 3
 const CONTEXT_MEDIA_MESSAGES_MAX = 8
 import { DISPATCH_MODES, readOnlyMode as readMode, dispatchIntent } from './dispatch-intent.js'
 import { isReadOnlyEnvelope } from './workspace-lease.js'
+import { TEAM_POLICIES, TEAM_REQUESTS, taskComplexity, decideTeam } from './team-policy.js'
 function dispatchMode(mode) {
   if (!DISPATCH_MODES.includes(mode)) throw new Error('mode 必须是 ' + DISPATCH_MODES.join('、'))
   return mode
@@ -401,7 +402,7 @@ export class Actions {
     return project.members.find(m => m.id === id)
   }
 
-  async configureProject({ projectId, expectedRevision, name, instructions, members: input, workspaceMode, gitlab: gitlabConfig }) {
+  async configureProject({ projectId, expectedRevision, name, instructions, members: input, workspaceMode, gitlab: gitlabConfig, teamPolicy: teamPolicyInput }) {
     const project = this.store.get(projectId)
     const checkRevision = () => {
       if (!Number.isInteger(expectedRevision) || expectedRevision !== (project.configRevision ?? 0)) throw new Error('项目配置已变化，请刷新设置后再保存')
@@ -448,12 +449,20 @@ export class Actions {
     }
     let gitlab = project.gitlab ?? null
     if (gitlabConfig !== undefined) gitlab = normalizeGitlab(gitlabConfig)
+    // How new tasks of this project start on 智能体团队协作. Omitted keeps the stored value, so a page that changed only a
+    // name cannot roll back a policy changed meanwhile; an unknown value is refused instead of guessed.
+    let teamPolicy = project.teamPolicy ?? 'auto'
+    if (teamPolicyInput !== undefined) {
+      if (!TEAM_POLICIES.includes(teamPolicyInput)) throw new Error('团队协作策略只能是跟随、自动、总是开启或总是关闭')
+      teamPolicy = teamPolicyInput
+    }
     if (gitlab && workspace.mode !== 'worktree') throw new Error('GitLab 交付需要独立 worktree，请选择「每个任务用自己的工作副本」')
     const currentWorkspace = project.workspace ?? { mode: 'shared' }
     const next = {}
     // Only write what changed; comparing the whole value also refreshes the shared-folder explanation when it no longer holds.
     if (JSON.stringify(workspace) !== JSON.stringify(currentWorkspace)) next.workspace = workspace
     if (JSON.stringify(gitlab) !== JSON.stringify(project.gitlab ?? null)) next.gitlab = gitlab
+    if (teamPolicy !== (project.teamPolicy ?? 'auto')) next.teamPolicy = teamPolicy
     const event = this.commit(project.id, { type: 'project.configured', name: title, instructions, members, ...next, by: { kind: 'human', id: 'owner' }, to: ['coordinator', MIRA, ...keys] }, 'configuration')
     return { ok: true, configRevision: event.seq }
   }
@@ -583,6 +592,22 @@ export class Actions {
     if (fresh.length) this.store.append(projectId, { type: 'thread.read', threadId, paths: fresh })
   }
 
+  /**
+   * DSH's 智能体团队协作 for one task, overriding its executor's setting. null goes back to following the executor.
+   * No wake: a Session already running picks it up on its next step, like a model change.
+   */
+  async setTaskTeam({ projectId, threadId, enabled }) {
+    const { project, thread, key } = this.ownedTask(projectId, threadId)
+    if (enabled !== null && typeof enabled !== 'boolean') throw new Error('智能体团队协作只能是开启、关闭或跟随执行者')
+    if (this.driver.teamAvailable && this.driver.teamAvailable() !== true) throw new Error('当前 DSH 没有开启智能体团队协作的服务，无法设置')
+    // An outside runner has no DSH Session to switch, so a new pick would never apply. Clearing back to following the
+    // executor stays allowed: a pick left behind when the task changed hands must not be stuck on with no way out.
+    if (enabled !== null && this.runnerOf(project, key) !== 'dsh') throw new Error('这个任务由外部执行器运行，没有可切换的 DSH 会话；要开关智能体团队协作，先把执行方式改回 DSH')
+    const before = thread.teamEnabled ?? null
+    if (before === enabled) return { ok: true, unchanged: true, teamEnabled: before }
+    this.store.append(projectId, { type: 'thread.team', threadId, enabled, by: { kind: 'human', id: 'owner' } })
+    return { ok: true, teamEnabled: enabled }
+  }
   async setTaskModel({ projectId, threadId, provider, model, reasoningEffort }) {
     const { thread } = this.ownedTask(projectId, threadId)
     let selection = null
@@ -1442,6 +1467,8 @@ export class Actions {
 
   openThread(project, args, { agentId, callId } = {}) {
     let { title, brief, note, assignee, priority, cite_message_ids, related_thread_id, computer } = args
+    const teamRequest = args.team === undefined ? 'auto' : args.team
+    if (!TEAM_REQUESTS.includes(teamRequest)) throw new Error('team 只能是自动、开启或关闭')
     title = plain(title); brief = plain(brief); note = plain(note)
     if (related_thread_id !== undefined && !project.threads.has(related_thread_id)) throw new Error('来源线程必须属于当前项目')
     // An executor named on purpose (an older task's, or one the owner set up) still takes the task; otherwise the project's.
@@ -1454,11 +1481,20 @@ export class Actions {
     const { materials, contextSourceIds, counts } = this.dispatchMaterials(project, sources, true)
     const envelope = this.dispatchEnvelope(project, args, sources, contextSourceIds)
     const { mode, objective, scope, dependencies, acceptance, constraints } = envelope
-    const id = dispatchKey(cited, agentId, callId, ['open', title.trim(), brief.trim(), plain(args.note ?? '').trim(), priority, objective, mode, scope, dependencies, acceptance, constraints, related_thread_id, computer, assignee])
+    // 智能体团队协作 for this new task: the dispatcher's own call, then the project policy, then how big the task is.
+    // Decided once, here, and stored with the opening record so the card and the executor read the same reason.
+    const team = decideTeam({
+      policy: project.teamPolicy ?? 'auto',
+      request: teamRequest,
+      complexity: taskComplexity({ title, brief, note, scope, acceptance, constraints, dependencies, materials: materials.length, priority: level, mode }),
+      available: this.driver.teamAvailable?.() === true,
+    })
+    const id = dispatchKey(cited, agentId, callId, ['open', title.trim(), brief.trim(), plain(args.note ?? '').trim(), priority, objective, mode, scope, dependencies, acceptance, constraints, related_thread_id, computer, assignee, teamRequest])
     const prior = id && project.events.findLast(e => e.type === 'thread.opened' && e.dispatchKey === id)
     const receipt = (event, repeated) => ({ threadId: event.threadId, ...dispatchReceipt(event, repeated),
       assignee: project.members.find(m => m.id === event.assignee)?.name ?? event.assignee, mode: event.envelope.mode,
-      ...(event.computerId !== undefined ? { computer: this.driver.computers?.get(event.computerId)?.name ?? event.computerId } : {}) })
+      ...(event.computerId !== undefined ? { computer: this.driver.computers?.get(event.computerId)?.name ?? event.computerId } : {}),
+      team: { enabled: event.teamEnabled ?? null, source: event.teamDecision?.source ?? null, note: event.teamDecision?.note ?? '' } })
     if (prior) return receipt(prior, true)
     // Which of the owner's computers this task runs on, if the caller asked for one and the owner's words allow it.
     const place = typeof computer === 'string' && computer.trim() !== '' ? this.computerFor(project, computer, cited.map(item => item.id)) : undefined
@@ -1484,6 +1520,7 @@ export class Actions {
       workspacePlan: project.workspace ?? { mode: 'shared' },
       ...(related_thread_id ? { relatedThreadId: related_thread_id } : {}),
       ...(place !== undefined ? { computerId: place } : {}),
+      teamEnabled: team.enabled, teamDecision: { policy: team.policy, request: team.request, level: team.level, score: team.score, source: team.source, note: team.note, reasons: team.reasons },
       to: [workerKey(threadId)],
     }
     const cardDraft = {

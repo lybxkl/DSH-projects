@@ -62,6 +62,8 @@ export function agentProfile({ store, driver, hub }, { projectId, member: ref })
     configured: member.modelSelection ?? null,
     running: (() => { try { return run.memberModel?.(project, member.id) ?? null } catch { return null } })(),
     harness: example ? run.external?.provider(project, key) ?? 'dsh' : 'dsh',
+    // The assistant's DSH agent-team setting (null follows DSH's default) and whether this host has that service.
+    team: member.teamEnabled ?? null, teamAvailable: run.teamAvailable?.() === true,
     strategy: project.modelStrategy ?? '',
   }
 }

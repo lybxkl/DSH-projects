@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { EXTERNAL_PROVIDERS } from './external-runtime.js'
 
-const FIELDS = new Set(['id', 'name', 'role', 'persona', 'modelSelection', 'runtimeSelection'])
+const FIELDS = new Set(['id', 'name', 'role', 'persona', 'modelSelection', 'runtimeSelection', 'teamEnabled'])
 const RESERVED = new Set(['owner', '我', '用户', 'user'])
 /** Provider, model and effort ids share one conservative shape; anything else is refused, never guessed. */
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_./:@+-]{0,159}$/
@@ -48,6 +48,13 @@ export function normalizeMembers(input, previous) {
         modelSelection = { provider: value.provider, model: value.model, ...(hasEffort ? { reasoningEffort: effort } : {}) }
       }
     }
+    // Whether this assistant's Sessions run DSH's agent-team mode. An omitted field keeps the stored value, so a
+    // settings page that only changed a name cannot flip a switch another page just moved; null follows DSH's default.
+    let teamEnabled = existing?.teamEnabled ?? null
+    if (raw.teamEnabled !== undefined) {
+      if (raw.teamEnabled !== null && typeof raw.teamEnabled !== 'boolean') throw new Error('智能体团队协作只能是开启、关闭或跟随默认')
+      teamEnabled = raw.teamEnabled
+    }
     let runtimeSelection = null
     if (raw.runtimeSelection !== null && raw.runtimeSelection !== undefined) {
       const value = raw.runtimeSelection
@@ -58,7 +65,7 @@ export function normalizeMembers(input, previous) {
       if (value.provider !== 'dsh') runtimeSelection = { provider: value.provider, deviceId: 'local' }
     }
     ids.add(id);names.add(normalized)
-    return { ...existing, id, kind: 'assistant', role, name, persona: raw.persona.trim(), modelSelection, runtimeSelection, active: true }
+    return { ...existing, id, kind: 'assistant', role, name, persona: raw.persona.trim(), modelSelection, teamEnabled, runtimeSelection, active: true }
   })
   if (!members.some(m => m.id === 'coordinator' && m.role === 'coordinator') || !members.some(m => m.id === 'mira' && m.role === 'memory')) throw new Error('必须保留项目助理和记忆助理')
   if (members.some(m => members.some(other => other.id !== m.id && other.id.toLowerCase() === m.name.toLowerCase()))) throw new Error('成员名不能与其他成员的 id 冲突')

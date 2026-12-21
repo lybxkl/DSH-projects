@@ -288,11 +288,17 @@ export function apply(ctx, config = {}) {
 
   // v4 harness (E2E #12): Sessions whose typed words were just passed on to the task's current executor (see below).
   const passedOn = new WeakMap()
-  ctx.on('agent/pre-step', (payload, next) => {
+  ctx.on('agent/pre-step', async (payload, next) => {
     // A model setting changed while a turn is running reaches its next step, not only its next message.
     driver.applyConfiguredModel(payload.agent)
     hub?.driver.applyConfiguredModel(payload.agent)
+    // 智能体团队协作 is stored on the DSH Session log; switching it before the step is what makes the owner's switch
+    // take effect on a Session that is already running. A switch that fails stops the turn instead of running on the
+    // wrong mode silently.
+    await driver.applyConfiguredTeam?.(payload.agent)
+    await hub?.driver?.applyConfiguredTeam?.(payload.agent)
     if (driver.modelFailure?.(payload.agent) || hub?.driver?.modelFailure?.(payload.agent)) return Promise.resolve({ kind: 'reject' })
+    if (driver.teamFailure?.(payload.agent) || hub?.driver?.teamFailure?.(payload.agent)) return Promise.resolve({ kind: 'reject' })
     const at = passedOn.get(payload.agent)
     if (at === undefined) return next()
     passedOn.delete(payload.agent)

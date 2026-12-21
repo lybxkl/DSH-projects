@@ -398,6 +398,8 @@ export class ProjectStore {
         cwd: event.cwd,
         workspace: event.workspace ?? { mode: 'shared' },
         gitlab: event.gitlab ?? null,
+        // New tasks start from 自动 unless the owner picks another policy; a missing field on old records reads as 自动.
+        teamPolicy: event.teamPolicy ?? 'auto',
         // The owner's computers this project may use (id → { folderId }), and the one its new tasks run on (null: this machine).
         computers: new Map(),
         defaultComputer: null,
@@ -628,6 +630,10 @@ export class ProjectStore {
           updatedAt: event.at,
           cited: event.cited ?? [],
           sandboxPin: null,
+          // 智能体团队协作 this task started with: decided at dispatch (project policy, the dispatcher's request, task size).
+          // null follows its executor's setting; a later thread.team overrides it.
+          teamEnabled: event.teamEnabled ?? null,
+          teamDecision: event.teamDecision ?? null,
           // The exact materials the cited words carried, pinned to the version the task opened from.
           materials: [],
           envelope: event.envelope ?? null,
@@ -723,6 +729,8 @@ export class ProjectStore {
         // New tasks follow these settings; a task already opened keeps the working copy it was given.
         if (event.workspace) project.workspace = event.workspace
         if (event.gitlab !== undefined) project.gitlab = event.gitlab
+        // How this project starts new tasks on 智能体团队协作 (follow / auto / always / never); older logs keep 自动.
+        if (event.teamPolicy !== undefined) project.teamPolicy = event.teamPolicy
         for (const binding of project.sessions.values()) {
           if (project.members.find(m => m.id === binding.assignee)?.active === false) this.sessionIndex.delete(binding.sessionId)
         }
@@ -736,6 +744,11 @@ export class ProjectStore {
       // changes no config revision: a task's session reads it when it starts, so it holds from the next new task.
       case 'member.persona':
         project.members = project.members.map(m => m.id === event.memberId ? { ...m, persona: event.persona } : m)
+        break
+      // Whether this assistant's Sessions run DSH's agent-team mode. Like member.model it changes no config revision:
+      // a Session already open picks it up on its next step.
+      case 'member.team':
+        project.members = project.members.map(m => m.id === event.memberId ? { ...m, teamEnabled: event.enabled ?? null } : m)
         break
       // An executor added for a task: like member.model, it changes no config revision, so running sessions keep running.
       case 'member.added':
@@ -823,6 +836,11 @@ export class ProjectStore {
       case 'thread.model': {
         const thread = project.threads.get(event.threadId)
         if (thread !== undefined) { thread.modelSelection = event.modelSelection ?? null;bumpTask(thread, event.seq) }
+        break
+      }
+      case 'thread.team': {
+        const thread = project.threads.get(event.threadId)
+        if (thread !== undefined) { thread.teamEnabled = event.enabled ?? null;bumpTask(thread, event.seq) }
         break
       }
       case 'thread.runner_model': {
