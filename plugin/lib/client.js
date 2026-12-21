@@ -2088,7 +2088,7 @@ window.__ModuleLoader__.load({
 		// its own right-panel tabs, the goal strip above the composer, and cards for its tools inside the conversation.
 
 		/** Host services captured at apply time; null until the DSH shell provides them. */
-		const shell = { workspace: null, sidebar: null, sessions: null, showNav: null, showNative: null };
+		const shell = { workspace: null, sidebar: null, sessions: null, uiConversation: null, showNav: null, showNative: null };
 		// When the owner asks for DSH's own session list the plugin nav is unregistered; this store leaves one
 		// floating way back, so the native list is never a one-way door.
 		const navBus = { hidden: false, subs: new Set(), set(hidden) { this.hidden = hidden; this.subs.forEach(f => f()); } };
@@ -5792,34 +5792,109 @@ window.__ModuleLoader__.load({
 			return h("div", null, h("div", { className: "mp4-posted" }, h(RichText, { text, members: [] })),
 				h("div", { className: "mp4-posted-short" }, h(ToolLine, { icon: "reply", children: "回复了你，见这一轮末尾" })));
 		}
+		/** Every tool call under one Chat root, including the PTC sub-calls a run_code program dispatched. */
+		function collectToolBlocks(root, out = [], depth = 0) {
+			if (!root || typeof root !== "object" || depth > 256) return out;
+			out.push(root);
+			for (const child of Array.isArray(root.subCalls) ? root.subCalls : []) collectToolBlocks(child, out, depth + 1);
+			return out;
+		}
+		/**
+		 * The turn's tool calls as DSH actually assembled them. Chat nodes carry the results (and PTC sub-calls); the plain
+		 * assistant-step blocks in turn.steps never do, so a delivery or a run_code-wrapped post was invisible when read there.
+		 * Returns null when this snapshot does not cover the turn, so older callers can still read turn.steps.
+		 */
+		function chatTurnTools(chat, turnNumber) {
+			if (!chat || typeof turnNumber !== "number") return null;
+			let keys = null;
+			try { keys = chat.locations && typeof chat.locations.getTurn === "function" ? chat.locations.getTurn(turnNumber) : null; } catch (_) { keys = null; }
+			if (!Array.isArray(keys) || !keys.length) return null;
+			const blocks = [];
+			for (const key of keys) {
+				let node = null;
+				try { node = chat.nodes && typeof chat.nodes.get === "function" ? chat.nodes.get(key) : null; } catch (_) { node = null; }
+				if (!node || node.kind !== "tool-call") continue;
+				collectToolBlocks(node.data && node.data.root, blocks);
+			}
+			return blocks;
+		}
+		/** What the given tool calls said to the owner, in order: successful post_message / complete_delivery only. */
+		function postsFromBlocks(blocks) {
+			const out = [], delivered = new Set(), seen = new Set();
+			for (const b of blocks) {
+				if (!b || typeof b !== "object") continue;
+				const name = b.name || (b.call && b.call.name);
+				if (name !== "post_message" && name !== "complete_delivery") continue;
+				const post = postMessagePost(b) || deliveryPost(b);
+				if (!post?.text) continue;
+				const repeated = post.deliveryKeys?.some(key => delivered.has(key));
+				// A repeated receipt can introduce a request-id alias for the same persisted message.
+				for (const key of post.deliveryKeys || []) delivered.add(key);
+				if (repeated) continue;
+				if (post.id && seen.has(post.id)) continue;
+				if (post.id) seen.add(post.id);
+				const { deliveryKeys, ...shown } = post;
+				out.push({ ...shown, id: post.id || String(out.length) });
+			}
+			return out;
+		}
 		/** What a turn said to the owner through post_message or successfully delivered, in order. */
-		function turnPosts(turn) {
-			const out = [], delivered = new Set();
+		function turnPosts(turn, chat) {
+			const tools = chatTurnTools(chat, turn && turn.turn);
+			if (tools !== null) return postsFromBlocks(tools);
+			const blocks = [];
 			for (const step of (turn && turn.steps) || []) {
 				const data = step && step.data && typeof step.data.get === "function" ? step.data.get("assistant-step") : null;
 				for (const b of (data && data.blocks) || []) {
 					if (!b || (b.kind !== "tool-call" && !b.call)) continue;
-					const post = postMessagePost(b) || deliveryPost(b);
-					if (!post?.text) continue;
-					const repeated = post.deliveryKeys?.some(key => delivered.has(key));
-					// A repeated receipt can introduce a request-id alias for the same persisted message.
-					for (const key of post.deliveryKeys || []) delivered.add(key);
-					if (repeated) continue;
-					const { deliveryKeys, ...shown } = post;
-					out.push({ ...shown, id: post.id || String(out.length) });
+					blocks.push(b);
 				}
 			}
-			return out;
+			return postsFromBlocks(blocks);
+		}
+		function samePosts(a, b) {
+			if (a === b) return true;
+			if (!a || !b || a.length !== b.length) return false;
+			for (let i = 0; i < a.length; i++) {
+				if (a[i].id !== b[i].id || a[i].text !== b[i].text) return false;
+				const fa = a[i].files || [], fb = b[i].files || [];
+				if (fa.length !== fb.length || fa.some((f, j) => f !== fb[j])) return false;
+			}
+			return true;
+		}
+		/**
+		 * The owner-visible words of a closed turn, read from DSH's assembled chat view: tool results and the PTC sub-calls of
+		 * run_code live in its tool-call nodes. The subscription keeps the previous array when nothing it shows has changed, so
+		 * streaming updates in another turn do not re-render every finished footer.
+		 */
+		function useTurnPosts(turn, sessionId) {
+			const source = useMemo(() => {
+				if (!sessionId || !shell.uiConversation) return null;
+				try { return shell.uiConversation.binding(sessionId).target("chat"); } catch (_) { return null; }
+			}, [sessionId]);
+			const subscribe = useCallback(fn => source ? source.subscribe(fn) : () => {}, [source]);
+			const cache = useRef(null);
+			const read = useCallback(() => {
+				let chat = null;
+				try { chat = source ? source.getSnapshot() : null; } catch (_) { chat = null; }
+				const closed = Boolean(turn && turn.status === "closed");
+				const prev = cache.current;
+				if (prev && prev.chat === chat && prev.turn === turn && prev.closed === closed) return prev.posts;
+				const posts = closed ? turnPosts(turn, chat) : [];
+				if (prev && samePosts(prev.posts, posts)) { cache.current = { chat, turn, closed, posts: prev.posts }; return prev.posts; }
+				cache.current = { chat, turn, closed, posts };
+				return posts;
+			}, [source, turn]);
+			return useSyncExternalStore(subscribe, read);
 		}
 		/**
 		 * As in a Claude Projects thread, an assistant speaks to the owner through post_message, and a turn that ends on a tool
 		 * has no "answer" for DSH: the whole turn, words included, folds under 「已完成，用时」. Its words are shown again here,
 		 * below the turn, and the copy inside the fold becomes one line.
 		 */
-		function TurnPostsTail({ turn }) {
-			if (!turn || turn.status !== "closed") return null;
-			const posts = turnPosts(turn);
-			if (!posts.length) return null;
+		function TurnPostsTail({ turn, sessionId }) {
+			const posts = useTurnPosts(turn, sessionId);
+			if (!turn || turn.status !== "closed" || !posts.length) return null;
 			const n = turn.turn, flow = `[data-chat-flow]:has([data-mp4-posts="${n}"]) [data-chat-turn="${n}"]`, scope = `${flow}[data-chat-flow-kind="tool-call"]`;
 			// Words it also wrote outside post_message became DSH's answer row: in a thread those were never for the owner, and
 			// they repeat the post, so only the post shows (the work above still holds every step).
@@ -7598,7 +7673,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 			ctx.effect(installStyles, "mira-projects: styles");
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "mira-projects: dictionaries");
 			const t = ctx.locale.bind(NS);
-			shell.workspace = ctx.uiWorkspace; shell.sidebar = ctx.sidebarRight; shell.sessions = ctx.sessions;
+			shell.workspace = ctx.uiWorkspace; shell.sidebar = ctx.sidebarRight; shell.sessions = ctx.sessions; shell.uiConversation = ctx.uiConversation;
 			ctx.effect(() => {
 				window.addEventListener("keydown", onUpKey, true);
 				return () => window.removeEventListener("keydown", onUpKey, true);
@@ -7683,7 +7758,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 			// The plugin's own tools read as cards in the conversation instead of raw calls.
 			const views = { request_decision: DecisionToolView, update_card: UpdateCardView, inbox_read: InboxReadView, post_message: PostMessageView, complete_delivery: CompleteDeliveryView, message_coordinator: MessageCoordinatorView, withdraw_decision: WithdrawDecisionView,
 				open_thread: OpenThreadView, add_member: AddMemberView, message_thread: MessageThreadView, list_threads: ListThreadsView, read_thread: ReadThreadView, no_reply: NoReplyView };
-			ctx.effect(() => ctx.slots.inject("conversation.chat.turnTail", () => ctx.slots.register({ name: "conversation.chat.turnTail", id: "mira-projects-posts", order: -10, priority: 10, locale: NS }, TurnPostsTail)), "mira-projects: replies below a finished turn");
+			ctx.effect(() => ctx.slots.inject("conversation.chat.turnTail", () => ctx.slots.register({ name: "conversation.chat.turnTail", id: "mira-projects-posts", order: -10, priority: 10, locale: NS, inject: (sessionId) => ({ sessionId }) }, TurnPostsTail)), "mira-projects: replies below a finished turn");
 			for (const [tool, View] of Object.entries(views)) ctx.effect(() => ctx.slots.inject("tool.call.toolview", () => ctx.slots.register({ name: "tool.call.toolview", key: tool, locale: NS, inject: (sessionId) => ({ sessionId }) }, View)), `mira-projects: ${tool} view`);
 			// No floating pet (the owner, 2026-11-18 night: 「右下角的悬浮球这个功能就关掉」): the pixel figure is the assistant's
 			// avatar only. MiraBall stays in the code, unregistered.

@@ -4,13 +4,14 @@
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.21`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.22`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.21`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.21`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.21
+- 最新发布：`v0.1.22`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.22`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.22
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.22 内容：修复任务会话结束后中间不显示交付正文：改为订阅 DSH 聊天快照，从 tool-call 节点（含 `run_code` 的 PTC 子调用）读取成功的 `post_message` / `complete_delivery`，显示在轮次尾部；失败、未确认和重复回执不显示（见 2.25）
 - v0.1.21 内容：智能体团队协作开关：个人助理「助理与模型」与项目设置（成员/任务右栏）都能选跟随 DSH 默认/开启/关闭，按任务与成员真正写入 DSH `agentTeams`，宿主没有该服务时整块隐藏而不是保存失败；个人助理可用团队任务工具按开关门禁；新增 `hub_set_team`；派单可按项目策略与任务复杂度决定新任务是否开启（`auto` 只向上提升，不覆盖按助理设的开关），唤醒文本跟随当前开关（见 2.24）
 - v0.1.20 内容：派单、任务上下文、交付验收与执行恢复全链路修复，以及连续第二轮、第三轮全方位复查：本回合引用与全量任务包、材料隔离、只读沙箱与权限恢复、跨项目共享目录串行租约、原子开单/重开/交付、失败保留未读与显式恢复、外部与远程同一规则、任务恢复界面与真实工具参数门禁、截止背景时间切面（见 2.21–2.23）
 - v0.1.19 内容：修复项目会话鼠标移到文字上时下方消息上下跳动：移除把较早轮次原生尾行（用量、时间、操作按钮）折叠并在悬停时撑开的旧插件样式，恢复 DSH 原生尾行布局，悬停不再改变高度或间距（见 2.20）
@@ -416,6 +417,26 @@ DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，�
 
 新增回归 `team-mode`（22 例）：事件落盘与重放、`normalizeMembers` 三态校验、`setTaskTeam` 幂等/无服务拒绝/清回跟随、成员与任务优先级、真实写 DSH 模式且不重复写、失败锁存、无服务时快照/卡片/HTTP 一致降级、客户端三处 `=== true` 门禁与动作、个人助理团队工具门禁、`hub_set_team`、只有一半能力的服务不显示开关、Mira 提示词与 `hub_models` 教会她这个开关、创建与首步并发只写一次模式、外部执行器跳过切换且仍可清回跟随、个人助理自己的会话按设置切换、项目策略落盘与校验、复杂度自动判定（小改/大活/只读/手动覆盖）、无服务时存跟随、提示词与设置页接线、唤醒跟随当前开关而非派单时决策。验证数字见第 5 节。
 
+### 2.25 任务会话结束后不显示交付正文（2026-12-21，v0.1.22）
+
+现象：任务结束、右栏「交付」已显示待验收，但会话面板中间只有折叠的「已完成」过程行，看不到交付说明。
+
+根因：`plugin/lib/client.js` 的 `TurnPostsTail` 只从 `turn.steps[].data.get('assistant-step').blocks` 找 `post_message` / `complete_delivery`。DSH 0.3 的 `assistant-step.blocks` 只有原始内容块（`{kind:'tool-call', callId, name, argsRaw}`），工具结果和 PTC 子调用都不在这里：
+
+- 默认 PTC 预设下，模型顶层调用的是 `run_code`，`post_message` / `complete_delivery` 是 `tool/ptc-dispatch` 记录的嵌套子调用（`root.subCalls`），按名字在 assistant-step 里永远找不到；
+- 即使非 PTC 顶层调用 `complete_delivery`，assistant-step 块里也没有结果回执（`content` / `isError`），`deliveryPost` 不能确认成功，尾部仍为空；
+- 于是 `TurnPostsTail` 返回 null，DSH 把整轮折叠，只剩右栏的交付状态。
+
+修复（仅前端 `plugin/lib/client.js`）：
+
+- `shell.uiConversation = ctx.uiConversation`；`TurnPostsTail` 的注册补 `inject: (sessionId) => ({ sessionId })`，拿到当前 Session；
+- 订阅 `ctx.uiConversation.binding(sessionId).target('chat')`，从 `ChatSnapshot.locations.getTurn(turn)` 取该轮 chat 节点，遍历 `kind === 'tool-call'` 的 `data.root` 及其递归 `subCalls`（`collectToolBlocks`），再用原有 `postMessagePost` / `deliveryPost` 判定：成功的 `post_message`、有回执或显式成功的 `complete_delivery` 才显示，失败/未确认不显示，`request_id` / 消息编号去重照旧；
+- 快照不覆盖该轮（未加载或不可用）时回退旧的 `turn.steps` 读取；已覆盖该轮但没有工具结果时返回空，不让未确认的 assistant-step 块泄漏成已发送；
+- `useTurnPosts` 记忆上一份 posts 数组，流式更新没有改变该轮文字时不重渲染已完成轮次的尾部；
+- 未改提示词：工具仍是唯一出口，交付正文由尾部渲染，不要求模型再写一遍纯文本。
+
+测试：`turn-posts` 由 2 例增至 **6/6**（真实 DSH 0.3 形状的 run_code 嵌套交付、进度与交付顺序及失败/重复过滤、快照缺失回退与已覆盖无结果不泄漏、接线断言）；客户端相关 15 个测试文件 **138/138** 通过。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -502,6 +523,8 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+- 2026-12-21（v0.1.22 发布前）：相关 16 个测试文件 **139/139** 通过（`turn-posts` 6、`live-reply` 12、`task-recovery-ui` 10、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`team-mode` 22、`audit-regressions` 25、`package-root` 1）；`node --check` 改动文件通过；`git diff --check` 干净；`npm pack --dry-run` 117 个文件、版本 0.1.22。
+- 2026-12-21（任务会话结束后不显示交付正文，随 v0.1.22 发布）：`turn-posts` **6/6**；客户端相关 15 个文件 **138/138**（turn-posts、live-reply、task-recovery-ui、ui-polish、client-navigation、parity、snapshot-feed、inbox、kanban、delivery-order、execution-view、task-banner、task-groups、team-mode、audit-regressions）；`node --check plugin/lib/client.js` 通过。
 
 - 2026-12-21（v0.1.21 发布前）：相关 20 个测试文件 **233/233** 通过（`team-mode` 22、`protocol` 13、`prompt-audit` 10、`task-model` 21、`members` 10、`model-effort` 10、`dispatch-envelope` 9、`driver-reliability` 19、`task-recovery-ui` 10、`package-root` 1、`dispatch-materials` 31、`v4-native` 23、`workspace-lease` 5、`task-access` 5、`complete-delivery` 7、`native-inbox` 6、`runtime-protocol` 8、`audit3-regressions` 6、`client-navigation` 13、`ui-polish` 4）；仓库根 `package-root` 1/1；`node --check` 全部改动模块通过；`git diff --check` 干净；`npm pack --dry-run` 117 个文件、含 `plugin/lib/team-policy.js`。发布提交 `afccf67`，tag `v0.1.21`，只推 `fork`，`origin` 未动。
 - 2026-12-20（智能体团队协作开关与按复杂度派单，随 v0.1.21 发布）：新增 `team-mode` **22/22**（落盘与重放、三态校验、任务/成员优先级、串行切换、外部执行器跳过并可清回跟随、个人助理自己的会话、无服务降级、Mira 提示词、项目策略 `auto/always/never/inherit`、复杂度自动判定只向上提升且小任务跟随执行者、手动 `team` 覆盖、唤醒跟随当前开关而非派单时决策、提示词与设置页接线）；模型与成员 5 文件 **59/59**；派单/提示词/界面 16 文件 **215/215**；收尾复跑 14 文件 **201/201**、9 文件 **107/107**。全量 `node --experimental-sqlite --import ./test/setup.mjs --test --test-force-exit --test-concurrency=4 test/`：**972 例，880 通过、83 失败、9 跳过**，83 个失败与 v0.1.20 基线逐文件一致（`computers` 5、`connectors` 3、`device-sources` 3、`files` 3、`gitlab` 1、`hub` 1、`mac-files` 11、`observation-client` 18、`observations` 1、`personal-index` 3、`personal` 6、`repositories` 10、`runtime-takeover` 2、`shots` 1、`source-retention` 12、`worktrees` 3），均为本机 Windows EPERM/symlink/FTS/缺外部 CLI/CRLF 类；本轮改动模块 0 失败。`node --check` 全部改动模块、`git diff --check`、`npm run test:package` 通过；临时回归日志已删除。
