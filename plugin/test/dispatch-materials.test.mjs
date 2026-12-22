@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { readdirSync, mkdtempSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -482,11 +482,11 @@ test('withdrawing an unread relay takes back the pinned material only the relay 
   assert.deepEqual(again.get(f.projectId).threads.get(f.threadId).materials, [])
 })
 
-test('a read-only task reads material bytes without writing a copy, and invalid ranges never reach I/O', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'mira-readonly-material-'));t.after(() => rmSync(dir, { recursive: true, force: true }))
+test('an analysis task still gets a material copy like any other task, and invalid ranges never reach I/O', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mira-material-'));t.after(() => rmSync(dir, { recursive: true, force: true }))
   const f = fixture(t)
-  const messageId = f.say({ text: '只读核对说明', media: [attachmentMaterial(FILE)] })
-  const { threadId } = f.actions.openThread(f.project, { title: '只读读材料', brief: '读说明并汇报', mode: 'analysis', cite_message_ids: [messageId] })
+  const messageId = f.say({ text: '核对说明', media: [attachmentMaterial(FILE)] })
+  const { threadId } = f.actions.openThread(f.project, { title: '读材料', brief: '读说明并汇报', mode: 'analysis', cite_message_ids: [messageId] })
   f.store.append(f.projectId, { type: 'thread.workspace.ready', threadId, workspace: { status: 'ready', cwd: dir, branch: 'task/read', baseCommit: 'c0' } })
   f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 'w-rmat', node: 'local', assignee: 'executor', generation: 1 })
   const material = f.store.get(f.projectId).threads.get(threadId).materials.find(item => item.kind === 'file')
@@ -496,13 +496,13 @@ test('a read-only task reads material bytes without writing a copy, and invalid 
   const exec = { agent: { id: 'w-rmat', session: { requestHeader: () => ({ config: { provider: 'ds', model: 'flash' } }) } }, callId: 'ro-read-1' }
   const read = await readTool.execute({ material_id: material.id }, exec)
   assert.match(read.text, /hello/)
-  assert.match(read.text, /"path":null/)
-  assert.equal(existsSync(join(dir, '.mira-materials')), false, 'a read never creates a workspace material copy for a read-only task')
+  assert.match(read.text, /"path":"/)
+  assert.equal(existsSync(join(dir, '.mira-materials')), true, 'the plugin no longer skips the copy for an analysis task: DSH owns permission')
+  const count = readdirSync(join(dir, '.mira-materials')).length
   await assert.rejects(readTool.execute({ material_id: material.id, offset: -1 }, exec), /材料读取范围无效/)
   await assert.rejects(readTool.execute({ material_id: material.id, limit: 40000 }, exec), /材料读取范围无效/)
-  assert.equal(existsSync(join(dir, '.mira-materials')), false)
+  assert.equal(readdirSync(join(dir, '.mira-materials')).length, count, 'invalid ranges never reach materialization')
 })
-
 test('attaching, refining or withdrawing materials advances every affected task revision', t => {
   const f = fixture(t)
   const other = f.actions.openThread(f.project, { title: '接收材料', brief: '等待材料', cite_message_ids: [] })

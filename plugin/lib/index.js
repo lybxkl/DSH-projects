@@ -25,7 +25,7 @@ import { Driver, defaultFolder } from './driver.js'
 import { projectLiveContext } from './protocol.js'
 import { Actions, finalText, toolPaths } from './actions.js'
 import { MiraService } from './mira.js'
-import { createTools, visibleTo, maskPluginTools, guardReadOnlyTools } from './tools.js'
+import { createTools, visibleTo, maskPluginTools } from './tools.js'
 import { warmNativeTools } from './native-tools.js'
 import { registerRoutes } from './http.js'
 import { HubActions, HubService, ensureHub, hubContinuity, hubLiveContext, hubRolePrompt, hubWakeText } from './hub.js'
@@ -87,7 +87,7 @@ export function apply(ctx, config = {}) {
   // ones that are not its role's when it is set up (Mira's Session keeps her own allow-list).
   const pluginTools = []
   const driver = new Driver(ctx, store, makeMessage, { installModelSelection, liveContext: (project, key) => [projectLiveContext(project, key), key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : ''].filter(Boolean).join('\n\n'), toolPolicy: agent => {
-    try { maskPluginTools(agent, pluginTools);guardReadOnlyTools(agent, store, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not apply tools policy to ${agent.id}`, error) }
+    try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not apply tools policy to ${agent.id}`, error) }
   } })
   // Warm the catalog so a new executor can inherit the coordinator's model only after it is known to be valid.
   void driver.modelCatalog().catch(error => ctx.logger.warn('mira-projects: model catalog is not ready yet', error))

@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm'
 import { registerRoutes, ACTION_PATH, snapshot } from '../lib/http.js'
 import { ProjectStore, workerKey } from '../lib/store.js'
 import { Actions } from '../lib/actions.js'
-import { isReadOnly, allowedTool } from '../lib/runtime/wake.js'
+import { allowedTool } from '../lib/runtime/wake.js'
 
 const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 function loadClient(fetch) {
@@ -42,14 +42,12 @@ test('full task snapshots carry the frozen packet and local driver eligibility, 
   thread.envelope = { version: 1, mode: 'analysis', readOnly: true, objective: '查明原因', cutoffSeq: 5, scope: '服务日志', constraints: ['不发消息'], acceptance: ['列出证据'], dependencies: ['t_a', 't_missing'], sourceIds: ['m_original'], contextSourceIds: ['m_context'] }
   const card = read()
   assert.equal(card.canRetry, true)
-  assert.equal(card.readOnly, true)
-  assert.deepEqual(card.envelope, thread.envelope)
-  const enabled = snapshot(store, driver, projectId, undefined, undefined, undefined, { canSetReadOnly: true })
-  assert.equal(enabled.canSetReadOnly, true, 'only the capability given by this host enables the switch')
-  assert.equal(snapshot(store, driver, projectId).canSetReadOnly, undefined)
+  assert.equal('readOnly' in card, false, 'the card no longer exposes a plugin permission flag')
+  assert.deepEqual(card.envelope, thread.envelope, 'legacy envelopes replay as stored, but their readOnly flag is ignored')
+  assert.equal(snapshot(store, driver, projectId).canSetReadOnly, undefined, 'the host no longer advertises a permission switch capability')
   assert.equal(client.taskRecovery(card).reason, '模型不可用')
   const view = client.taskEnvelopeView({ threads: [{ id: 't_a', title: '收集材料' }] }, card)
-  assert.equal(view.mode, '分析（只读）')
+  assert.equal(view.mode, '分析', 'a legacy readOnly:true flag no longer labels the task read-only')
   assert.equal(view.objective, '查明原因')
   assert.equal(view.sources, 1)
   assert.ok(view.context.has('m_context'))
@@ -62,7 +60,7 @@ test('full task snapshots carry the frozen packet and local driver eligibility, 
   assert.equal(changed.modeSources.length, 1)
   assert.equal(changed.modeSources[0].text, '可以改文件了')
   const changedView = client.taskEnvelopeView({ threads: [{ id: 't_a', title: '收集材料' }] }, changed)
-  assert.equal(changedView.mode, '分析（允许修改）')
+  assert.equal(changedView.mode, '分析', 'mode changes no longer append a permission label')
   assert.deepEqual(JSON.parse(JSON.stringify(changedView.modeSources)), [{ id: 'm_follow', seq: 7, at: 100, text: '可以改文件了', author: { kind: 'human', id: 'owner' }, from: '用户', trust: 'principal' }])
 })
 
@@ -170,24 +168,6 @@ test('complete_delivery streams its message field (escapes included), never the 
   assert.equal(client.livePosts([delta(1, 'x', '{"message":"别的工具"}', 'update_card')]).length, 0)
 })
 
-test('HTTP switches workspace permission only through the local actions method and surfaces its refusals', async t => {
-  const routes = new Map(), actions = {}, calls = []
-  const dispose = registerRoutes({ connection: { fetch: { register(r) { routes.set(r.path, r.fetch); return () => {} } } } }, { actions, driver: {}, store: { onChange: () => () => {} } })
-  t.after(dispose)
-  const post = readOnly => routes.get(ACTION_PATH)(new Request('http://localhost' + ACTION_PATH, { method: 'POST', body: JSON.stringify({ op: 'setTaskReadOnly', projectId: 'p', threadId: 't', readOnly }) }))
-  const unsupported = await post(true)
-  assert.equal(unsupported.status, 400)
-  assert.match((await unsupported.json()).error, /不支持/)
-  actions.setTaskReadOnly = async input => { calls.push(input); if (input.readOnly === false) throw Error('运行中不能切换'); return { ok: true, readOnly: input.readOnly } }
-  assert.deepEqual(await (await post(true)).json(), { ok: true, readOnly: true })
-  assert.deepEqual(calls[0], { projectId: 'p', threadId: 't', readOnly: true })
-  const refused = await post(false)
-  assert.equal(refused.status, 400)
-  assert.equal((await refused.json()).error, '运行中不能切换')
-  assert.deepEqual(calls[1], { projectId: 'p', threadId: 't', readOnly: false })
-})
-
-
 test('HTTP GitLab acceptance forwards expected_task_revision and checks it before starting a merge', async t => {
   const routes = new Map(), calls = [], project = { id: 'p_git', gitlab: { token: 'x' }, threads: new Map([['t_git', { id: 't_git', state: 'review_ready', resolved: false, taskRevision: 9, gitlab: { sha: 'abc123', status: 'ready', iid: 3 } }]]) }
   const dispose = registerRoutes({ connection: { fetch: { register(r) { routes.set(r.path, r.fetch); return () => {} } } } }, {
@@ -206,79 +186,38 @@ test('HTTP GitLab acceptance forwards expected_task_revision and checks it befor
   assert.deepEqual(calls, [['check', 8]], 'a stale snapshot never reaches the GitLab merge queue')
 })
 
-test('permission changes honor envelope.readOnly, reject running/held/closed snapshots and cannot double-submit', async () => {
-  const calls = [], replies = []
-  const client = loadClient((_url, init) => new Promise(resolve => {
-    calls.push(JSON.parse(init.body))
-    replies.push(data => resolve(Response.json(data)))
-  }))
-  const old = { id: 't_access', state: 'working', status: 'idle', envelope: { version: 1, mode: 'analysis', readOnly: true } }
+
+test('task envelopes show the work mode only; workspace permission is no longer a plugin setting', async t => {
+  const client = loadClient()
   const view = packet => client.taskEnvelopeView({}, { envelope: packet })
-  assert.equal(view(old.envelope).mode, '分析（只读）')
-  assert.equal(view({ ...old.envelope, mode: 'implementation', readOnly: true }).mode, '实施（只读）')
-  assert.equal(view({ ...old.envelope, readOnly: false, modeBy: 'owner' }).mode, '分析（允许修改）')
-  for (const patch of [{ state: 'done' }, { state: 'failed' }, { resolved: true }, { held: { at: 1 } }, { status: 'running' }, { status: 'queued' }, { status: 'stopping' }, { computerWait: { name: 'pc' } }, { experience: { execution: { active: true } } }, { experience: { execution: { held: { at: 1 } } } }, { experience: { execution: { phase: 'unconfirmed' } } }]) {
-    const blocked = { ...old, ...patch }
-    assert.notEqual(client.taskReadOnlyBlocker(blocked), '', JSON.stringify(patch))
-    await client.taskCommand('p', blocked, 'setTaskReadOnly', { readOnly: false })
-  }
-  assert.equal(client.taskReadOnlyBlocker(old), '')
-  const saving = client.taskCommand('p', old, 'setTaskReadOnly', { readOnly: false })
-  await client.taskCommand('p', old, 'setTaskReadOnly', { readOnly: false })
-  await client.taskCommand('p', old, 'retryTask')
-  assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0], { op: 'setTaskReadOnly', projectId: 'p', threadId: 't_access', readOnly: false })
-  assert.equal(client.taskCommandState('p', old), 'setTaskReadOnly')
-  replies.shift()({ ok: true, readOnly: false })
-  await saving
-  assert.equal(client.taskCommandState('p', old), 'readonly-accepted')
-  await client.taskCommand('p', old, 'setTaskReadOnly', { readOnly: true })
-  assert.equal(calls.length, 1, 'the old snapshot stays locked until a new task snapshot arrives')
-  const fresh = { ...old, envelope: { ...old.envelope, readOnly: false, modeBy: 'owner' } }
-  assert.equal(client.taskCommandState('p', fresh), '')
-  const refused = client.taskCommand('p', fresh, 'setTaskReadOnly', { readOnly: true })
-  replies.shift()({ error: '任务运行中，不能切换工作区权限' })
-  await assert.rejects(refused, /不能切换/)
-  assert.equal(client.taskCommandState('p', fresh), '')
-  assert.deepEqual(calls[1], { op: 'setTaskReadOnly', projectId: 'p', threadId: 't_access', readOnly: true })
+  assert.equal(view({ version: 1, mode: 'analysis', readOnly: true }).mode, '分析')
+  assert.equal(view({ version: 1, mode: 'implementation', readOnly: false }).mode, '实施')
+  assert.equal(view({ version: 1, mode: 'review', readOnly: true, modeBy: 'owner' }).mode, '审查')
+  assert.equal(typeof client.taskReadOnlyBlocker, 'undefined')
+  assert.doesNotMatch(source, /setTaskReadOnly|工作区权限|canSetReadOnly/)
+  const routes = new Map()
+  const dispose = registerRoutes({ connection: { fetch: { register(r) { routes.set(r.path, r.fetch); return () => {} } } } }, { actions: {}, driver: {}, store: { onChange: () => () => {} } })
+  t.after(dispose)
+  const res = await routes.get(ACTION_PATH)(new Request('http://localhost' + ACTION_PATH, { method: 'POST', body: JSON.stringify({ op: 'setTaskReadOnly', projectId: 'p', threadId: 't', readOnly: false }) }))
+  assert.equal(res.status, 400)
 })
 
-test('real Actions switches permission on an old or analysis task without changing its work mode', t => {
-  const root = mkdtempSync(join(tmpdir(), 'mira-readonly-ui-'))
+test('DSH owns the permission: an analysis task has no plugin readOnly flag and the runtime allows writes', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mira-dsh-perm-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const store = new ProjectStore(root, { warn() {} })
-  store.load()
+  const store = new ProjectStore(root, { warn() {} });store.load()
   const driver = { status: () => 'idle', deliver() {}, childrenOf: () => [] }
   const actions = new Actions(store, driver)
   const { projectId } = actions.createProject({ name: '权限' })
   const project = store.get(projectId)
-  const client = loadClient()
-  const { threadId } = actions.openThread(project, { title: '旧任务', brief: '查数据', cite_message_ids: [] })
-  const thread = project.threads.get(threadId)
-  delete thread.envelope
-  assert.equal(actions.setTaskReadOnly({ projectId, threadId, readOnly: true }).readOnly, true)
-  let card = snapshot(store, driver, projectId).project.threads.find(item => item.id === threadId)
-  assert.equal(card.readOnly, true)
-  assert.equal(card.envelope.mode, 'execution')
-  assert.equal(card.envelope.modeBy, 'owner')
-  assert.deepEqual(card.envelope.modeSourceIds, [])
-  assert.equal(actions.setTaskReadOnly({ projectId, threadId, readOnly: false }).readOnly, false)
-  card = snapshot(store, driver, projectId).project.threads.find(item => item.id === threadId)
-  assert.equal(card.readOnly, false)
-  assert.equal(card.envelope.mode, 'execution')
-  assert.equal(client.taskEnvelopeView(project, card).mode, '执行（允许修改）')
-  const analysis = actions.openThread(project, { title: '只读分析', brief: '只看不改', mode: 'analysis', cite_message_ids: [] })
-  assert.equal(snapshot(store, driver, projectId).project.threads.find(item => item.id === analysis.threadId).readOnly, true)
-  actions.setTaskReadOnly({ projectId, threadId: analysis.threadId, readOnly: false })
-  const allowed = snapshot(store, driver, projectId).project.threads.find(item => item.id === analysis.threadId)
-  assert.equal(allowed.envelope.mode, 'analysis', 'the work category is kept')
-  assert.equal(allowed.readOnly, false, 'the explicit permission is kept separately from the category')
-  assert.equal(client.taskEnvelopeView(project, allowed).mode, '分析（允许修改）')
-  const key = workerKey(threadId)
-  assert.equal(isReadOnly(project, key), false, 'the old task now explicitly allows workspace changes')
-  actions.setTaskReadOnly({ projectId, threadId, readOnly: true })
-  assert.equal(isReadOnly(project, key), true, 'an explicit refusal also holds for a writable work category')
-  assert.equal(allowedTool(project, key, 'write'), false)
-  assert.equal(allowedTool(project, workerKey(analysis.threadId), 'write'), true, 'allowing the workspace really permits writes even though the task is still analysis')
-  assert.equal(allowedTool(project, workerKey(analysis.threadId), 'edit'), true)
+  const analysis = actions.openThread(project, { title: '分析任务', brief: '分析原因', mode: 'analysis', cite_message_ids: [] })
+  const card = snapshot(store, driver, projectId).project.threads.find(item => item.id === analysis.threadId)
+  assert.equal(card.envelope.mode, 'analysis')
+  assert.equal('readOnly' in card.envelope, false)
+  assert.equal('readOnly' in card, false)
+  assert.equal(typeof actions.setTaskReadOnly, 'undefined')
+  const key = workerKey(analysis.threadId)
+  assert.equal(allowedTool(project, key, 'write'), true)
+  assert.equal(allowedTool(project, key, 'edit'), true)
+  assert.equal(allowedTool(project, key, 'schedule_wake'), false, 'the lab still lacks a local scheduler')
 })

@@ -96,28 +96,28 @@ test('upgrading a read-only task accepts new implementation words while still re
   const key = workerKey(threadId)
   const old = f.actions.ownerPost({ projectId: f.projectId, text: '先只分析原因，不要改代码' }).messageId
   f.actions.relay(f.project, COORDINATOR, { toKey: key, text: '先只读检查', cite_message_ids: [old], mode: 'analysis' }, { agentId: 'coord-1', callId: 'mode-a' })
-  assert.equal(f.project.threads.get(threadId).envelope.mode, 'analysis');assert.equal(f.project.threads.get(threadId).envelope.readOnly, true)
+  assert.equal(f.project.threads.get(threadId).envelope.mode, 'analysis');assert.equal('readOnly' in f.project.threads.get(threadId).envelope, false)
   const fresh = f.actions.ownerPost({ projectId: f.projectId, text: '请开始实施，修复登录问题' }).messageId
   f.driver.currentOwnerMessage = agentId => agentId === 'coord-1' ? { projectId: f.projectId, messageId: fresh } : undefined
   f.actions.relay(f.project, COORDINATOR, { toKey: key, text: '按新要求修复', cite_message_ids: [old, fresh], mode: 'implementation' }, { agentId: 'coord-1', callId: 'mode-b' })
   const envelope = f.project.threads.get(threadId).envelope
-  assert.equal(envelope.mode, 'implementation');assert.equal(envelope.readOnly, false)
+  assert.equal(envelope.mode, 'implementation');assert.equal('readOnly' in envelope, false)
 })
 
 test('withdrawing mode relays in any order recomputes the envelope from the original mode, also after replay', t => {
   const f = fixture(t)
   const { threadId } = f.actions.openThread(f.project, { title: '撤回顺序', brief: '实现功能' })
   const original = { ...f.project.threads.get(threadId).envelope }
-  const send = (relayId, cutoffSeq, mode, readOnly) => f.store.append(f.projectId, { type: 'relay.sent', relayId, from: { kind: 'assistant', id: 'coordinator' }, fromThreadId: null, toThreadId: threadId, text: relayId, cited: [], materials: [], modeChange: { mode, readOnly, cutoffSeq, sourceIds: ['m-' + cutoffSeq] }, to: [] })
-  send('relay-a', 20, 'analysis', true)
-  send('relay-b', 21, 'implementation', false)
+  const send = (relayId, cutoffSeq, mode) => f.store.append(f.projectId, { type: 'relay.sent', relayId, from: { kind: 'assistant', id: 'coordinator' }, fromThreadId: null, toThreadId: threadId, text: relayId, cited: [], materials: [], modeChange: { mode, cutoffSeq, sourceIds: ['m-' + cutoffSeq] }, to: [] })
+  send('relay-a', 20, 'analysis')
+  send('relay-b', 21, 'implementation')
   let thread = f.project.threads.get(threadId)
   assert.equal(thread.envelope.mode, 'implementation')
   f.store.append(f.projectId, { type: 'relay.removed', relayId: 'relay-a', threadId })
   thread = f.project.threads.get(threadId)
   assert.equal(thread.envelope.mode, 'implementation', 'the later surviving relay still governs')
   assert.equal(thread.relays.find(item => item.id === 'relay-b').previousEnvelope.mode, 'implementation')
-  assert.equal(thread.relays.find(item => item.id === 'relay-b').previousEnvelope.readOnly, false)
+  assert.equal('readOnly' in thread.relays.find(item => item.id === 'relay-b').previousEnvelope, false)
   f.store.append(f.projectId, { type: 'relay.removed', relayId: 'relay-b', threadId })
   thread = f.project.threads.get(threadId)
   assert.deepEqual(thread.envelope, original, 'removing both restores the mode before either relay')

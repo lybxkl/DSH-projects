@@ -22,7 +22,6 @@ import { placeOf } from './computers.js'
 import { agentProfile } from './agent-profile.js'
 import { findMaterial, materialView } from './materials.js'
 import { activeStops, stopView } from './anomaly.js'
-import { isReadOnlyEnvelope } from './workspace-lease.js'
 
 export const STATE_PATH = '/api/mira-projects/state'
 export const ACTION_PATH = '/api/mira-projects/action'
@@ -125,7 +124,6 @@ function card(project, thread, driver, deviceExecutions) {
     id: thread.id, title: thread.title, brief: thread.brief, note: thread.note,
     relatedThreadId: thread.relatedThreadId ?? null,
     envelope: thread.envelope ?? null,
-    readOnly: isReadOnlyEnvelope(thread.envelope),
     taskRevision: Number.isSafeInteger(thread.taskRevision) ? thread.taskRevision : null,
     // This task's own agent-team pick (null follows its executor); the page offers the switch only when the host has it.
     teamEnabled: thread.teamEnabled ?? null,
@@ -669,7 +667,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           if (!waiting) mira?.maybeMorning(project)
         }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()])
-        return view(request, snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, { canReveal: actions?.reveal?.available?.() === true, canSetReadOnly: typeof actions?.setTaskReadOnly === 'function' }))
+        return view(request, snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, { canReveal: actions?.reveal?.available?.() === true }))
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -870,12 +868,6 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'retryTask':
             if (typeof driver.retryTask !== 'function') throw new Error('当前宿主不支持从检查点继续任务')
             return json(await driver.retryTask(body.projectId, body.threadId))
-          case 'setTaskReadOnly': {
-            if (typeof actions?.setTaskReadOnly !== 'function') throw new Error('当前宿主不支持调整任务的工作区权限')
-            const expected = body.expectedTaskRevision ?? body.expected_task_revision
-            return json(await actions.setTaskReadOnly({ projectId: body.projectId, threadId: body.threadId, readOnly: body.readOnly,
-              ...(expected !== undefined ? { expectedTaskRevision: expected } : {}) }))
-          }
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'releaseTask': return json(actions.releaseTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'personalPost': return json(personalOnly().post(body))

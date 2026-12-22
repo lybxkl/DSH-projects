@@ -145,7 +145,7 @@ export class ProjectControl {
           }
           case 'forgetMemory': value = actions.memoryForget({ ...input, projectId });break
           default: throw new RuntimeError('UNSUPPORTED', '此运行时尚不支持该 owner 操作')
-          if (!allowedTool(store.get(projectId), lease.key, input.tool)) deny('只读任务不允许执行命令或修改文件')
+          if (!allowedTool(store.get(projectId), lease.key, input.tool)) deny('当前运行环境不允许执行命令或修改文件')
         }
       } else if (actor.kind === 'host') {
         if (input.op === 'sessionReady') {
@@ -185,7 +185,7 @@ export class ProjectControl {
         const selected = definitions.find(t => t.definition.name === input.tool)
         const agent = { id: actor.sessionId }
         if (!selected || !visibleTo(store, selected.role)({ agent })) deny('当前角色不能调用这个工具')
-        if (!allowedTool(store.get(projectId), lease.key, input.tool)) deny('只读任务不允许执行命令或修改文件')
+        if (!allowedTool(store.get(projectId), lease.key, input.tool)) deny('当前运行环境不允许执行命令或修改文件')
         if (input.tool === 'artifact_publish' && !uploadedArtifact) deny('需要从节点上传文件后再发布')
         if (input.tool === 'update_card' && input.args?.state === 'done') deny('线程完成需要用户验收')
         const result = await selected.definition.execute(input.args ?? {}, { agent, callId: requestId, concludeTurn: () => { turn.concluded = true } })

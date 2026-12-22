@@ -10,7 +10,6 @@ import { defaultFolder, folderName as folderNameFor } from './folders.js'
 import { COMPUTER_EXECUTORS, COMPUTER_PLATFORMS, placeOf, cutNotice } from './computers.js'
 import { decodeFileChunk } from './files.js'
 import { launch, killPid } from '../computer/system.mjs'
-import { isReadOnlyEnvelope } from './workspace-lease.js'
 
 /** Run by this file's own launchers; they also have a takeover command for a terminal. */
 export const LEGACY_PROVIDERS = ['claude', 'codex']
@@ -49,10 +48,6 @@ const RUNNER_TOOL = ({ role, hands }) => hands !== true && (role === 'any' || ro
 const MCP_PATH = fileURLToPath(new URL('./external-mcp.js', import.meta.url))
 const MAX_ERROR = 4000
 const deliveryHint = '交付前先发布成品；若有 complete_delivery，用它一次提交说明、附件和待验收状态，不要重复发消息；没有时使用 post_message 和 update_card。'
-
-function checkRunnerAccess(project, key) {
-  if (key.startsWith('w:') && isReadOnlyEnvelope(project.threads?.get(key.slice(2))?.envelope)) throw new Error('这是只读任务，外部执行者无法保证只读。请在任务里切换为 DSH 后重试。')
-}
 
 // A retried MCP request can arrive before its first execution resolves. Share the outcome, not the side effect.
 function oncePerCall() {
@@ -356,7 +351,6 @@ export class ExternalRuntime {
   }
 
   ensure(project, key) {
-    checkRunnerAccess(project, key)
     const provider = this.provider(project, key)
     if (!EXTERNAL_PROVIDERS.includes(provider)) throw new Error('这个成员没有配置外部 runtime')
     const previous = project.sessions.get(key), node = placeOf(project, key) ?? 'local'
@@ -394,7 +388,6 @@ export class ExternalRuntime {
 
   assertCurrent(project, key, binding) {
     if (this.stopped) throw new Error('外部 runtime 已停止')
-    checkRunnerAccess(project, key)
     if (project.sessions.get(key)?.sessionId !== binding.sessionId || this.provider(project, key) !== binding.runtime
       || (placeOf(project, key) ?? 'local') !== (binding.node ?? 'local') || project.threads.get(key.slice(2))?.heldAt) {
       throw Object.assign(new Error('任务已切换执行方式或由用户接管，旧执行者不能继续操作'), { stale: true })
@@ -921,7 +914,6 @@ export class ExternalRuntime {
    * Made when asked for, because the bridge it points at does not outlive a restart of this process.
    */
   async takeover(project, key) {
-    checkRunnerAccess(project, key)
     if (this.stopped) throw new Error('外部 runtime 已停止')
     const binding = project.sessions.get(key)
     if (!binding || !LEGACY_PROVIDERS.includes(binding.runtime) || !binding.externalSessionId) throw new Error('这个任务还没有可以接着做的 Claude Code / Codex 会话')

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { WorkspaceLeases, isReadOnlyEnvelope } from '../lib/workspace-lease.js'
+import { WorkspaceLeases } from '../lib/workspace-lease.js'
 
 const project = { id: 'p_one', cwd: '/shared', workspace: { mode: 'shared' }, threads: new Map([
   ['t_a', { id: 't_a', envelope: { mode: 'implementation', readOnly: false } }],
@@ -10,14 +10,14 @@ const project = { id: 'p_one', cwd: '/shared', workspace: { mode: 'shared' }, th
   ['t_planned', { id: 't_planned', envelope: { mode: 'implementation', readOnly: false }, workspacePlan: { mode: 'worktree' } }],
 ]) }
 
-test('write-capable shared tasks serialize, while read-only tasks and own worktrees run independently', () => {
+test('shared tasks serialize whatever their mode, while own worktrees run independently', () => {
   const leases = new WorkspaceLeases()
   const key = leases.key(project, 'w:t_a')
   assert.match(key, /^local:/)
   assert.deepEqual(leases.acquire(project, 'w:t_a'), { ok: true, leased: true, id: key })
   assert.equal(leases.acquire(project, 'w:t_b').ok, false)
   assert.equal(leases.acquire(project, 'w:t_a').ok, true, 'the holder may continue its next round')
-  assert.equal(leases.acquire(project, 'w:t_read').leased, false)
+  assert.equal(leases.acquire(project, 'w:t_read').ok, false, 'an analysis task is not treated as read-only: DSH decides its permission, so it still waits for the shared folder')
   assert.equal(leases.acquire(project, 'w:t_own').leased, false)
   assert.equal(leases.acquire(project, 'w:t_planned').leased, false)
   assert.equal(leases.holder(project), 't_a')
@@ -26,7 +26,7 @@ test('write-capable shared tasks serialize, while read-only tasks and own worktr
   assert.equal(leases.acquire(project, 'w:t_b').ok, true)
 })
 
-test('leases follow real shared folders across projects and release the recorded lease after a mid-round permission change', () => {
+test('leases follow real shared folders across projects and release the recorded lease after a mid-round worktree switch', () => {
   const leases = new WorkspaceLeases({ folder: () => '/shared/business' })
   const second = { ...project, id: 'p_two', threads: new Map([['t_second', { id: 't_second', envelope: { mode: 'implementation', readOnly: false } }]]) }
   const mutable = { ...project, threads: new Map([...project.threads].map(([id, thread]) => [id, { ...thread, envelope: thread.envelope ? { ...thread.envelope } : thread.envelope }])) }
@@ -34,8 +34,8 @@ test('leases follow real shared folders across projects and release the recorded
   assert.match(result.id, /^local:/)
   assert.equal(leases.acquire(second, 'w:t_second').ok, false, 'another project writing the same business folder waits')
   assert.equal(leases.holder(second), 't_a')
-  mutable.threads.get('t_a').envelope = { mode: 'analysis', readOnly: true }
-  assert.equal(leases.key(mutable, 'w:t_a'), null, 'permission changed mid-round')
+  mutable.threads.get('t_a').workspacePlan = { mode: 'worktree' }
+  assert.equal(leases.key(mutable, 'w:t_a'), null, 'the task moved to its own worktree mid-round')
   assert.equal(leases.release(mutable, 'w:t_a'), true, 'release still uses the lease recorded at acquire time')
   assert.equal(leases.acquire(second, 'w:t_second').ok, true)
   assert.equal(leases.release(undefined, 'w:t_second'), false)
@@ -53,16 +53,15 @@ test('freeing a shared directory wakes waiters from any project, not just the re
   assert.equal(driver.slots.get('p_c|w:t3').waitingWorkspace, true)
 })
 
-test('lease identity separates local and remote computers, and explicit owner permission overrides mode defaults', () => {
+test('lease identity separates local and remote computers, and every shared task takes a lease', () => {
   const leases = new WorkspaceLeases()
   assert.equal(leases.acquire(project, 'w:t_a', 'local').ok, true)
   assert.equal(leases.acquire(project, 'w:t_b', 'pc_mac').ok, true, 'another computer has its own folder copy')
   assert.equal(leases.acquire(project, 'w:t_b', 'local').ok, false)
   assert.equal(leases.holder(project, 'pc_mac'), null, 'moving to a busy folder releases the old lease instead of holding both in a wait cycle')
   assert.equal(leases.key(project, 'w:t_a', 'pc_mac'), 'pc_mac:p_one')
-  assert.equal(isReadOnlyEnvelope({ mode: 'analysis', readOnly: false }), false)
-  assert.equal(isReadOnlyEnvelope({ mode: 'analysis' }), true)
-  assert.equal(isReadOnlyEnvelope(undefined), false, 'legacy tasks stay conservative and take a write lease')
+  assert.equal(leases.key(project, 'w:t_read', 'local'), leases.key(project, 'w:t_a', 'local'), 'an analysis task shares the same lease as any other task')
+  assert.equal(leases.acquire(project, 'w:t_own').leased, false, 'only a task with its own worktree skips the shared lease')
 })
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'

@@ -629,7 +629,6 @@ export class ProjectStore {
           openedAt: event.at,
           updatedAt: event.at,
           cited: event.cited ?? [],
-          sandboxPin: null,
           // 智能体团队协作 this task started with: decided at dispatch (project policy, the dispatcher's request, task size).
           // null follows its executor's setting; a later thread.team overrides it.
           teamEnabled: event.teamEnabled ?? null,
@@ -798,7 +797,7 @@ export class ProjectStore {
         if (!thread) break
         const mode = event.mode ?? thread.envelope?.mode ?? 'execution'
         thread.envelope = { ...(thread.envelope ?? { version: 1, cutoffSeq: thread.taskRevision ?? event.seq }), mode,
-          readOnly: event.readOnly === true, modeBy: 'owner', modeSourceIds: [], modeSeq: event.seq }
+          modeBy: 'owner', modeSourceIds: [], modeSeq: event.seq }
         bumpTask(thread, event.seq)
         break
       }
@@ -852,14 +851,6 @@ export class ProjectStore {
           thread.runnerModels = next
           bumpTask(thread, event.seq)
         }
-        break
-      }
-      case 'thread.sandbox': {
-        // Runtime-only permission pin for a read-only task Session, not a content change to the task.
-        const thread = project.threads.get(event.threadId)
-        if (thread !== undefined) thread.sandboxPin = event.pinned && typeof event.sessionId === 'string'
-          ? { sessionId: event.sessionId, restore: typeof event.restore === 'string' && event.restore !== '' ? event.restore : null }
-          : null
         break
       }
       case 'thread.held': {
@@ -989,7 +980,7 @@ export class ProjectStore {
         if (source !== undefined && source !== target) source.relays.push(relay)
         if (target !== undefined && event.modeChange) {
           const change = event.modeChange
-          target.envelope = { ...(target.envelope ?? { version: 1 }), mode: change.mode, readOnly: change.readOnly === true,
+          target.envelope = { ...(target.envelope ?? { version: 1 }), mode: change.mode,
             modeSourceIds: change.sourceIds ?? [], modeSeq: change.cutoffSeq ?? event.seq, modeBy: 'owner' }
         }
         if (target !== undefined) bumpTask(target, event.seq)
@@ -1025,7 +1016,7 @@ export class ProjectStore {
             if (item.id === relay.id) continue
             item.previousEnvelope = envelope
             const change = item.modeChange
-            envelope = { ...(envelope ?? { version: 1 }), mode: change.mode, readOnly: change.readOnly === true,
+            envelope = { ...(envelope ?? { version: 1 }), mode: change.mode,
               modeSourceIds: change.sourceIds ?? [], modeSeq: change.cutoffSeq ?? item.seq, modeBy: 'owner' }
           }
           changed.envelope = envelope

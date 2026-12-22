@@ -23,7 +23,7 @@ import { RETURN_NOTICE } from './external-runtime.js'
 import { defaultFolder, folderName } from './folders.js'
 import { cutNotice, placeOf } from './computers.js'
 import { normalizeStopError, recordStop } from './anomaly.js'
-import { WorkspaceLeases, isReadOnlyEnvelope } from './workspace-lease.js'
+import { WorkspaceLeases } from './workspace-lease.js'
 
 const DEBOUNCE_MS = 250
 /** A change of executor goes out after a moment, so the model or computer picked right after it counts from the first round. */
@@ -654,12 +654,6 @@ export class Driver {
    */
   applyConfiguredModel(agent) {
     this.modelErrors.delete(agent)
-    try { this.applyTaskSandbox(agent) } catch (error) {
-      // Do not throw through DSH's pre-step/creation hooks: latch the visible failure so the driver marks the turn
-      // failed (or the next wake refuses to dispatch), and an explicit retry after fixing permissions can clear it.
-      this.modelErrors.set(agent, error instanceof Error ? error : new Error(String(error)))
-      return null
-    }
     if (typeof agent?.model?.select !== 'function' || typeof agent.id !== 'string') return null
     const binding = this.store.bySession?.(agent.id)
     if (binding === undefined) return null
@@ -805,86 +799,6 @@ export class Driver {
       turn.failure ??= new Error(reason?.kind === 'error' ? normalizeStopError(reason.error).message : `DSH 执行未完成：${reason?.kind ?? '未知原因'}`)
     }
     return true
-  }
-
-  /**
-   * Keep each task Session's DSH permission in step with the task's workspace permission. Native tool guards are
-   * advisory to PTC run_code; DSH's session sandbox is what confines its process, so read-only tasks pin the
-   * read-only permission preset before every step and remember the owner's prior named preset to restore on allow.
-   */
-  applyTaskSandbox(agent) {
-    if (typeof agent?.id !== 'string') return null
-    const binding = this.store.bySession?.(agent.id)
-    if (!binding || !binding.key?.startsWith('w:')) return null
-    const project = this.store.projects?.get(binding.projectId) ?? this.store.get?.(binding.projectId)
-    const thread = project?.threads?.get(binding.key.slice(2))
-    if (!project || !thread) return null
-    const readOnly = isReadOnlyEnvelope(thread.envelope)
-    let presets
-    try { presets = this.ctx.get?.('permissionPresets') } catch { presets = undefined }
-    const session = agent.session
-    if (typeof presets?.set !== 'function' || typeof presets?.current !== 'function') {
-      if (!readOnly) return null
-      // Hosts without the permission-preset service cannot confine run_code. Only positively identified native
-      // presets may rely on the per-tool guard; PTC and unknown presets are refused instead of silently running open.
-      let preset
-      try { preset = this.ctx.get?.('agentPresets')?.presetForSession?.(session) ?? session?.agentPreset } catch { preset = undefined }
-      if (['standard', 'minimal', 'chat'].includes(preset)) return null
-      throw new Error('当前 DSH 不支持或无法确认只读沙箱，无法安全运行只读任务；请升级 DSH 或在任务里允许修改工作区')
-    }
-    let current
-    try { current = presets.current(session) } catch (error) {
-      if (readOnly) throw new Error(`无法读取任务会话的权限预设：${String(error?.message ?? error)}`)
-      return null
-    }
-    let pin = thread.sandboxPin && thread.sandboxPin.sessionId === agent.id ? thread.sandboxPin : null
-    if (thread.sandboxPin && !pin) {
-      try { this.store.append(project.id, { type: 'thread.sandbox', threadId: thread.id, key: binding.key, sessionId: thread.sandboxPin.sessionId, pinned: false }) } catch { /* old stale pin */ }
-    }
-    const names = Array.isArray(presets.names) ? presets.names : []
-    const usable = name => typeof name === 'string' && name !== '' && name !== 'read-only' && (names.length === 0 || names.includes(name))
-    // The owner's explicit allow means write inside the workspace, not an unapproved escalation to a host-wide mode.
-    const fallbackWritable = () => names.includes('workspace-write') ? 'workspace-write' : usable(presets.defaultPreset) ? presets.defaultPreset : names.includes('danger-full-access') ? 'danger-full-access' : null
-    const savePin = (pinned, restore) => this.store.append(project.id, { type: 'thread.sandbox', threadId: thread.id, key: binding.key, sessionId: agent.id, pinned, ...(pinned ? { restore: restore ?? null } : {}) })
-    if (readOnly) {
-      if (current !== 'read-only') {
-        if (names.length > 0 && !names.includes('read-only')) throw new Error('当前 DSH 没有配置 read-only 权限预设，无法运行只读任务；请在设置中恢复该预设或在任务里允许修改工作区')
-        const restore = usable(current) ? current : usable(pin?.restore) ? pin.restore : fallbackWritable()
-        const wrotePin = !pin || pin.restore !== restore
-        // Persist the owner's original permission before changing the Session. A crash between the two writes then
-        // leaves a recoverable pin; if the pin cannot be saved we do not switch and latch a visible failure instead.
-        if (wrotePin) {
-          try { savePin(true, restore) } catch (error) { throw new Error(`无法记录任务原来的权限预设，未切换为只读模式：${String(error?.message ?? error)}`) }
-        }
-        try { presets.set(session, 'read-only') } catch (error) {
-          if (wrotePin) try { savePin(false) } catch (clearError) { this.ctx.logger?.warn?.('mira-projects: clearing the unsaved task permission pin failed', clearError) }
-          throw new Error(`只读任务无法进入只读沙箱：${String(error?.message ?? error)}`)
-        }
-        return 'read-only'
-      }
-      if (!pin) {
-        // Unknown prior preset (for example a newly started Session already on read-only): record the safe writable
-        // fallback as the pin. Without a durable pin an allow-write step would have nothing it could restore from.
-        try { savePin(true, fallbackWritable()) } catch (error) { throw new Error(`无法记录任务原来的权限预设，无法运行只读任务：${String(error?.message ?? error)}`) }
-      }
-      return 'read-only'
-    }
-    if (pin) {
-      const target = usable(pin.restore) && pin.restore !== 'read-only' ? pin.restore : fallbackWritable()
-      if (target === null) throw new Error('当前 DSH 没有可用的可写权限预设；无法把任务切回允许修改工作区')
-      try { if (current !== target) presets.set(session, target) } catch (error) { throw new Error(`任务切回可写权限失败：${String(error?.message ?? error)}`) }
-      try { savePin(false) } catch (error) { this.ctx.logger?.warn?.('mira-projects: clearing the task permission pin failed', error) }
-      return target
-    }
-    // Legacy or externally pinned Sessions may still be read-only after a crash that lost the pin. Never report a
-    // writable task as ready while leaving its Session confined; restore the least-privileged writable preset.
-    if (current === 'read-only') {
-      const target = fallbackWritable()
-      if (target === null) throw new Error('当前 DSH 没有可用的可写权限预设；无法把任务切回允许修改工作区')
-      try { presets.set(session, target) } catch (error) { throw new Error(`任务切回可写权限失败：${String(error?.message ?? error)}`) }
-      return target
-    }
-    return current
   }
 
   /** What this plugin last recorded on a Session, from the project log so it also survives a restart. */

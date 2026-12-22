@@ -1,24 +1,15 @@
 import { DELIVERED, NUDGE, UNANSWERED, rolePrompt, wakeText } from '../protocol.js'
 
-const writes = new Set(['write', 'edit', 'bash', 'device_fs_write', 'device_exec'])
-
-export function isReadOnly(project, key) {
-  const plan = key.startsWith('w:') && project.threads.get(key.slice(2))?.envelope
-  if (typeof plan?.readOnly === 'boolean') return plan.readOnly
-  return ['analysis', 'review', 'research'].includes(plan?.mode)
-}
-
 export function allowedTool(project, key, name) {
-  // The lab has no local scheduler. A host cannot upload the node's workspace by path either.
-  if (name === 'schedule_wake' || name === 'cancel_wake') return false
-  return !writes.has(name) || !isReadOnly(project, key)
+  // The lab has no local scheduler. A host cannot upload the node's workspace by path either. File and command
+  // permissions are the host's own DSH permission preset; this runtime adds no read-only rule of its own.
+  return name !== 'schedule_wake' && name !== 'cancel_wake'
 }
 
 export function runtimePrompt(project, key, allowed) {
   return [rolePrompt(project, key, { platformOnly: true }),
     '## 本次运行环境（以实际工具清单为准）',
     '这是平台唤醒，不是原生对话。纯文本不会送达用户；需要回复请用 post_message，确实不用回复才用 no_reply。',
-    isReadOnly(project, key) && '只读任务：不改工作目录或业务文件，不执行命令、不写设备；可用消息交付分析，工具清单有 project_files_write 时可显式发布报告到共享库。',
     !allowed.has('read') && '没有本机文件或命令工具。不能假定能操作工作区、Git 或用户电脑。',
     !allowed.has('artifact_publish') && '无法从工作目录发布文件；仅使用实际可用的项目工具。',
     '材料通道仅传文本，不能保证能打开图片、二进制附件或本机副本。不可读时说明限制，不要猜测。',

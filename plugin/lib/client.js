@@ -1062,7 +1062,7 @@ window.__ModuleLoader__.load({
 						h("option", { value: "always" }, "总是开启"),
 						h("option", { value: "never" }, "总是关闭"),
 						h("option", { value: "inherit" }, "跟随执行者的设置"))) : null,
-					project.teamAvailable === true && teamPolicy === "auto" ? h("p", { className: "mp-create-note" }, "多模块、说明很长、验收条件多、带多份材料，或涉及重构、迁移、联调这类大活会开启；只读的分析和单点小改跟随执行者的设置（默认不开）。开任务时也能单独指定。") : null,
+					project.teamAvailable === true && teamPolicy === "auto" ? h("p", { className: "mp-create-note" }, "多模块、说明很长、验收条件多、带多份材料，或涉及重构、迁移、联调这类大活会开启；分析和单点小改跟随执行者的设置（默认不开）。开任务时也能单独指定。") : null,
 					h("p", { className: "mp-create-note" }, "只影响之后新开的任务。已经在进行的任务保留它们现在的工作目录；已经提的合并请求不会被关闭，取消 GitLab 后验收只标记完成、不再合并。改地址、项目或目标分支只影响之后的提交与验收，已经提的 MR 仍在原来的 GitLab 上处理。"),
 					h("label", null, "新任务的工作目录", h("select", { "aria-label": "新任务的工作目录", value: workspaceMode, onChange: e => setWorkspaceMode(e.target.value) },
 						h("option", { value: "shared" }, "共用项目目录"),
@@ -3235,10 +3235,6 @@ window.__ModuleLoader__.load({
 		function CardGroup({ label, children }) {
 			return h("div", { className: "mp4-setgroup" }, h("h4", null, label), h("div", { className: "mp4-setlist" }, children));
 		}
-		/** Explicit owner permission wins over the historical read-only modes; old records without the flag follow their mode. */
-		function envelopeReadOnly(packet) {
-			return typeof packet?.readOnly === "boolean" ? packet.readOnly : ["analysis", "review", "research"].includes(packet?.mode);
-		}
 		/** Opened work and its frozen sources are separate from the executor’s live progress. */
 		function taskEnvelopeView(project, thread) {
 			const packet = thread.envelope;
@@ -3258,20 +3254,9 @@ window.__ModuleLoader__.load({
 			const teamNow = thread.teamEnabled === true ? "开启" : thread.teamEnabled === false ? "关闭" : "跟随执行者";
 			const teamWas = team ? (team.enabled === true ? "开启" : team.enabled === false ? "关闭" : "跟随执行者") : null;
 			const teamText = team ? `团队协作：${teamNow}` + (team.note ? `（派单时${teamWas === teamNow ? "" : `${teamWas}，`}${team.note}）` : "") : null;
-			return { mode: envelopeReadOnly(packet) ? `${mode}（只读）` : packet.modeBy === "owner" ? `${mode}（允许修改）` : mode, team: teamText, objective: text(packet.objective), rows: rows.filter(([, values]) => values.length),
+			return { mode, team: teamText, objective: text(packet.objective), rows: rows.filter(([, values]) => values.length),
 				context: new Set(list(packet.contextSourceIds)), sources: list(packet.sourceIds).length, modeSources };
 		}
-		/** The owner cannot change file permissions mid-turn or while driving the session themselves. */
-		function taskReadOnlyBlocker(thread) {
-			if (!thread) return "没有这个任务";
-			if (thread.resolved || thread.state === "done" || thread.state === "failed") return "任务已结束、失败或已归档，不能切换工作区权限。";
-			if (thread.held) return "你正在接手，交还后才能切换工作区权限。";
-			if (thread.computerWait) return "正在等待执行设备，暂时不能切换工作区权限。";
-			const execution = thread.experience?.execution;
-			if ((thread.status && thread.status !== "idle") || execution?.active || execution?.held || (execution?.phase && execution.phase !== "idle")) return "任务运行中，结束后才能切换工作区权限。";
-			return "";
-		}
-
 		/** Never infer permission to retry from a failed turn: only the driver knows the unread checkpoint. */
 		function taskRecovery(thread) {
 			const execution = thread.experience?.execution, last = thread.lastTurn;
@@ -3681,15 +3666,15 @@ window.__ModuleLoader__.load({
 
 		// A preview and a session tab can show the same task. Lock the command before awaiting fetch,
 		// and keep an accepted retry disabled on the old snapshot until the driver publishes new state.
-		const taskCommands = new Map(), retryAccepted = new WeakSet(), accessAccepted = new WeakSet(), taskCommandListeners = new Set();
+		const taskCommands = new Map(), retryAccepted = new WeakSet(), taskCommandListeners = new Set();
 		/** Optimistic-lock token from the task snapshot; old snapshots without one leave the server legacy check untouched. */
 		const revisionOf = thread => Number.isSafeInteger(thread?.taskRevision) ? { expectedTaskRevision: thread.taskRevision } : {};
 		function subscribeTaskCommands(listener) { taskCommandListeners.add(listener); return () => taskCommandListeners.delete(listener); }
 		function taskCommandState(projectId, thread) {
-			return taskCommands.get(`${projectId}:${thread.id}`) || (retryAccepted.has(thread) ? "accepted" : accessAccepted.has(thread) ? "readonly-accepted" : "");
+			return taskCommands.get(`${projectId}:${thread.id}`) || (retryAccepted.has(thread) ? "accepted" : "");
 		}
 		async function taskCommand(projectId, thread, op, body) {
-			if (taskCommandState(projectId, thread) || (op === "retryTask" && taskRecovery(thread)?.unavailable !== "") || (op === "setTaskReadOnly" && taskReadOnlyBlocker(thread))) return;
+			if (taskCommandState(projectId, thread) || (op === "retryTask" && taskRecovery(thread)?.unavailable !== "")) return;
 			const key = `${projectId}:${thread.id}`;
 			taskCommands.set(key, op);
 			try {
@@ -3698,7 +3683,7 @@ window.__ModuleLoader__.load({
 				if (op === "retryTask") {
 					if (!result.queued) throw new Error("未确认是否已排队，请先刷新任务状态。");
 					retryAccepted.add(thread);
-				} else if (op === "setTaskReadOnly") accessAccepted.add(thread);
+				}
 			} finally {
 				taskCommands.delete(key);
 				for (const listener of taskCommandListeners) listener();
@@ -3766,14 +3751,6 @@ window.__ModuleLoader__.load({
 				: "可以直接在这个任务的对话里说话，也可以自己改工作区。做完点交还，执行者会被告知这段时间变了什么。";
 			const row = (key, name, control) => h("div", { key, className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, name), control);
 			const anywhere = computers.length || place;
-			const readOnly = envelopeReadOnly(thread.envelope), accessBlocker = taskReadOnlyBlocker(thread);
-			// Capability comes from this host only; permission never follows the task mode or a previous error.
-			const readOnlyControl = snap.canSetReadOnly === true ? h("div", { className: "mp4-setline" },
-				h("span", { className: "mp4-setline-k" }, "工作区权限", h("small", null, readOnly ? "只读" : "可修改")),
-				h("button", { type: "button", className: "mp4-btn", disabled: busy || Boolean(accessBlocker),
-					title: pending === "readonly-accepted" ? "权限正在更新，等待任务状态同步。" : busy ? "正在处理其他操作。" : accessBlocker || undefined,
-					onClick: () => call("setTaskReadOnly", { readOnly: !readOnly, ...revisionOf(thread) }) },
-					pending === "setTaskReadOnly" ? "正在保存…" : pending === "readonly-accepted" ? "已更新" : busy ? "正在处理其他操作…" : readOnly ? "允许修改工作区" : "设为只读")) : null;
 			// DSH's agent-team mode for this task's own Session; empty follows the executor's setting. An outside
 			// runner has no DSH Session to switch: the row then keeps 跟随执行者 as the only choice, so a pick left behind
 			// when the task changed hands can still be cleared but a new one cannot be stored and silently ignored.
@@ -3790,7 +3767,6 @@ window.__ModuleLoader__.load({
 					Object.keys(EXECUTOR_NAMES).filter(id => place ? here(id) || id === next || id === "codex" || id === "claude" : listedRunner(id, runtimes, next)).map(id => h("option", { key: id, value: id, disabled: !here(id) && next !== id }, EXECUTOR_NAMES[id] + (here(id) ? "" : place ? "（那台电脑没装）" : "（这台机器没装）"))))),
 				models ? row("model", "模型", models) : outsideModels ? row("model", "模型", outsideModels) : null,
 				effortControl ? row("effort", "思考强度", effortControl) : null,
-				readOnlyControl,
 				teamControl,
 				recovery && !recovery.unavailable ? h("div", { className: "mp4-setrow-text" },
 					h("p", { className: "mp4-says" }, "只继续处理未确认的消息。若已对外发送或修改文件，请先核对结果，避免重复操作。"),
@@ -7837,7 +7813,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK;
 		exports.createRevisionFeed = createRevisionFeed;
-		exports.taskEnvelopeView = taskEnvelopeView; exports.taskRecovery = taskRecovery; exports.taskCommand = taskCommand; exports.taskCommandState = taskCommandState; exports.taskReadOnlyBlocker = taskReadOnlyBlocker;
+		exports.taskEnvelopeView = taskEnvelopeView; exports.taskRecovery = taskRecovery; exports.taskCommand = taskCommand; exports.taskCommandState = taskCommandState;
 		exports.fileTypeInfo = fileTypeInfo; exports.fileMetaItems = fileMetaItems; exports.excerptOf = excerptOf; exports.thumbFor = thumbFor; exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.abnormalTitle = abnormalTitle; exports.abnormalMessage = abnormalMessage; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;

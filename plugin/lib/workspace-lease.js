@@ -1,15 +1,8 @@
 /** In-process write leases for tasks sharing one business directory. Native tools cannot be intercepted portably, so
- *  we serialize write-capable task rounds instead of pretending optimistic file locks cover editors and shell commands.
- *  Read-only tasks and tasks with their own worktree do not take a lease. */
+ *  we serialize task rounds instead of pretending optimistic file locks cover editors and shell commands. Tasks with
+ *  their own worktree do not take a lease; whether a task may write is DSH's own session permission, not decided here. */
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-
-const READ_ONLY = new Set(['analysis', 'review', 'research'])
-
-export function isReadOnlyEnvelope(plan) {
-  if (typeof plan?.readOnly === 'boolean') return plan.readOnly
-  return READ_ONLY.has(plan?.mode)
-}
 
 /** Directory identities are never recomputed on release: release uses the lease recorded at acquire time. */
 export class WorkspaceLeases {
@@ -42,11 +35,11 @@ export class WorkspaceLeases {
     return `local:${process.platform === 'win32' ? normalized.toLowerCase() : normalized}`
   }
   owner(project, key) { return `${project.id}|${key}` }
-  /** The shared directory this task writes to, or null when it is read-only or isolated in its own worktree. */
+  /** The shared directory this task works in, or null when it is isolated in its own worktree. */
   key(project, key, place = null) {
     if (!project || typeof key !== 'string' || !key.startsWith('w:')) return null
     const thread = project.threads?.get(key.slice(2))
-    if (!thread || isReadOnlyEnvelope(thread.envelope)) return null
+    if (!thread) return null
     if (thread.workspace?.path) return null
     const config = thread.workspacePlan ?? project.workspace
     if (config?.mode === 'worktree') return null
@@ -55,8 +48,8 @@ export class WorkspaceLeases {
   acquire(project, key, place = null) {
     if (!project || typeof key !== 'string' || !key.startsWith('w:')) return { ok: true, leased: false }
     const owner = this.owner(project, key), id = this.key(project, key, place)
-    // A round keeps the lease it entered with even when the task becomes read-only mid-run. If its computer or
-    // folder changes, move the lease to the new resource; if that resource is busy, wait without stealing it.
+    // A round keeps the lease it entered with while it runs. If its computer or folder changes, move the lease to the
+    // new resource; if that resource is busy, wait without stealing it.
     const already = this.owned.get(owner)
     if (already !== undefined && this.held.get(already) === owner) {
       if (id === null || id === already) return { ok: true, leased: true, id: already }

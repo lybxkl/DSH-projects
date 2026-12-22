@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { ProjectStore, workerKey } from '../lib/store.js'
 import { Driver } from '../lib/driver.js'
 import { Actions } from '../lib/actions.js'
-import { createTools, guardReadOnlyTools } from '../lib/tools.js'
+import { createTools } from '../lib/tools.js'
 
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'mira-access-'));t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -59,68 +59,27 @@ test('a worker reads project chat only up to its opening cutoff and can page bac
   await assert.rejects(f.call('w-chat', 'read_project_chat', { before_seq: -1 }), /before_seq/)
 })
 
-test('read-only task tools deny command execution until the owner explicitly allows writes, without changing its mode', async t => {
+test('an analysis task keeps its mode label but the plugin imposes no read-only permission on it', async t => {
   const f = setup(t)
-  const { threadId } = f.actions.openThread(f.project(), { title: '只读排查', brief: '分析原因，不修改', mode: 'analysis', cite_message_ids: [] })
+  const { threadId } = f.actions.openThread(f.project(), { title: '分析任务', brief: '分析原因', mode: 'analysis', cite_message_ids: [] })
   f.bind(threadId, 'w-read')
-  assert.equal(f.project().threads.get(threadId).envelope.readOnly, true)
-  const execArgs = { grant_id: 'g', command: 'echo ok' }
-  await assert.rejects(f.call('w-read', 'device_exec', execArgs), /只读模式/)
-  await assert.rejects(f.call('w-read', 'device_fs_write', { grant_id: 'g', path: 'a', text: 'b', expected_sha256: '' }), /只读模式/)
-  const before = f.project().threads.get(threadId).taskRevision
-  f.store.append(f.projectId, { type: 'tool.called', key: workerKey(threadId), tool: 'read', ok: true })
-  assert.equal(f.project().threads.get(threadId).taskRevision, before, 'read activity does not invalidate a task revision')
-  f.driver.status = () => 'idle'
-  const changed = f.actions.setTaskReadOnly({ projectId: f.projectId, threadId, readOnly: false, expectedTaskRevision: before })
-  assert.equal(changed.readOnly, false);assert.equal(changed.mode, 'analysis')
-  assert.equal(f.project().threads.get(threadId).envelope.readOnly, false)
-  assert.equal(f.project().threads.get(threadId).envelope.mode, 'analysis')
-  assert.ok(changed.taskRevision > before)
-  const output = await f.call('w-read', 'device_exec', execArgs)
-  assert.match(output, /device_result/);assert.match(output, /"op":"exec"/)
-  assert.throws(() => f.actions.setTaskReadOnly({ projectId: f.projectId, threadId, readOnly: true, expectedTaskRevision: before }), /任务版本已变化/)
-})
-test('native editors and shells are blocked for read-only local sessions and released by the owner switch', t => {
-  const f = setup(t)
-  const { threadId } = f.actions.openThread(f.project(), { title: '只读本地', brief: '分析', mode: 'analysis', cite_message_ids: [] })
-  f.bind(threadId, 'w-native')
-  let guard
-  const agent = { id: 'w-native', ctx: { tools: { guard: fn => { guard = fn } } } }
-  guardReadOnlyTools(agent, f.store, [{ name: 'artifact_publish' }, { name: 'computer_write' }])
-  assert.equal(typeof guard, 'function')
-  const call = (name, args) => guard({ agent: { id: 'w-native' }, name, args })
-  assert.match(call('write'), /只读模式/);assert.match(call('edit'), /只读模式/);assert.match(call('bash'), /只读模式/)
-  for (const name of ['pwsh', 'str_replace_editor', 'terminal_open', 'terminal_send', 'terminal_signal', 'terminal_close', 'document_convert', 'document_recalculate', 'team_task_create', 'team_task_update', 'todo_write', 'create_goal', 'update_goal', 'schedule_create', 'schedule_edit', 'change_host', 'subagent', 'subagent_fork', 'send_message', 'interrupt_agent', 'ralph', 'job_kill']) {
-    assert.match(call(name, {}), /只读模式/, name)
-  }
-  assert.match(call('computer_setup', { what: { op: 'look' } }), /只读模式/)
-  assert.equal(call('computer_setup', {}), undefined, 'querying available computers remains readable')
-  assert.equal(call('read'), undefined);assert.equal(call('read_image'), undefined);assert.equal(call('run_code', { code: 'await tools.project_materials({})' }), undefined, 'PTC must stay able to call plugin report tools inside DSH read-only sandbox')
-  assert.match(call('run_code', { code: 'await import("node:fs")', sandbox_permissions: 'workspace-write', justification: 'write' }), /不能为 run_code 请求更高的文件权限/)
-  assert.equal(call('artifact_publish'), undefined, 'plugin report publication keeps its own gate')
-  f.driver.status = () => 'idle'
-  f.actions.setTaskReadOnly({ projectId: f.projectId, threadId, readOnly: false })
-  assert.equal(call('write'), undefined, 'explicit permission takes effect on the same session')
+  const thread = f.project().threads.get(threadId)
+  assert.equal(thread.envelope.mode, 'analysis')
+  assert.equal('readOnly' in thread.envelope, false)
+  assert.equal(typeof f.actions.setTaskReadOnly, 'undefined')
+  const output = await f.call('w-read', 'device_exec', { grant_id: 'g', command: 'echo ok' })
+  assert.match(output, /device_result/)
+  assert.equal(f.project().threads.get(threadId).envelope.mode, 'analysis', 'running a tool does not rewrite the task mode')
 })
 
-
-test('real DSH tool arguments cannot escalate or run write/state-changing tools from a read-only task', async t => {
+test('the tools module installs no plugin-level read-only guard: native and plugin tools are left to DSH', async t => {
+  const toolsMod = await import('../lib/tools.js')
+  assert.equal(toolsMod.guardReadOnlyTools, undefined)
   const f = setup(t)
-  const { threadId } = f.actions.openThread(f.project(), { title: '只读工具面', brief: '只检查，不改', mode: 'analysis', cite_message_ids: [] })
+  const { threadId } = f.actions.openThread(f.project(), { title: '分析任务', brief: '分析', mode: 'analysis', cite_message_ids: [] })
   f.bind(threadId, 'w-guard')
-  let guard
-  guardReadOnlyTools({ id: 's-guard', ctx: { tools: { guard: fn => { guard = fn } } } }, f.store, [{ name: 'artifact_publish' }])
-  const real = (name, args = {}) => guard({ agent: { id: 'w-guard' }, name, arguments: args })
-  assert.match(real('run_code', { code: 'await import("node:fs")', sandbox_permissions: 'workspace-write', justification: 'write' }), /不能为 run_code 请求更高的文件权限/)
-  assert.match(real('run_code', { code: 'x', justification: 'need host' }), /不能为 run_code 请求更高的文件权限/)
-  assert.equal(real('run_code', { code: 'await tools.project_materials({})' }), undefined)
-  assert.match(real('plugin_manager', { action: 'set_plugin', target: 'evil', enabled: true }), /只读模式/)
-  assert.match(real('plugin_manager', { action: 'install_bundle', target: 'evil' }), /只读模式/)
-  for (const action of ['list_plugins', 'list_bundles', 'list_version_exemptions']) assert.equal(real('plugin_manager', { action }), undefined, action)
-  assert.match(real('enter_worktree', { name: 'x' }), /只读模式/);assert.match(real('exit_worktree', {}), /只读模式/)
-  assert.match(real('computer_setup', { what: { op: 'look' } }), /只读模式/)
-  const toolsWithComputers = createTools({ defineTool: d => d, store: f.store, driver: f.driver, actions: f.actions, computers: {} })
-  const taskComputer = toolsWithComputers.find(entry => entry.definition.name === 'task_computer')
-  assert.ok(taskComputer, 'the real computer tool is registered when the host supplies computers')
-  await assert.rejects(taskComputer.definition.execute({ computer: 'pc' }, { agent: { id: 'w-guard' }, callId: 'move-1' }), /只读模式/)
+  assert.ok(f.tools.some(entry => entry.definition.name === 'read_thread'))
+  // The tools module has no native-write name list or guard installer left to gate DSH's own tools.
+  const modSource = String(toolsMod.createTools)
+  assert.doesNotMatch(modSource, /只读模式|readOnlyDenied/)
 })

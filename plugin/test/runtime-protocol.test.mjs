@@ -74,20 +74,17 @@ function setup(t) {
   return { project, projectId, threadId, key, action: actions, driver, external, state, slot, logs, replies, store }
 }
 
-test('read-only capability gate blocks mutation but permits explicit shared reporting', async t => {
-  const f = setup(t); f.action.ownerPost({ projectId: f.projectId, threadId: f.threadId, text: '做只读分析' })
-  const { threadId } = f.action.openThread(f.project, { title: '只读分析', brief: '查看并给出结论', assignee: '工程师', mode: 'analysis' }), key = workerKey(threadId)
-  assert.equal(f.project.threads.get(threadId).envelope.readOnly, true)
-  for (const name of ['write', 'edit', 'bash', 'device_fs_write', 'device_exec']) assert.equal(allowedTool(f.project, key, name), false, name)
-  for (const name of ['project_files_write', 'artifact_publish', 'post_message', 'complete_delivery', 'inbox_read']) assert.equal(allowedTool(f.project, key, name), true, name)
-  assert.equal(allowedTool(f.project, f.key, 'write'), true)
+test('an analysis task follows the host permission: the plugin adds no read-only capability gate', async t => {
+  const f = setup(t); f.action.ownerPost({ projectId: f.projectId, threadId: f.threadId, text: '分析这个问题' })
+  const { threadId } = f.action.openThread(f.project, { title: '分析问题', brief: '查看并给出结论', assignee: '工程师', mode: 'analysis' }), key = workerKey(threadId)
+  assert.equal(f.project.threads.get(threadId).envelope.mode, 'analysis')
+  assert.equal('readOnly' in f.project.threads.get(threadId).envelope, false)
+  for (const name of ['write', 'edit', 'bash', 'device_fs_write', 'device_exec', 'project_files_write', 'artifact_publish', 'post_message', 'complete_delivery', 'inbox_read']) assert.equal(allowedTool(f.project, key, name), true, name)
+  assert.equal(allowedTool(f.project, key, 'schedule_wake'), false, 'the lab still has no local scheduler')
   const prompt = runtimePrompt(f.project, key, new Set(['inbox_read', 'post_message', 'project_files_write', 'complete_delivery']))
-  assert.match(prompt, /只读任务.*project_files_write/)
+  assert.doesNotMatch(prompt, /只读任务/)
   assert.match(prompt, /这是平台唤醒.*post_message/)
-  assert.throws(() => f.external.ensure(f.project, key), /只读任务.*切换为 DSH/)
-  await assert.rejects(f.external.takeover(f.project, key), /只读任务.*切换为 DSH/)
 })
-
 test('tool receipts survive platform-only turns without losing the delivery or silence constraints', async () => {
   let concluded = 0; const turn = { platform: false, replied: false, readThrough: 0 }
   await trackTool(turn, 'inbox_read', async () => ({ text: '有消息', readThrough: 17 }), {})

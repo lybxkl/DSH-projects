@@ -299,63 +299,6 @@ test('a durable dispatch checkpoint is never automatically replayed after restar
   assert.equal(fresh.canRetryTask(w.p.id, w.threadId), true, 'the owner can explicitly retry after verifying side effects')
 })
 
-test('read-only task wakes pin the DSH session sandbox, restore the prior preset on allow, and persist the pin', async t => {
-  const w = world(t)
-  const modes = new Map([[w.agent.session.id, 'workspace-write']])
-  const calls = []
-  const presets = {
-    names: ['read-only', 'workspace-write', 'danger-full-access'], defaultPreset: 'danger-full-access',
-    current: session => modes.get(session.id),
-    set(session, name) { calls.push([session.id, name]);modes.set(session.id, name) },
-  }
-  w.ctx.get = name => name === 'permissionPresets' ? presets : undefined
-  w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'analysis', readOnly: true })
-  w.project.updatedAt = 123
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(w.project.updatedAt, 123, 'a runtime sandbox pin must not reorder projects in recent activity')
-  assert.equal(modes.get(w.agent.session.id), 'read-only')
-  assert.deepEqual(calls, [['s1', 'read-only']])
-  const opened = w.p.events.filter(e => e.type === 'thread.sandbox')
-  assert.equal(opened.length, 1)
-  assert.equal(opened[0].pinned, true);assert.equal(opened[0].restore, 'workspace-write')
-  assert.equal(w.project.threads.get(w.threadId).sandboxPin.restore, 'workspace-write')
-  const reloaded = new ProjectStore(w.root, { warn() {} });reloaded.load()
-  assert.deepEqual(reloaded.get(w.p.id).threads.get(w.threadId).sandboxPin, { sessionId: 's1', restore: 'workspace-write' })
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(calls.length, 1, 'a later step keeps the existing pin without writing another event')
-  // An owner explicit allow is consumed by the next step before any executor call is dispatched.
-  w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'analysis', readOnly: false })
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(modes.get(w.agent.session.id), 'workspace-write')
-  assert.equal(w.project.threads.get(w.threadId).sandboxPin, null)
-  assert.equal(calls.length, 2)
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(calls.length, 2, 'restoration is not repeated once the pin is cleared')
-  // A task created while DSH itself defaults to read-only still becomes writable when its owner allows writes.
-  modes.set(w.agent.session.id, 'read-only');presets.defaultPreset = 'read-only'
-  w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'analysis', readOnly: true })
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(calls.length, 2, 'already read-only needs no redundant switch')
-  assert.equal(w.project.threads.get(w.threadId).sandboxPin.restore, 'workspace-write', 'allowing edits restores the least-privileged writable preset instead of escalating')
-  w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'implementation', readOnly: false })
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(modes.get(w.agent.session.id), 'workspace-write')
-  assert.deepEqual(calls.at(-1), ['s1', 'workspace-write'])
-})
-
-test('read-only executions never run through PTC when the host has no confining permission preset', t => {
-  const w = world(t)
-  w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'analysis', readOnly: true })
-  w.agent.session.agentPreset = 'standard'
-  assert.equal(w.driver.applyConfiguredModel(w.agent), null, 'native-only legacy sessions keep the per-tool guard')
-  w.agent.session.agentPreset = 'ptc'
-  assert.equal(w.driver.applyConfiguredModel(w.agent), null, 'permission refusal is latched, never thrown through a host lifecycle hook')
-  assert.match(w.driver.modelFailure(w.agent)?.message ?? '', /不支持或无法确认只读沙箱/)
-  delete w.agent.session.agentPreset
-  w.driver.applyConfiguredModel(w.agent)
-  assert.match(w.driver.modelFailure(w.agent)?.message ?? '', /不支持或无法确认只读沙箱/, 'an unidentified PTC-capable host must fail closed')
-})
-
 test('a relay arriving during the first debounce still carries project background, and only the first wake repeats it', async t => {
   const w = world(t)
   w.say('先读项目背景再开工')
@@ -451,49 +394,37 @@ test('a successful lease acquisition clears a queued workspace flag and explicit
   assert.equal(later.waitingWorkspace, false);assert.equal(later.halted, false)
 })
 
-test('permission pin save failures are visible and rollback cannot leave the session switched without a pin', t => {
+
+test('the driver never touches DSH permission presets: a task follows the session permission whatever its mode', t => {
   const w = world(t)
-  const modes = new Map([['s1', 'workspace-write']]);const calls = []
-  const presets = { names: ['read-only', 'workspace-write', 'danger-full-access'], defaultPreset: 'read-only',
-    current: session => modes.get(session.id), set(session, name) { calls.push(name);modes.set(session.id, name) } }
+  const modes = new Map([['s1', 'workspace-write']])
+  const calls = []
+  const presets = { names: ['read-only', 'workspace-write', 'danger-full-access'], defaultPreset: 'danger-full-access',
+    current: session => modes.get(session.id), set(session, name) { calls.push([session.id, name]);modes.set(session.id, name) } }
   w.ctx.get = name => name === 'permissionPresets' ? presets : undefined
   w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'analysis', readOnly: true })
-  const append = w.store.append.bind(w.store)
-  w.store.append = (projectId, event) => { if (event.type === 'thread.sandbox') throw new Error('disk full');return append(projectId, event) }
   w.driver.applyConfiguredModel(w.agent)
-  assert.match(w.driver.modelFailure(w.agent)?.message ?? '', /无法记录任务原来的权限预设.*disk full/)
-  assert.equal(modes.get('s1'), 'workspace-write');assert.deepEqual(calls, [], 'never switch before the restore pin is durable')
-  w.store.append = append
+  assert.deepEqual(calls, [], 'an analysis task no longer pins the session to read-only')
+  assert.equal(modes.get('s1'), 'workspace-write')
+  assert.equal(w.p.events.some(e => e.type === 'thread.sandbox'), false)
+  assert.equal('sandboxPin' in w.project.threads.get(w.threadId), false)
+  assert.equal(typeof w.driver.applyTaskSandbox, 'undefined')
   w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'implementation', readOnly: false })
   w.driver.applyConfiguredModel(w.agent)
-  assert.equal(w.driver.modelFailure(w.agent), undefined, 'a later successful check clears the latched refusal')
-  assert.equal(modes.get('s1'), 'workspace-write', 'already writable needs no actual mode flip')
+  assert.deepEqual(calls, [], 'a later mode change never switches the preset either')
+  assert.equal(modes.get('s1'), 'workspace-write')
+  assert.equal(w.driver.modelFailure(w.agent), undefined)
 })
 
-test('a preset switch failure rolls back its pin and an unpinned already-read-only session can be restored', t => {
+test('a PTC session on a host without a permission-preset service still runs: the plugin requires no read-only sandbox', t => {
   const w = world(t)
-  const modes = new Map([['s1', 'workspace-write']]);let rejectSwitch = true;const calls = []
-  const presets = { names: ['read-only', 'workspace-write', 'danger-full-access'], defaultPreset: 'danger-full-access',
-    current: session => modes.get(session.id), set(session, name) { if (rejectSwitch && name === 'read-only') throw new Error('preset denied');calls.push(name);modes.set(session.id, name) } }
-  w.ctx.get = name => name === 'permissionPresets' ? presets : undefined
   w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'analysis', readOnly: true })
-  w.driver.applyConfiguredModel(w.agent)
-  assert.match(w.driver.modelFailure(w.agent)?.message ?? '', /只读任务无法进入只读沙箱.*preset denied/)
-  assert.equal(modes.get('s1'), 'workspace-write')
-  assert.equal(w.project.threads.get(w.threadId).sandboxPin, null)
-  assert.deepEqual(w.p.events.filter(event => event.type === 'thread.sandbox').map(event => event.pinned), [true, false])
-  // Simulate a crash after the pin was saved but before the preset changed.
-  rejectSwitch = false
+  w.agent.session.agentPreset = 'ptc'
+  assert.equal(w.driver.applyConfiguredModel(w.agent), null)
+  assert.equal(w.driver.modelFailure(w.agent), undefined)
+  // A replayed legacy pin event is ignored: it cannot switch the session or block the turn.
   w.store.append(w.p.id, { type: 'thread.sandbox', threadId: w.threadId, key: w.key, sessionId: 's1', pinned: true, restore: 'workspace-write' })
-  const pinsBefore = w.p.events.filter(event => event.type === 'thread.sandbox').length
   w.driver.applyConfiguredModel(w.agent)
-  assert.equal(modes.get('s1'), 'read-only')
-  assert.equal(w.p.events.filter(event => event.type === 'thread.sandbox').length, pinsBefore, 'the durable pin is reused rather than rewritten')
-  w.store.append(w.p.id, { type: 'thread.mode', threadId: w.threadId, mode: 'implementation', readOnly: false })
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(modes.get('s1'), 'workspace-write', 'the original prior preset is restored, not the host-wide default')
-  // No pin remains: a writable task stuck on read-only is repaired to the least-privileged writable preset.
-  modes.set('s1', 'read-only')
-  w.driver.applyConfiguredModel(w.agent)
-  assert.equal(modes.get('s1'), 'workspace-write')
+  assert.equal(w.driver.modelFailure(w.agent), undefined)
+  assert.equal('sandboxPin' in w.project.threads.get(w.threadId), false)
 })

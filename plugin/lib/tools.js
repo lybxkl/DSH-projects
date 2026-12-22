@@ -15,7 +15,6 @@ import { MATERIAL_TEXT_MAX_BYTES, decodeText, materialView, findMaterial, projec
 import { addComputerTools, askComputer } from './computer-tools.js'
 import { folderName } from './folders.js'
 import { placeOf } from './computers.js'
-import { isReadOnlyEnvelope } from './workspace-lease.js'
 
 const STRING_OUT = {
   schema: { type: 'string' },
@@ -129,11 +128,6 @@ export function createTools({ defineTool, store, driver, actions, files, materia
   }
 
   const tools = []
-  // Read-only tasks may still write reports to the shared project library and deliver them, but cannot alter a
-  // working directory, run host/device commands, or operate external apps. Shared-library publication is the output channel.
-  const READ_ONLY_DENIED = new Set(['computer_copy', 'computer_fetch', 'computer_write', 'computer_edit', 'computer_run', 'computer_act', 'device_fs_write', 'device_exec', 'task_computer'])
-  const readOnlyDenied = (name, args) => READ_ONLY_DENIED.has(name) || (name === 'computer_setup' && args?.what !== undefined)
-  const isReadOnlyTask = (project, key) => key.startsWith('w:') && isReadOnlyEnvelope(project.threads.get(key.slice(2))?.envelope)
   /** Wrap execute so every call leaves a `tool.called` event: the UI shows it as activity, QA reads it as evidence. */
   const add = (role, definition, extra = {}) => {
     const execute = definition.execute
@@ -150,10 +144,6 @@ export function createTools({ defineTool, store, driver, actions, files, materia
         } catch { /* never fail the tool over bookkeeping */ }
       }
       try {
-        if (binding !== undefined && readOnlyDenied(definition.name, args)) {
-          const project = store.projects.get(binding.projectId)
-          if (project && isReadOnlyTask(project, binding.key)) throw new Error('当前任务为只读模式，不能修改工作区、执行命令或操作外部应用；可以在共享文件库发布报告，或请用户在任务里允许修改工作区。')
-        }
         const result = await execute(args, exec)
         record(true)
         return result
@@ -382,7 +372,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       assignee: { type: 'string', description: '一般不填，任务交给项目的执行者。只有用户点名接着用老任务的执行者（比如「还让工程师做」）时，才填那个名字。' },
       brief: { type: 'string', required: true, description: '任务一句话：要交付什么。这句话会原样显示给项目主人，不要写「用户」；提到要他决定的事时省略主语（例：「先出两个风格方向，拍板后再定稿」）。' },
       note: { type: 'string', description: '开任务时对执行者说的一句话（任务边界、额外约束或顺序），会显示在项目对话里，不用再以 @ 谁开头；不要写成「选工程师：…」的选人批注，不要复述用户原话。' },
-      mode: { type: 'string', enum: DISPATCH_MODES, description: 'analysis、review、research 只读，不得以实施替代只读要求。' },
+      mode: { type: 'string', enum: DISPATCH_MODES, description: '任务性质：analysis 分析、review 审查、research 调研、implementation 实施、document 文档、execution 执行、continuation 接续。只表示任务目的，不改变权限；文件与命令权限跟随 DSH 会话自己的权限设置。' },
       scope: { type: 'string', description: '明确涉及的对象和范围。' },
       constraints: { type: 'array', items: { type: 'string' }, description: '不可越过的边界，含禁止操作。' },
       acceptance: { type: 'array', items: { type: 'string' }, description: '明确给出的验收条件。' },
@@ -411,7 +401,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       thread_id: { type: 'string', required: true },
       text: { type: 'string', required: true },
       cite_message_ids: CITES,
-      mode: { type: 'string', enum: DISPATCH_MODES, description: '仅协调员在用户明确变更模式时填。只读转实施须引用本轮明确要求动手的新原话。' },
+      mode: { type: 'string', enum: DISPATCH_MODES, description: '仅协调员在用户明确变更任务性质时填，须引用本轮新原话。只改变任务目的标签，不改变权限。' },
     },
     output: STRING_OUT,
     async execute(args, exec) {
@@ -775,12 +765,9 @@ export function createTools({ defineTool, store, driver, actions, files, materia
         if (range && (!Number.isSafeInteger(range.offset) || range.offset < 0 || !Number.isSafeInteger(range.limit) || range.limit < 1 || range.limit > 32000)) throw new Error('材料读取范围无效')
         const bytes = await materials.bytes(project.id, material)
         let path = null, copyWhy = null
-        // Reading never writes a workspace copy for a read-only task, and invalid ranges fail before any remote call.
-        const readOnlyTask = key.startsWith('w:') && isReadOnlyTask(project, key)
-        // A copy on disk is a convenience; a read-only or absent workspace must not make the bytes unreadable.
+        // A copy on disk is a convenience; an absent or unwritable workspace must not make the bytes unreadable.
         const place = computers ? placeOf(project, key) : null
-        if (readOnlyTask) copyWhy = '当前任务只读，不在工作目录写材料副本'
-        else if (place !== null && computers && exec.agent?.session === undefined) {
+        if (place !== null && computers && exec.agent?.session === undefined) {
           // The executor is an agent on the owner's computer: its working folder is there, so a host-side path would be
           // useless to it. Send the bytes over the computer channel's put operation into that task's project folder.
           const pcName = computers.get(place)?.name ?? '那台电脑'
@@ -878,45 +865,6 @@ export function maskPluginTools(agent, tools) {
   const offered = new Set(agent.ctx.tools.registrations.getAll(agent).map(t => t.name))
   const denied = tools.filter(t => offered.has(t.name) && !t.visible({ agent })).map(t => t.name)
   if (denied.length) agent.ctx.tools.restrict({ deny: denied })
-}
-
-// DSH 0.3.0-rc.4 has no read-only metadata on ToolDefinition, so every built-in that can change files, processes or shared state is named here.
-const NATIVE_WRITES = new Set([
-  'write', 'edit', 'bash', 'shell', 'exec', 'run_command', 'pwsh', 'powershell', 'terminal', 'apply_patch', 'multi_edit',
-  'str_replace_editor', 'delete', 'remove', 'move', 'mkdir', 'write_file', 'edit_file', 'patch', 'write_stdin', 'create_file',
-  'terminal_open', 'terminal_send', 'terminal_signal', 'terminal_close', 'document_convert', 'document_recalculate',
-  'team_task_create', 'team_task_update', 'create_goal', 'update_goal', 'todo_write', 'schedule_create', 'schedule_edit', 'change_host',
-  'subagent', 'subagent_fork', 'send_message', 'interrupt_agent', 'session_send_message', 'ralph', 'workflow', 'job_kill',
-  'plugin_manager', 'enter_worktree', 'exit_worktree',
-])
-const PLUGIN_MANAGER_READS = new Set(['list_plugins', 'list_bundles', 'list_version_exemptions'])
-/**
- * Local DSH sessions execute native editors and shells directly. Guard those calls against a read-only task's policy;
- * plugin tools keep their own gate (which allows publishing a report to the shared library). The policy is read at
- * execution time, so the owner's explicit permission switch takes effect without recreating the Session.
- */
-export function guardReadOnlyTools(agent, store, pluginTools) {
-  const tools = agent?.ctx?.tools
-  if (typeof tools?.guard !== 'function') return
-  tools.guard(exec => {
-    const id = exec?.agent?.id ?? agent.id
-    const binding = store.bySession?.(id)
-    if (!binding?.key?.startsWith('w:')) return undefined
-    const project = store.projects?.get(binding.projectId)
-    const thread = project?.threads?.get(binding.key.slice(2))
-    if (!thread || !isReadOnlyEnvelope(thread.envelope)) return undefined
-    // DSH's real ToolExecution exposes `arguments`; `args` is kept only for lightweight test doubles.
-    const name = exec?.name, args = exec?.arguments ?? exec?.args ?? {}
-    if (typeof name !== 'string') return undefined
-    if (name === 'computer_setup' && args?.what !== undefined) return '当前任务为只读模式，不能修改工作区、执行命令或操作外部应用；可以在共享文件库发布报告，或请用户在任务里允许修改工作区。'
-    if (pluginTools.some(tool => tool.name === name)) return undefined
-    // PTC run_code runs inside DSH's session sandbox; it still needs to call plugin report/read tools there. Never let
-    // the model ask that sandbox to escalate itself to a writable mode from a read-only task.
-    if (name === 'run_code' && (args?.sandbox_permissions !== undefined || args?.justification !== undefined)) return '当前任务为只读模式，不能为 run_code 请求更高的文件权限；可以在共享文件库发布报告，或请用户在任务里允许修改工作区。'
-    if (name === 'plugin_manager' && PLUGIN_MANAGER_READS.has(args?.action)) return undefined
-    if (!NATIVE_WRITES.has(name)) return undefined
-    return '当前任务为只读模式，不能使用会修改文件或执行命令的工具「' + name + '」；可以在共享文件库发布报告，或请用户在任务里允许修改工作区。'
-  })
 }
 
 export function visibleTo(store, role) {

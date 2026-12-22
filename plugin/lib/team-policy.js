@@ -19,12 +19,12 @@ const textOf = value => typeof value === 'string' ? value : Array.isArray(value)
 
 /**
  * How much work one dispatch describes, as a small explainable score.
- * A read-only task never counts: it inspects and reports, so a team would only duplicate the reading.
+ * An analysis, review or research task never counts: it inspects and reports, so a team would only duplicate the reading.
  */
 export function taskComplexity(input = {}) {
   const mode = typeof input.mode === 'string' ? input.mode : ''
   const reasons = []
-  if (READ_ONLY.has(mode)) return { score: 0, level: 'low', reasons: ['只读任务，一个人读完就够'] }
+  if (READ_ONLY.has(mode)) return { score: 0, level: 'low', reasons: ['分析、审查或调研类任务，一个人读完就够'] }
   let score = 0
   const body = [textOf(input.title), textOf(input.brief), textOf(input.note), textOf(input.scope)].join('\n').trim()
   const chars = [...body].length

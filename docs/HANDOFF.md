@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-21
+更新时间：2026-12-22
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.22`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.23`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.22`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.22`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.22
+- 最新发布：`v0.1.23`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.23`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.23
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.23 内容：任务权限交还 DSH：去掉插件自管的只读/可写（不再固定/恢复会话权限预设、不再按任务模式拦写工具、任务右栏「工作区权限」切换删除，模式只表示任务目的），并修掉提到「只读」就把修复请求误派成只读的意图判定（见 2.26）
 - v0.1.22 内容：修复任务会话结束后中间不显示交付正文：改为订阅 DSH 聊天快照，从 tool-call 节点（含 `run_code` 的 PTC 子调用）读取成功的 `post_message` / `complete_delivery`，显示在轮次尾部；失败、未确认和重复回执不显示（见 2.25）
 - v0.1.21 内容：智能体团队协作开关：个人助理「助理与模型」与项目设置（成员/任务右栏）都能选跟随 DSH 默认/开启/关闭，按任务与成员真正写入 DSH `agentTeams`，宿主没有该服务时整块隐藏而不是保存失败；个人助理可用团队任务工具按开关门禁；新增 `hub_set_team`；派单可按项目策略与任务复杂度决定新任务是否开启（`auto` 只向上提升，不覆盖按助理设的开关），唤醒文本跟随当前开关（见 2.24）
 - v0.1.20 内容：派单、任务上下文、交付验收与执行恢复全链路修复，以及连续第二轮、第三轮全方位复查：本回合引用与全量任务包、材料隔离、只读沙箱与权限恢复、跨项目共享目录串行租约、原子开单/重开/交付、失败保留未读与显式恢复、外部与远程同一规则、任务恢复界面与真实工具参数门禁、截止背景时间切面（见 2.21–2.23）
@@ -348,6 +349,9 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 
 ### 2.21 派单、任务包、交付验收与执行恢复全链路修复（2026-12-18，v0.1.20）
 
+> 注（v0.1.23 起）：本节中插件自管任务只读权限的部分（固定/恢复 DSH 权限预设、只读工具门禁、任务右栏「工作区权限」切换）已在 2.26 整体移除，任务权限只跟随 DSH 自己的会话权限；本节其余内容仍适用。
+
+
 针对审计报告列出的派单串单、模型错误吞消息、无验收交付、上下文断档、外部执行不一致与共享目录并发写等问题，按「一条事件链路、一个权威状态、失败可恢复」修复：
 
 - **派单只认本回合原话，不再猜最近消息**：新增 `plugin/lib/dispatch-intent.js`。`open_thread` / `message_thread` 的引用绑定到本回合已认领的用户消息，`latest` 不再取项目里最后一条或 30 分钟内最近消息；跨回合排队消息不会串单。提交时把引用原话与所带共享文件版本、原生附件做成快照，随 `thread.opened` / `relay.sent` 落盘；同一请求重放幂等，冲突或过期返回明确原因。
@@ -369,6 +373,9 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 
 ### 2.22 全方位复查第二轮：只读沙箱、跨项目租约、首轮背景与版本锁一致性（2026-12-18，v0.1.20）
 
+> 注（v0.1.23 起）：本节中插件自管任务只读权限的部分（固定/恢复 DSH 权限预设、只读工具门禁、任务右栏「工作区权限」切换）已在 2.26 整体移除，任务权限只跟随 DSH 自己的会话权限；本节其余内容仍适用。
+
+
 针对上一轮修复后再做的全面复查，确认并修掉以下边界问题（发布前只在本地工作区验证，随 v0.1.20 发布）：
 
 - **只读任务必须真正限制 `run_code`**：本机 DSH 0.3.0-rc.4 默认预设 `ptc` 的根工具是 `run_code`，模型可直接 `import('node:fs')` 或子进程绕过工具名单。现在 `driver.applyTaskSandbox` 在发车与每次 `pre-step` 前通过 `permissionPresets` 把只读任务会话切到 `read-only` 预设，让 DSH 的 `sandboxPolicy` 约束 PTC 子进程；新建会话在首轮前固定，首轮后不可换预设的旧会话同样会重新固定。宿主记录原权限预设供用户在任务右栏点「允许修改工作区」后恢复（支持原本已是只读默认的宿主）；`thread.sandbox` 运行事件持久记录 pin，重启后仍能按记录释放。无 `permissionPresets` 服务时，旧原生会话仍靠逐工具 guard，PTC 会话直接拒绝运行只读任务而不假装安全。`guardReadOnlyTools` 同时拒绝 `run_code` 的 `sandbox_permissions` / `justification` 提权参数。
@@ -382,6 +389,9 @@ DSH 右侧栏的 tab 体不保证继承 `.mp4-frame` 上定义的 `--mp4-*` / `-
 验证：全量插件测试 936 例 844 通过、83 失败、9 既有跳过；失败全部落在既有本机环境类（Windows 临时目录 EPERM/symlink、FTS/中文排序/SQLite、私有文件 mode 语义、缺外部 CLI、Windows CRLF 工作树、hub 时区断言等），本轮修改涉及的派单/协议/驱动/材料/目录租约/交付/界面测试全部通过。本轮新增用例覆盖只读沙箱固定/恢复/重载、无宿主机拒绝 PTC、`run_code` 提权拦截、新增写工具、只读材料不落盘、材料版本推进、跨项目租约和唤醒、首轮背景防抖、部分拍板撤回还原、旧交付编号拒绝。
 
 ### 2.23 第三轮全方位复查：真实工具参数、权限固定、原子写入与截止快照（2026-12-18，v0.1.20）
+
+> 注（v0.1.23 起）：本节中插件自管任务只读权限的部分（固定/恢复 DSH 权限预设、只读工具门禁、任务右栏「工作区权限」切换）已在 2.26 整体移除，任务权限只跟随 DSH 自己的会话权限；本节其余内容仍适用。
+
 
 对第二轮修复后的工作区再做多角度只读审计与复现，确认并修掉以下问题（发布前仅在本地工作区，未改任何真实项目数据；随 v0.1.20 发布）：
 
@@ -436,6 +446,26 @@ DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，�
 - 未改提示词：工具仍是唯一出口，交付正文由尾部渲染，不要求模型再写一遍纯文本。
 
 测试：`turn-posts` 由 2 例增至 **6/6**（真实 DSH 0.3 形状的 run_code 嵌套交付、进度与交付顺序及失败/重复过滤、快照缺失回退与已覆盖无结果不泄漏、接线断言）；客户端相关 15 个测试文件 **138/138** 通过。
+
+### 2.26 任务权限交还 DSH：去掉插件自管的只读/可写（2026-12-22，v0.1.23）
+
+起因：用户反馈项目派发的子任务「权限全是只读，还修改不了」，随后明确要求「直接跟随 DSH 自己的权限即可，不用我们自己还指定会话权限，过于麻烦」。排查发现两层问题，一并处理：
+
+1. **派单意图误判（已修）**：`plugin/lib/dispatch-intent.js` 的 `READ_ONLY_CUE` 原来把任何出现的「只读」/`read-only` 都当指令。说「修好项目派发子任务的只读权限问题」「把只读改成可写」「解除只读」时，任务反被派成 `analysis`（只读），而且 `actions.dispatchEnvelope` 的 `restricted` 会覆盖协调员显式传的 `implementation`。现在裸词拆成 `READ_ONLY_DIRECTIVE`，只在祈使语境生效（`只读`、`只读查看/检查/分析/审查/排查`、`设为/保持/改为/恢复只读`、`只读一下`、`read-only, analyze only`、`keep it read-only` 等）；描述、提问、作为修改对象的「只读」不再触发。实施动词补了 `解除/取消/去掉/允许/恢复`。复查又补了 `请先只读检查一下`、`麻烦先只读看一下`、`先只读吧`、`please read only`、`only read the code, do not change it` 等礼貌/口语祈使；随只读检查一起变空的 `external-runtime.js` 的 `checkRunnerAccess` 已删除。
+2. **插件不再管理任务会话权限（按用户决定移除）**：
+
+- `driver.applyTaskSandbox` 整段删除，`applyConfiguredModel` 不再调用 `permissionPresets.set`，也不再写 `thread.sandbox`；插件从不切换/恢复 DSH 的权限预设。旧日志中的 `thread.sandbox` 事件重放时被忽略，旧 `sandboxPin` 字段不再投影。
+- `actions.setTaskReadOnly`、HTTP 的 `setTaskReadOnly` 路由与 `canSetReadOnly` 能力位、客户端任务右栏「工作区权限」切换、`taskReadOnlyBlocker`、`envelopeReadOnly` 全部删除。任务右栏「执行」卡片不再有这一行；权限只在 DSH 会话自己的权限选择里改。
+- 任务页 `taskEnvelopeView` 只显示模式（分析/实施/审查…），不再追加「（只读）」「（允许修改）」；旧 envelope 里的 `readOnly` 字段重放时原样保留但不再生效、不展示给模型（`rolePrompt` 的 planLine 会剔除它）。
+- `protocol.js`：`taskMode`、`taskPacket`（去掉 `read_only` 属性和 `safeEnvelope.readOnly`）、worker 角色提示、`runtime/wake.js` 的 `runtimePrompt` 都改为「文件与命令权限以 DSH 会话的权限设置为准，本插件不另设只读或可写」。协调员规则同步：mode 只表示任务目的，不改变权限。
+- 插件工具门禁删除：`tools.guardReadOnlyTools`、`NATIVE_WRITES`、`READ_ONLY_DENIED`、`isReadOnlyTask`、`computer_setup` 的只读拒绝；`index.js` 不再注册 guard。`project_material_read` 对所有任务按环境写副本（不再因只读跳过）。
+- 运行时实验环境（`runtime/control.js`、`runtime/device-broker.js`、`runtime/wake.js`）不再按 envelope 拦写工具，只保留平台自身能力限制（无本机调度器时禁用 `schedule_wake`/`cancel_wake`）。
+- `workspace-lease.js` 不再因 analysis/review/research 跳过共享目录租约：除独立 worktree 外，所有任务在共享目录时都串行（是否可写由 DSH 权限决定，插件无法从 mode 推断）。
+- 外部执行器不再拒绝「只读」任务；`external-runtime.js` 删除相关检查。
+- 新 envelope 不再写 `readOnly` 字段（`dispatchEnvelope` 与 `relay.modeChange` 都没有）；`thread.mode` 旧事件重放只更新 mode。`relayMode` 简化为只在协调员显式传 `mode` 且引用了新原话时改标签，不再自动降级或检查「可写模式」。
+- `dispatchEnvelope` 仍会在原话明显是只分析时把请求模式归为 `analysis`，但只影响任务标签与提示，不再限制任何工具。`team-policy.js` 仍不对分析/审查/调研类任务自动开启团队（与权限无关）。
+
+测试更新：`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10 等改为验证「插件不设权限、只跟随 DSH」：analysis 任务的 envelope 不含 `readOnly`、插件工具/原生工具不被插件按只读拦截、driver 不调用 permissionPresets、旧 `readOnly`/`thread.sandbox` 数据被忽略且不展示。
 
 ## 3. 关键数据流
 
@@ -523,6 +553,8 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+- 2026-12-22（v0.1.23 发布前）：相关 30 个测试文件 **283/283** 通过（`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10、`protocol` 13、`team-mode` 22、`dispatch-materials` 31、`task-experience` 12、`complete-delivery` 7、`turn-posts` 6、`live-reply` 12、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`task-model` 21、`members` 10、`model-effort` 10、`package-root` 1、`external-runtime` 6）；两处 `package.json` 均为 0.1.23；`node --check` 15 个改动 JS 文件通过；`git diff --check` 干净；`npm pack --dry-run` 117 个文件、版本 0.1.23。
+- 2026-12-22（任务权限交还 DSH，随 v0.1.23 发布）：相关 30 个测试文件 **283/283** 通过（29 个核心相关文件 **277/277**：`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10、`protocol` 13、`team-mode` 22、`dispatch-materials` 31、`task-experience` 12、`complete-delivery` 7、`turn-posts` 6、`live-reply` 12、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`task-model` 21、`members` 10、`model-effort` 10、`package-root` 1；另 `external-runtime` 6/6）；`task-runner` 9/9、`v4-native` 23/23、`navigation` 5/5、`mira` 37/37、`dispatch-context` 10/10、`native-inbox` 6/6、`reveal` 5/5。全量 `--test-force-exit --test-concurrency=4 test/`：**973 例，881 通过、83 失败、9 跳过**；83 个失败按文件与 v0.1.22 基线完全一致（`computers` 5、`connectors` 3、`device-sources` 3、`files` 3、`gitlab` 1、`hub` 1、`mac-files` 11、`observation-client` 18、`observations` 1、`personal-index` 3、`personal` 6、`repositories` 10、`runtime-takeover` 2、`shots` 1、`source-retention` 12、`worktrees` 3），均为本机既有环境项。全部改动文件 `node --check` 通过；`git diff --check` 干净。
 - 2026-12-21（v0.1.22 发布前）：相关 16 个测试文件 **139/139** 通过（`turn-posts` 6、`live-reply` 12、`task-recovery-ui` 10、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`team-mode` 22、`audit-regressions` 25、`package-root` 1）；`node --check` 改动文件通过；`git diff --check` 干净；`npm pack --dry-run` 117 个文件、版本 0.1.22。
 - 2026-12-21（任务会话结束后不显示交付正文，随 v0.1.22 发布）：`turn-posts` **6/6**；客户端相关 15 个文件 **138/138**（turn-posts、live-reply、task-recovery-ui、ui-polish、client-navigation、parity、snapshot-feed、inbox、kanban、delivery-order、execution-view、task-banner、task-groups、team-mode、audit-regressions）；`node --check plugin/lib/client.js` 通过。
 
@@ -608,7 +640,7 @@ artifact_publish / project_files_write
 
 11. 共享目录写租约只在插件进程内生效，只串行插件派发的写任务；原生协调员、手动终端、其他 DSH 实例或外部程序不受锁保护。跨进程协作仍需用户避免同时写入同一目录。
 12. 任务包与恢复规则对新一轮唤醒立即生效，但已经运行中的会话仍使用创建时冻结的角色提示；新角色提示只对新会话生效。旧任务不会回填历史交付状态，也不应绕过 `review_ready` 直接验收。
-13. 只读任务依赖 DSH 的逐会话权限预设限制 `run_code` 子进程：项目任务会固定到 `read-only`，并在允许修改后恢复原预设；宿主没有权限预设服务或没有 `read-only` 预设时 PTC 会话拒绝执行而不是降级裸跑。平台沙箱的实际覆盖以 DSH 为准（本机 Windows ACL 沙箱为部分边界，不等同完整无网络/无副作用的容器）；插件自身还拒绝写工具、设备写操作和 `run_code` 提权参数，保留共享文件库发布报告。
+13. 任务权限完全跟随 DSH 自己的会话权限：插件不再固定/恢复 DSH 权限预设，不再按任务模式（analysis/review/research 等）拦截写工具、设备写操作或材料副本（见 2.26）。`mode` 只表示任务目的；旧 envelope 里的 `readOnly` 字段重放时被忽略、不展示给模型。DSH 沙箱/权限预设的实际覆盖以 DSH 为准（本机 Windows ACL 沙箱为部分边界，不等同完整无网络/无副作用的容器）；要在某个任务会话里收放权限，用 DSH 会话自己的权限选择。
 
 ## 7. 下次发布步骤
 

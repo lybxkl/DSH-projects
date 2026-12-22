@@ -32,7 +32,6 @@ const DAILY_CARDS = 3
 /** Earlier owner messages whose pictures/files may be carried into a task opened from the current turn. */
 const CONTEXT_MEDIA_MESSAGES_MAX = 8
 import { DISPATCH_MODES, readOnlyMode as readMode, dispatchIntent } from './dispatch-intent.js'
-import { isReadOnlyEnvelope } from './workspace-lease.js'
 import { TEAM_POLICIES, TEAM_REQUESTS, taskComplexity, decideTeam } from './team-policy.js'
 function dispatchMode(mode) {
   if (!DISPATCH_MODES.includes(mode)) throw new Error('mode 必须是 ' + DISPATCH_MODES.join('、'))
@@ -563,7 +562,6 @@ export class Actions {
     const from = this.runnerOf(project, key)
     if (provider === from) return { ok: true, unchanged: true, runner: from }
     if (provider !== 'dsh') {
-      if (isReadOnlyEnvelope(thread.envelope)) throw new Error('这是只读任务，外部执行者拥有原生文件与命令能力，无法保证只读；请在任务里允许修改工作区或保持 DSH 执行')
       if (!this.driver.external) throw new Error('当前环境未开启外部执行')
       const place = placeOf(project, key)
       if (place !== null) {
@@ -1317,23 +1315,6 @@ export class Actions {
     return { ok: true }
   }
 
-  /** Owner explicitly changes whether a task may modify its working directory. Never changes the work category. */
-  setTaskReadOnly({ projectId, threadId, readOnly, expectedTaskRevision }) {
-    const project = this.store.get(projectId)
-    const thread = project.threads.get(threadId)
-    if (!thread) throw new Error('没有这个线程')
-    if (typeof readOnly !== 'boolean') throw new Error('readOnly 必须是布尔值')
-    if (thread.resolved || thread.state === 'done' || thread.state === 'failed') throw new Error('已完成、已失败或已归档的任务不能切换工作区权限')
-    if (thread.heldAt) throw new Error('你正在接手任务，请先交还再切换工作区权限')
-    const key = workerKey(threadId)
-    const status = this.driver.status?.(projectId, key)
-    if (status === 'running' || status === 'queued') throw new Error('任务正在执行或排队，请等这一轮结束再切换工作区权限')
-    this.checkTaskRevision(thread, expectedTaskRevision)
-    const mode = thread.envelope?.mode ?? 'execution'
-    this.store.append(projectId, { type: 'thread.mode', threadId, mode, readOnly, by: { kind: 'human', id: 'owner' }, to: [] })
-    return { ok: true, mode, readOnly, taskRevision: project.seq }
-  }
-
   /** The owner asks Mira to tidy up now (or the host asks for the morning card). */
   miraRun({ projectId, reason = 'owner', note }) {
     const project = this.store.get(projectId)
@@ -1457,11 +1438,9 @@ export class Actions {
     const instructions = [args.title, objective, args.brief, args.note, scope, ...constraints].filter(Boolean).join('\n')
     const intent = dispatchIntent(original) ?? dispatchIntent(instructions)
     const requested = dispatchMode(args.mode === undefined ? (intent ?? (args.related_thread_id ? 'continuation' : 'execution')) : args.mode)
-    const related = args.related_thread_id ? project.threads.get(args.related_thread_id) : undefined
-    const inheritedReadOnly = isReadOnlyEnvelope(related?.envelope)
     const restricted = intent === 'analysis' || dispatchIntent(constraints.join('\n')) === 'analysis'
-    const mode = (restricted || (inheritedReadOnly && intent !== 'implementation')) && !readMode(requested) ? 'analysis' : requested
-    return { version: 1, mode, readOnly: readMode(mode), cutoffSeq: sources.cutoffSeq, objective, scope, constraints,
+    const mode = restricted && !readMode(requested) ? 'analysis' : requested
+    return { version: 1, mode, cutoffSeq: sources.cutoffSeq, objective, scope, constraints,
       acceptance, dependencies, sourceIds: sources.cited.map(c => c.id), contextSourceIds }
   }
 
@@ -1848,25 +1827,14 @@ export class Actions {
       if (mode !== undefined) throw new Error('只有协调员能根据新的用户原话变更任务模式')
       return
     }
-    const { anchor, cutoffSeq, cited, current } = sources
+    if (mode === undefined) return
+    const { anchor, cutoffSeq } = sources
     const plan = target.envelope
     const threshold = plan?.modeSeq ?? plan?.cutoffSeq ?? 0
-    const freshWords = cited.filter(item => Number.isFinite(item.seq) && item.seq > threshold)
-    // One turn may carry several cited messages; read-only intent can live in any fresh one, not only the last anchor.
-    const intent = dispatchIntent((freshWords.length ? freshWords : cited).map(item => item.text).join('\n'))
-    if (mode === undefined && intent !== 'analysis') return
-    const fresh = anchor && (anchor.threadId === null || anchor.threadId === target.id)
-      && cutoffSeq > threshold
-    if (!fresh && mode === undefined) return
+    const fresh = anchor && (anchor.threadId === null || anchor.threadId === target.id) && cutoffSeq > threshold
     if (!fresh) throw new Error('切换模式要引用本任务上次定下模式之后的新用户原话')
-    if (mode === undefined) mode = 'analysis'
-    // Only words newer than the mode being replaced can veto this upgrade; older cited read-only instructions are background.
-    if (!readMode(mode) && (!current || intent !== 'implementation' || freshWords.some(c => dispatchIntent(c.text) === 'analysis'))) {
-      throw new Error('切换到可写模式需要本轮明确要求实施的用户原话；转述、旧消息或仅说继续不算授权')
-    }
-    return { mode, readOnly: readMode(mode), sourceIds: [anchor.id], cutoffSeq }
+    return { mode, sourceIds: [anchor.id], cutoffSeq }
   }
-
   relay(project, key, { toKey, text: body, cite_message_ids, mode }, { agentId, callId } = {}) {
     const from = this.author(project, key)
     // cloud-run-27 #276 (r30): Mira relayed the owner's chat question to the coordinator — who had read it himself — and the

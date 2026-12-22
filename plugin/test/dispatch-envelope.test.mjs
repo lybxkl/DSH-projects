@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ProjectStore, COORDINATOR, workerKey } from '../lib/store.js'
 import { Actions } from '../lib/actions.js'
-import { DISPATCH_MODES, readOnlyMode, dispatchIntent } from '../lib/dispatch-intent.js'
+import { DISPATCH_MODES, dispatchIntent } from '../lib/dispatch-intent.js'
 import { createTools } from '../lib/tools.js'
 
 function setup(t) {
@@ -42,7 +42,7 @@ test('native claim wins over queued B, including cutoff, direct media and the ne
   assert.match(feedback, /模式 analysis/)
   assert.deepEqual(event.envelope.sourceIds, [a.messageId])
   assert.equal(event.envelope.cutoffSeq, a.seq)
-  assert.equal(event.envelope.readOnly, true)
+  assert.equal('readOnly' in event.envelope, false)
   assert.deepEqual(event.materials.map(m => m.messageId), [a.messageId])
   await assert.rejects(f.open('提前派发', { cite_message_ids: [b.messageId] }), /晚于/)
   await f.relay(event.threadId, { text: '补充 A' })
@@ -121,17 +121,33 @@ test('dispatch replay reuses one event, but a separate objective and withdrawn r
 })
 
 test('intent normalizes global read-only restrictions without misreading scoped boundaries', () => {
-  for (const said of ['只分析原因，不要改代码', '只读', '先只读审查一下影响范围，不要修改代码', 'read-only, analyze only', '不要修复按钮，只要解释', '不要修改项目代码，请只分析', 'Do not change code, just explain', 'Do not modify the project, fix nothing']) {
+  for (const said of ['只分析原因，不要改代码', '只读', '只读模式检查一下这个项目', '设为只读，不要改代码', '只读一下代码', '恢复只读权限', '请先只读检查一下', '麻烦先只读看一下', '先只读吧', 'please read only', 'please read-only', 'only read the code, do not change it', 'keep it read-only, just review', '先只读审查一下影响范围，不要修改代码', 'read-only, analyze only', '不要修复按钮，只要解释', '不要修改项目代码，请只分析', 'Do not change code, just explain', 'Do not modify the project, fix nothing']) {
     assert.equal(dispatchIntent(said), 'analysis', said)
   }
-  for (const said of ['请修复按钮，不要修改其他文件', '请继续实施，修完边界后运行相关测试', '请继续刚才的修复', '请审查并修复', '不要修改其他文件，直接修复按钮', "Don't change other files, fix this bug", '别只分析，直接修复', '不要仅仅审查，请直接实施', '不是只读，请直接改代码', '别只做分析，直接改', '不只读代码，直接修复', 'not just analyze, implement the fix', "don't only review, fix it", 'not just read the code, fix it',
+  for (const said of ['请修复按钮，不要修改其他文件', '请继续实施，修完边界后运行相关测试', '请继续刚才的修复', '请审查并修复', '不要修改其他文件，直接修复按钮', "Don't change other files, fix this bug", '别只分析，直接修复', '不要仅仅审查，请直接实施', '不是只读，请直接改代码', '别只做分析，直接改', '不只读代码，直接修复', 'not just analyze, implement the fix', "don't only review, fix it", 'not just read the code, fix it', '修好项目派发子任务的只读权限问题', '子任务权限全是只读，帮我改成可写', '把只读改成可写', '取消子任务的只读限制', '解除只读', 'fix the read-only permission bug', '修复任务只读无法修改的问题',
     '不要修改项目名称，直接修复按钮', '不要修改文件权限，修复按钮', '不要修改代码逻辑，直接修复按钮', "Don't change the config, fix the button", 'Do not modify database.yml, fix the login bug', "Don't change file permissions, fix the button",
     '只要检查通过就修复按钮', '只要审查通过就修复按钮', '只要分析通过就修复按钮', '请修复登录问题，并确认是否通过测试', '请修复这个 bug，确认是否有效', '请修复这个 bug 好吗？']) {
     assert.equal(dispatchIntent(said), 'implementation', said)
   }
-  for (const said of ['继续', '这个修复需要多久', '分析如何优化性能', '先评估再决定是否实施', '改天再聊', '改名不是现在的重点', '可以修复这个按钮吗？', '先确认是否通过测试', '不要修改项目名称', "Don't change the config"]) {
+  for (const said of ['继续', '这个修复需要多久', '分析如何优化性能', '先评估再决定是否实施', '改天再聊', '改名不是现在的重点', '可以修复这个按钮吗？', '先确认是否通过测试', '不要修改项目名称', "Don't change the config", '为什么项目派发的子任务，权限全是只读，我还修改不了？']) {
     assert.equal(dispatchIntent(said), undefined, said)
   }
+})
+
+test('talking about read-only permissions does not dispatch the fix itself as read-only', async t => {
+  const f = setup(t)
+  f.claim(f.say('修好项目派发子任务的只读权限问题'))
+  await f.open('修复只读权限', { mode: 'implementation' })
+  assert.equal(f.opened().envelope.mode, 'implementation')
+  assert.equal('readOnly' in f.opened().envelope, false)
+  f.claim(f.say('把只读改成可写'))
+  await f.open('解除只读限制')
+  assert.equal(f.opened().envelope.mode, 'implementation')
+  assert.equal('readOnly' in f.opened().envelope, false)
+  f.claim(f.say('只读检查一下子任务的权限逻辑'))
+  await f.open('检查权限逻辑', { mode: 'implementation' })
+  assert.equal(f.opened().envelope.mode, 'analysis')
+  assert.equal('readOnly' in f.opened().envelope, false, 'the mode label no longer carries a permission')
 })
 
 test('every supported mode is accepted for a neutral request and read-only modes are normalized', async t => {
@@ -141,8 +157,7 @@ test('every supported mode is accepted for a neutral request and read-only modes
     await f.open('事项' + index, { mode, scope: '本次范围内的内容', constraints: ['不要修改其他文件'], acceptance: ['给出明确结果'], dependencies: [] })
     const envelope = f.opened().envelope
     assert.equal(envelope.mode, mode)
-    assert.equal(envelope.readOnly, readOnlyMode(mode))
-    assert.equal(envelope.readOnly, ['analysis', 'review', 'research'].includes(mode))
+    assert.equal('readOnly' in envelope, false, 'DSH owns permission; the envelope only names the work mode')
     assert.equal(envelope.scope, '本次范围内的内容')
     assert.deepEqual(envelope.constraints, ['不要修改其他文件'])
     assert.deepEqual(envelope.acceptance, ['给出明确结果'])
@@ -156,47 +171,52 @@ test('a scoped prohibition stays implementation, while a global read-only instru
   const f = setup(t)
   f.claim(f.say('请修复按钮，不要修改其他文件'))
   await f.open('修按钮', { mode: 'implementation' })
-  assert.equal(f.opened().envelope.mode, 'implementation'); assert.equal(f.opened().envelope.readOnly, false)
+  assert.equal(f.opened().envelope.mode, 'implementation'); assert.equal('readOnly' in f.opened().envelope, false)
   f.claim(f.say('只分析原因，不要改代码'))
   await f.open('查原因', { mode: 'implementation' })
-  assert.equal(f.opened().envelope.mode, 'analysis'); assert.equal(f.opened().envelope.readOnly, true)
+  assert.equal(f.opened().envelope.mode, 'analysis'); assert.equal('readOnly' in f.opened().envelope, false)
 })
-test('envelope covers all modes, explicit fields, dependency validation and readonly inheritance', async t => {
+test('envelope covers all modes, explicit fields, dependency validation and mode relays without any permission flag', async t => {
   const f = setup(t)
-  f.claim(f.say('只调研，不改代码', ['pdf']))
-  await f.open('只读原任务', { mode: 'analysis' })
+  const opening = f.say('只调研，不改代码', ['pdf'])
+  f.claim(opening)
+  await f.open('分析原任务', { mode: 'analysis' })
   const ro = f.opened()
-  assert.deepEqual(Object.keys(ro.envelope).sort(), ['acceptance', 'constraints', 'contextSourceIds', 'cutoffSeq', 'dependencies', 'mode', 'objective', 'readOnly', 'scope', 'sourceIds', 'version'])
-  assert.equal(ro.envelope.version, 1); assert.equal(ro.envelope.readOnly, true)
+  assert.deepEqual(Object.keys(ro.envelope).sort(), ['acceptance', 'constraints', 'contextSourceIds', 'cutoffSeq', 'dependencies', 'mode', 'objective', 'scope', 'sourceIds', 'version'])
+  assert.equal(ro.envelope.version, 1); assert.equal(ro.envelope.mode, 'analysis')
   await assert.rejects(f.open('依赖不存在', { dependencies: ['t_missing'] }), /dependencies/)
   await assert.rejects(f.open('非法模式', { mode: 'invalid' }), /mode 必须是/)
+  // A related task is an independent task: the old task's mode is not a permission to inherit, so an explicit implementation stays implementation.
   f.claim(f.say('接着做下一步'))
-  await f.open('接续只读不应变写入', { related_thread_id: ro.threadId, mode: 'implementation' })
-  assert.equal(f.opened().envelope.mode, 'analysis')
-  assert.equal(f.opened().envelope.readOnly, true)
-  await assert.rejects(f.relay(ro.threadId, { cite_message_ids: ['latest'], mode: 'implementation' }), /明确要求实施/)
+  await f.open('接续任务', { related_thread_id: ro.threadId, mode: 'implementation' })
+  assert.equal(f.opened().envelope.mode, 'implementation')
+  // Switching the mode on an existing task needs fresh words; the platform only changes the label, not permissions.
+  await assert.rejects(f.relay(ro.threadId, { cite_message_ids: [opening.messageId], mode: 'implementation' }), /切换模式要引用/)
   const go = f.say('请开始实施，修复登录问题，完成后运行相关测试')
   f.claim(go)
   const receipt = await f.relay(ro.threadId, { cite_message_ids: ['latest'], mode: 'implementation' })
   assert.match(receipt, /模式 implementation/)
-  assert.deepEqual(f.relayed().modeChange, { mode: 'implementation', readOnly: false, sourceIds: [go.messageId], cutoffSeq: go.seq })
+  assert.deepEqual(f.relayed().modeChange, { mode: 'implementation', sourceIds: [go.messageId], cutoffSeq: go.seq })
   await assert.rejects(f.open('错误依赖', { dependencies: [ro.threadId], mode: 'analysis', objective: '', scope: 'x' }), /objective/)
   const target = () => f.project.threads.get(ro.threadId)
-  assert.equal(target().envelope.mode, 'implementation'); assert.equal(target().envelope.readOnly, false); assert.equal(target().envelope.modeSeq, go.seq)
+  assert.equal(target().envelope.mode, 'implementation'); assert.equal('readOnly' in target().envelope, false); assert.equal(target().envelope.modeSeq, go.seq)
   assert.equal(f.project.threads.size, 2, 'invalid follow-ups created no additional tasks')
   assert.match(await f.relay(ro.threadId, { cite_message_ids: ['latest'], mode: 'implementation' }), /未重复发送/)
-  assert.throws(() => f.actions.relay(f.project, workerKey(ro.threadId), { toKey: workerKey(ro.threadId), text: '偷偷改成写入', mode: 'implementation' }), /只有协调员/)
+  assert.throws(() => f.actions.relay(f.project, workerKey(ro.threadId), { toKey: workerKey(ro.threadId), text: '偷偷改成实施', mode: 'implementation' }), /只有协调员/)
+  // A new read-only-sounding message without an explicit mode no longer silently rewrites the task mode or blocks writes.
   const stop = f.say('先只读审查一下影响范围，不要修改代码')
   f.claim(stop)
-  const restricted = await f.relay(ro.threadId, { cite_message_ids: ['latest'] })
-  assert.match(restricted, /模式 analysis/); assert.equal(target().envelope.readOnly, true); assert.equal(target().envelope.modeSeq, stop.seq)
-  await assert.rejects(f.relay(ro.threadId, { text: '用旧消息再次切回实施', cite_message_ids: [go.messageId], mode: 'implementation' }), /切换模式要引用/)
+  const plain = await f.relay(ro.threadId, { cite_message_ids: ['latest'] })
+  assert.equal(plain.mode, undefined)
+  assert.equal(target().envelope.mode, 'implementation'); assert.equal('readOnly' in target().envelope, false)
   const again = f.say('请继续实施，修完边界后运行相关测试以确保修复有效')
   f.claim(again)
-  await f.relay(ro.threadId, { cite_message_ids: ['latest'], mode: 'implementation' })
-  assert.equal(target().envelope.mode, 'implementation'); assert.equal(target().envelope.modeSeq, again.seq)
+  await f.relay(ro.threadId, { cite_message_ids: ['latest'], mode: 'analysis' })
+  assert.equal(target().envelope.mode, 'analysis')
+  assert.equal(target().relays.findLast(item => item.id === f.relayed().relayId).previousEnvelope.mode, 'implementation')
   await f.actions.removeRelay({ projectId: f.projectId, relayId: f.relayed().relayId })
-  assert.equal(target().envelope.mode, 'analysis'); assert.equal(target().envelope.readOnly, true); assert.equal(target().envelope.modeSeq, stop.seq)
+  assert.equal(target().envelope.mode, 'implementation'); assert.equal('readOnly' in target().envelope, false)
   const replay = f.load().get(f.projectId)
-  assert.equal(replay.threads.get(ro.threadId).envelope.mode, 'analysis'); assert.equal(replay.threads.get(ro.threadId).envelope.modeSeq, stop.seq)
+  assert.equal(replay.threads.get(ro.threadId).envelope.mode, 'implementation')
+  assert.equal(replay.threads.get(ro.threadId).envelope.modeSeq, go.seq)
 })
