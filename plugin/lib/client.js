@@ -5742,10 +5742,41 @@ window.__ModuleLoader__.load({
 			const deliveryKeys = [...new Set([messageId ? `message:${messageId}` : null, receiptRequestId ? `request:${receiptRequestId}` : null, suppliedRequestId ? `request:${suppliedRequestId}` : null].filter(Boolean))];
 			return { id: info.id, text, files, ...(deliveryKeys.length ? { deliveryKeys } : {}) };
 		}
-		function DeliveredFiles({ files }) {
+		/** Normalise a project-relative path before matching a delivery's file_paths against published records. */
+		function deliveredPathKey(path) {
+			return String(path ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/{2,}/g, "/");
+		}
+		/** The newest published record for one delivered path, or null when this snapshot does not know that file yet. */
+		function deliveredFileRecord(path, project) {
+			const want = deliveredPathKey(path), files = Array.isArray(project?.files) ? project.files : [];
+			if (!want || !files.length) return null;
+			let best = null;
+			for (const file of files) {
+				if (!file || deliveredPathKey(file.path) !== want) continue;
+				if (!best || (Number(file.revision) || 0) > (Number(best.revision) || 0)) best = file;
+			}
+			return best;
+		}
+		/**
+		 * What the owner sees under a delivery: compact file chips, one per delivered file. The repeating directory
+		 * prefix lives in the tooltip instead of taking one line per file; the file name is what the owner scans for.
+		 * A chip opens the same preview as the 交付 tab when the project snapshot still knows that published version.
+		 */
+		function DeliveredFiles({ files, project }) {
 			if (!files?.length) return null;
-			return h("div", { className: "mp4-posted-files", "aria-label": "交付文件" }, h("span", { className: "mp4-posted-files-label" }, `交付文件（${files.length}）`),
-				files.map((path, i) => h("span", { key: i, className: "mp4-posted-file" }, path)));
+			const label = `交付文件（${files.length}）`;
+			return h("div", { className: "mp4-posted-files", role: "group", "aria-label": label },
+				h("span", { className: "mp4-posted-files-label" }, label),
+				files.map((path, i) => {
+					const full = String(path ?? ""), parts = full.split(/[\\/]/).filter(Boolean);
+					const name = parts.length ? parts[parts.length - 1] : full;
+					const info = fileTypeInfo({ path: full }), file = deliveredFileRecord(full, project);
+					const className = "mp4-posted-file mp4-ft-" + info.tone;
+					const content = [h(Icon, { key: "type", name: info.icon, size: 15 }), h("span", { key: "name", className: "mp4-posted-file-name" }, name)];
+					return file
+						? h("button", { key: i, type: "button", className, title: full, "aria-label": "预览 " + name, onClick: () => { if (!openDocTab(project.id, file)) window.open(fileURL(project.id, file.id, file.revision), "_blank", "noopener"); } }, content)
+						: h("span", { key: i, className, title: full }, content);
+				}));
 		}
 		function CompleteDeliveryView({ block }) {
 			const info = toolBlockInfo(block), raw = toolBlockRaw(block), args = toolArgs(block);
@@ -5870,13 +5901,15 @@ window.__ModuleLoader__.load({
 		 */
 		function TurnPostsTail({ turn, sessionId }) {
 			const posts = useTurnPosts(turn, sessionId);
+			// The project snapshot resolves each delivered path to its published file, so a chip can open the preview.
+			const task = useTaskOf(sessionId);
 			if (!turn || turn.status !== "closed" || !posts.length) return null;
 			const n = turn.turn, flow = `[data-chat-flow]:has([data-mp4-posts="${n}"]) [data-chat-turn="${n}"]`, scope = `${flow}[data-chat-flow-kind="tool-call"]`;
 			// Words it also wrote outside post_message became DSH's answer row: in a thread those were never for the owner, and
 			// they repeat the post, so only the post shows (the work above still holds every step).
 			return h("div", { className: "mp4-turnposts", "data-mp4-posts": n },
 				h("style", null, `${scope} .mp4-posted{display:none}${scope} .mp4-posted-short{display:block}${flow}[data-chat-flow-kind="assistant-step"]:not([data-turn-process-member]){display:none}`),
-				posts.map(p => h("div", { key: p.id, className: "mp4-posted" }, h(RichText, { text: p.text, members: [] }), h(DeliveredFiles, { files: p.files }))));
+				posts.map(p => h("div", { key: p.id, className: "mp4-posted" }, h(RichText, { text: p.text, members: [] }), h(DeliveredFiles, { files: p.files, project: task.project }))));
 		}
 		// The project assistant's own tools, one line each in its conversation.
 		function OpenThreadView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "tasks" }, a.title ? `开了任务「${a.title}」` : "正在开任务…"); }
@@ -7179,7 +7212,7 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-trig-button{background:none;border:0;font:inherit;text-align:left;cursor:pointer;color:inherit}.mp4-trig-button:hover .mp4-trig-title{color:var(--mp4-fg)}.mp4-trig-chev{flex:none;display:inline-flex;color:var(--mp4-fg3);transition:transform 250ms ease-out}.mp4-trig-button[aria-expanded="true"] .mp4-trig-chev{transform:rotate(90deg)}
 .mp4-trig-more{margin:0 0 8px 20px}.mp4-trig-list{margin:4px 0 0;padding-left:12px}.mp4-trig-item{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;min-width:0}.mp4-trig-item .mp4-clampbox{flex:1;min-width:0}.mp4-trig-files{flex-basis:100%;font-size:14px;color:var(--mp4-fg3);overflow-wrap:anywhere}
 .mp4-posted{font-size:14px;line-height:1.75;padding:4px 0}.mp4-posted-short{display:none}.mp4-turnposts{display:flex;flex-direction:column;gap:12px;margin-bottom:8px}
-.mp4-posted-files{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-top:6px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-posted-files-label{flex:none}.mp4-posted-file{min-width:0;overflow-wrap:anywhere;color:var(--mp4-fg2)}
+.mp4-posted-files{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:12px;font-size:13px;line-height:20px;color:var(--mp4-fg3)}.mp4-posted-files-label{flex:none;width:100%;margin-bottom:1px;font-size:12px;line-height:18px;color:var(--mp4-fg3)}.mp4-posted-file{display:inline-flex;align-items:center;gap:5px;box-sizing:border-box;max-width:100%;min-width:0;margin:0;padding:3px 10px 3px 8px;border:.5px solid var(--mp4-hair2);border-radius:8px;background:var(--dsw-alias-bg-layer-1,var(--mp4-bg,#fff));color:var(--mp4-fg);font:inherit;line-height:20px;text-align:left;text-decoration:none}button.mp4-posted-file{cursor:pointer;appearance:none;-webkit-appearance:none;transition:background-color 120ms ease,border-color 120ms ease}button.mp4-posted-file:hover{background:var(--mp4-hover);border-color:color-mix(in srgb,var(--ft-tone) 30%,var(--mp4-hair2))}button.mp4-posted-file:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px}.mp4-posted-file>svg{flex:none;color:color-mix(in srgb,var(--ft-tone) 72%,var(--mp4-fg))}.mp4-posted-file-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp4-ask{border:.5px solid var(--mp4-hair2);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;max-width:560px;font-size:14px;background:var(--mp4-bg);line-height:24px}
 .mp4-ask-done{border-color:var(--mp4-hair);font-size:14px;color:var(--mp4-fg2);display:block;line-height:24px}
 .mp4-dock-asks{display:flex;flex-direction:column;gap:8px;padding:12px max(var(--dsh-composer-side-clearance,16px),calc((100% - var(--dsh-composer-card-max-width,712px))/2)) 8px;background:linear-gradient(to bottom,transparent,var(--mp4-bg) 12px)}.mp4-dock-asks .mp4-ask{max-width:none;box-shadow:none}
@@ -7814,6 +7847,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.taskEnvelopeView = taskEnvelopeView; exports.taskRecovery = taskRecovery; exports.taskCommand = taskCommand; exports.taskCommandState = taskCommandState;
+		exports.DeliveredFiles = DeliveredFiles; exports.deliveredFileRecord = deliveredFileRecord; exports.deliveredPathKey = deliveredPathKey;
 		exports.fileTypeInfo = fileTypeInfo; exports.fileMetaItems = fileMetaItems; exports.excerptOf = excerptOf; exports.thumbFor = thumbFor; exports.recentTasks = recentTasks; exports.sidebarProjects = sidebarProjects; exports.sidebarProjectLocation = sidebarProjectLocation; exports.abnormalTitle = abnormalTitle; exports.abnormalMessage = abnormalMessage; exports.PAGE_VIEWS = PAGE_VIEWS; exports.pageViewURL = pageViewURL; exports.projectContextItems = projectContextItems;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;

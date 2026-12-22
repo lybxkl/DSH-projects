@@ -4,13 +4,14 @@
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.23`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.24`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.23`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.23`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.23
+- 最新发布：`v0.1.24`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.24`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.24
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.24 内容：任务会话尾部「交付文件（N）」从逐行完整路径改为紧凑文件标签：类型色图标 + 文件名，完整路径放进悬停提示；任务会话通过项目快照匹配已发布记录，点击标签可打开与右栏「交付」相同的预览（见 2.27）
 - v0.1.23 内容：任务权限交还 DSH：去掉插件自管的只读/可写（不再固定/恢复会话权限预设、不再按任务模式拦写工具、任务右栏「工作区权限」切换删除，模式只表示任务目的），并修掉提到「只读」就把修复请求误派成只读的意图判定（见 2.26）
 - v0.1.22 内容：修复任务会话结束后中间不显示交付正文：改为订阅 DSH 聊天快照，从 tool-call 节点（含 `run_code` 的 PTC 子调用）读取成功的 `post_message` / `complete_delivery`，显示在轮次尾部；失败、未确认和重复回执不显示（见 2.25）
 - v0.1.21 内容：智能体团队协作开关：个人助理「助理与模型」与项目设置（成员/任务右栏）都能选跟随 DSH 默认/开启/关闭，按任务与成员真正写入 DSH `agentTeams`，宿主没有该服务时整块隐藏而不是保存失败；个人助理可用团队任务工具按开关门禁；新增 `hub_set_team`；派单可按项目策略与任务复杂度决定新任务是否开启（`auto` 只向上提升，不覆盖按助理设的开关），唤醒文本跟随当前开关（见 2.24）
@@ -467,6 +468,20 @@ DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，�
 
 测试更新：`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10 等改为验证「插件不设权限、只跟随 DSH」：analysis 任务的 envelope 不含 `readOnly`、插件工具/原生工具不被插件按只读拦截、driver 不调用 permissionPresets、旧 `readOnly`/`thread.sandbox` 数据被忽略且不展示。
 
+### 2.27 交付正文里的文件列表改为紧凑文件标签（2026-12-22，v0.1.24）
+
+现象：任务会话尾部的「交付文件（N）」把 `file_paths` 原样逐行打印，4 个文件把相同的 `deliverables/…/` 目录前缀重复 4 遍，又长又难扫。
+
+改动（只改 `plugin/lib/client.js` 的渲染与样式，后端数据不变）：
+- `DeliveredFiles` 改为每个文件一个圆角标签：按扩展名显示五类低饱和色（文档蓝、表格绿、演示橙、媒体紫、其他灰蓝）的类型图标 + 只显示文件名（basename），完整相对路径保留在 `title` 提示里；「交付文件（N）」作为标签组的小标题独占一行。
+- 任务会话尾部的 `TurnPostsTail` 通过 `useTaskOf(sessionId)` 拿到已加载的项目快照，把 `project` 传给标签；`deliveredFileRecord(path, project)` 先规范化斜杠、`./`、首尾空白，再按 `revision` 取同路径最新已发布记录。匹配到记录的标签是可访问的 `<button>`，点击走 `openDocTab(project.id, file)` 打开与「交付」页相同的预览（失败回退到文件 URL）；项目快照未加载或查不到记录时仍是带完整路径提示的 `<span>`，不伪造链接。
+- `CompleteDeliveryView` 里折叠工作内的副本共用 `DeliveredFiles`，没有项目信息时同样显示文件名标签；会话尾部存在时它仍按原规则隐藏。
+- CSS：`.mp4-posted-files` 换行排列标签，`.mp4-posted-file` 单行胶囊（`inline-flex`、8px 圆角、半像素描边、类型色图标），文件名超长省略并保留 tooltip；按钮有 hover 描边/背景与 `focus-visible` 焦点环，沿用已定义的 `--ft-tone` 五类颜色。
+- 数据流：交付事件的 `file_paths` 仍是路径字符串，不新增或改写任何项目事件/文件；标签的点击能力只依赖已存在的 `project.files`（`id`/`revision`/`path`），不改变交付、验收或预览接口。
+- 新增 `plugin/test/posted-files.test.mjs` 4 例：截图中的 4 个文件只显示文件名且完整路径在 `title`、类型色/图标正确、重复目录不出现在可见文字中；匹配记录变按钮、未知记录保持 span；路径规范化与取最新 revision；源码/CSS 规则与尾部传参。
+
+验证：`posted-files` 4/4、`turn-posts` 6/6；客户端相关 10 个文件 **76/76**；`node --check plugin/lib/client.js`、`git diff --check` 通过。随 v0.1.24 发布；仅客户端改动，热更新或刷新页面即可生效，无需重启后端。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -553,6 +568,7 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+- 2026-12-22（交付正文文件标签，随 v0.1.24 发布）：新增 `posted-files` **4/4**；连同 `turn-posts` 6、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`task-recovery-ui` 9、`live-reply` 12、`file-cards` 10、`package-root` 1，共 10 个文件 **76/76** 通过；`node --check plugin/lib/client.js`、`git diff --check` 干净。无头 Chrome 离线截图未能出图（环境限制），真实 GUI 的视觉效果以用户刷新后的实际界面为准；后端未改、不新增或改写项目数据。
 - 2026-12-22（v0.1.23 发布前）：相关 30 个测试文件 **283/283** 通过（`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10、`protocol` 13、`team-mode` 22、`dispatch-materials` 31、`task-experience` 12、`complete-delivery` 7、`turn-posts` 6、`live-reply` 12、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`task-model` 21、`members` 10、`model-effort` 10、`package-root` 1、`external-runtime` 6）；两处 `package.json` 均为 0.1.23；`node --check` 15 个改动 JS 文件通过；`git diff --check` 干净；`npm pack --dry-run` 117 个文件、版本 0.1.23。
 - 2026-12-22（任务权限交还 DSH，随 v0.1.23 发布）：相关 30 个测试文件 **283/283** 通过（29 个核心相关文件 **277/277**：`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10、`protocol` 13、`team-mode` 22、`dispatch-materials` 31、`task-experience` 12、`complete-delivery` 7、`turn-posts` 6、`live-reply` 12、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`task-model` 21、`members` 10、`model-effort` 10、`package-root` 1；另 `external-runtime` 6/6）；`task-runner` 9/9、`v4-native` 23/23、`navigation` 5/5、`mira` 37/37、`dispatch-context` 10/10、`native-inbox` 6/6、`reveal` 5/5。全量 `--test-force-exit --test-concurrency=4 test/`：**973 例，881 通过、83 失败、9 跳过**；83 个失败按文件与 v0.1.22 基线完全一致（`computers` 5、`connectors` 3、`device-sources` 3、`files` 3、`gitlab` 1、`hub` 1、`mac-files` 11、`observation-client` 18、`observations` 1、`personal-index` 3、`personal` 6、`repositories` 10、`runtime-takeover` 2、`shots` 1、`source-retention` 12、`worktrees` 3），均为本机既有环境项。全部改动文件 `node --check` 通过；`git diff --check` 干净。
 - 2026-12-21（v0.1.22 发布前）：相关 16 个测试文件 **139/139** 通过（`turn-posts` 6、`live-reply` 12、`task-recovery-ui` 10、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`team-mode` 22、`audit-regressions` 25、`package-root` 1）；`node --check` 改动文件通过；`git diff --check` 干净；`npm pack --dry-run` 117 个文件、版本 0.1.22。
