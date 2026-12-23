@@ -20,9 +20,18 @@ test('recent conversations hide accepted and archived tasks even before the reso
   assert.deepEqual(client.recentTasks(snap).map(({ t }) => t.id), ['working', 'review'])
 })
 
-test('recent conversations stay ordered and capped at five', () => {
+test('recent conversations stay ordered, show five by default, and disclose all the rest on request', () => {
   const snap = { projects: [{ id: 'p_1', threads: Array.from({ length: 7 }, (_, i) => ({ id: `t_${i}`, state: 'working', updatedAt: i })) }] }
   assert.deepEqual(client.recentTasks(snap).map(({ t }) => t.id), ['t_6', 't_5', 't_4', 't_3', 't_2'])
+  assert.deepEqual(client.recentTasks(snap, Infinity).map(({ t }) => t.id), ['t_6', 't_5', 't_4', 't_3', 't_2', 't_1', 't_0'])
+  assert.deepEqual(client.recentTasks(snap, 2).map(({ t }) => t.id), ['t_6', 't_5'])
+  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(source, /const recentAll = recentTasks\(snap, Infinity\)/)
+  assert.match(source, /const recent = recentAll\.slice\(0, 5\), olderRecent = recentAll\.slice\(5\)/)
+  assert.match(source, /className: "mp-workspace-more mp-workspace-recent-more", hidden: olderRecent\.length === 0/)
+  assert.match(source, /查看更多（\$\{olderRecent\.length\}）/)
+  assert.match(source, /收起旧对话/)
+  assert.match(source, /olderRecent\.map\(recentRow\)/)
 })
 
 const day = 24 * 60 * 60_000

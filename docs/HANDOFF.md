@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-22
+更新时间：2026-12-23
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.24`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.25`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.24`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.24`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.24
+- 最新发布：`v0.1.25`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.25`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.25
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.25 内容：测试临时目录隔离与清理（每个测试进程独立沙盒、退出后自动清理，修复 computers 测试清理顺序与子进程残留，并清理本机 Temp 历史残留约 168 MB）；侧栏「最近」新增「查看更多（N）」，默认保留 5 条，展开后显示其余全部对话（见 2.28、2.29）
 - v0.1.24 内容：任务会话尾部「交付文件（N）」从逐行完整路径改为紧凑文件标签：类型色图标 + 文件名，完整路径放进悬停提示；任务会话通过项目快照匹配已发布记录，点击标签可打开与右栏「交付」相同的预览（见 2.27）
 - v0.1.23 内容：任务权限交还 DSH：去掉插件自管的只读/可写（不再固定/恢复会话权限预设、不再按任务模式拦写工具、任务右栏「工作区权限」切换删除，模式只表示任务目的），并修掉提到「只读」就把修复请求误派成只读的意图判定（见 2.26）
 - v0.1.22 内容：修复任务会话结束后中间不显示交付正文：改为订阅 DSH 聊天快照，从 tool-call 节点（含 `run_code` 的 PTC 子调用）读取成功的 `post_message` / `complete_delivery`，显示在轮次尾部；失败、未确认和重复回执不显示（见 2.25）
@@ -482,6 +483,35 @@ DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，�
 
 验证：`posted-files` 4/4、`turn-posts` 6/6；客户端相关 10 个文件 **76/76**；`node --check plugin/lib/client.js`、`git diff --check` 通过。随 v0.1.24 发布；仅客户端改动，热更新或刷新页面即可生效，无需重启后端。
 
+### 2.28 测试临时目录隔离与历史残留清理（2026-12-23，v0.1.25）
+
+现象：Windows 系统临时目录（`C:\Users\20182\AppData\Local\Temp`）下累积了 4,630 个 `mira-*` / `dshc-*` 测试夹具、日志与脚本，约 168 MB，导致临时目录膨胀。
+
+原因：
+- 多个测试文件的 helper 只 `mkdtempSync`、未登记清理；另有 helper 把目录清理登记在关闭 SQLite / 客户端之前，Windows 上文件仍被占用时 `rmSync` 失败或只删掉一部分。
+- `computers.test.mjs` 的 `world()` 先登记根目录 `rmSync`、用例后登记子进程 `kill`，清理顺序导致根目录删除失败并使测试进程不退出；遗留的 `computer/main.mjs mcp` 子进程继续以 `ai-work` 为 cwd，锁住目录，也解释了 EPERM/EBUSY。
+- `task-access.test.mjs` 删除根目录后，未停止的 Driver 异步回调重新创建项目事件目录，形成空壳夹具。
+- 此前超时或后台运行的测试进程未被完整终止，历次运行的残留持续累积。
+
+修复：
+- `plugin/test/setup.mjs`：每个测试子进程把 `TMPDIR` / `TEMP` / `TMP` 指向真实系统临时目录下的独立 `mira-test-run-*` 沙盒；所有测试夹具、临时文件和子进程临时数据都落入该沙盒，正常退出时先尝试同步删除。
+- `plugin/test/temp-cleanup.mjs`：setup 同时启动 detached 清理助手，等测试进程真正退出（释放 SQLite / 文件句柄）后再删沙盒，覆盖 `rmSync` 因打开句柄失败的场景；强制退出或崩溃也能清理，且不会阻止测试进程退出。
+- `plugin/test/computers.test.mjs`：`world()` 用 `keep(child)` 跟踪它启动的子进程，after 钩子先 `SIGKILL` 这些子进程，再带重试删除根目录，消除清理顺序造成的失败与挂起。
+- 已清理本机系统临时目录下 4,630 个历史测试残留（约 168 MB），并终止 21 棵此前遗留的插件测试进程树（共 60 个进程）；真实插件数据与运行时目录未动。
+
+验证：`task-access` 4/4（此前每次新增 4 个残留）；带未关闭 SQLite 句柄的最小用例退出后沙盒也被删除；`computers` 52 例（41 通过、4 个既有环境失败、7 跳过）正常退出且无残留；`protocol` 13/13、`hub` 13/14、`hub-about` 16/16、`mira` 37/37、`personal` 10/16、`observation-client` 2/20、`device-sources` 8/11、`files` 10/13、`personal-index` 12/15 全部正常退出，失败与本机既有环境基线一致。全部运行结束后 Temp 中无 `mira-*`、`dshc-*`、`dispatch-envelope-*` 残留，也无 `mira-test-run-*` 沙盒。`node --check` setup / temp-cleanup / computers.test 通过，`git diff --check` 干净。随 v0.1.25 发布。
+
+### 2.29 「最近」对话支持查看更多（2026-12-23，v0.1.25）
+
+现象：侧栏「最近」只渲染前 5 个未结束的任务，第 6 个以后没有任何入口可看。
+
+改动（`plugin/lib/client.js`）：
+- `recentTasks(snap, limit = 5)` 增加可选上限参数（默认仍为 5，保持既有导出行为）；侧栏先取全部未结束任务排序，前 5 条直接显示，其余放进与「项目」同款的 `<details class="mp-workspace-more mp-workspace-recent-more">` 折叠区。
+- 折叠区标题为 `查看更多（N）`，展开后显示全部剩余对话；展开时标题切换为「收起旧对话」，再次点击收起；不足 6 条时折叠区隐藏。
+- 复用 `recentRow` 渲染，展开后的对话仍有相同的状态图标、项目/状态提示与异常停止徽标，点击直接打开对应任务；实时更新时折叠区保持挂载以保留展开状态。
+
+验证：`client-navigation`/`ui-polish`/`turn-posts`/`task-banner` 共 **29/29** 通过（含新增的使用 `Infinity` 取出全部排序结果、5 条默认上限与折叠区渲染断言）；`node --check plugin/lib/client.js`、`git diff --check` 通过。只改前端与测试，随 v0.1.25 发布。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -568,6 +598,9 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+- 2026-12-23（v0.1.25 发布前）：相关 6 个测试文件 **34/34** 通过（`client-navigation` 13、`ui-polish` 4、`turn-posts` 6、`task-banner` 6、`task-access` 4、`package-root` 1）；两处 `package.json` 均为 0.1.25；`npm run test:package` 1/1；`npm pack --dry-run` 117 个文件、版本 0.1.25；`node --check`（`client.js`、`setup.mjs`、`temp-cleanup.mjs`、`computers.test.mjs`）通过；`git diff --check` 干净；测试后 Temp 无 `mira-*` / `dshc-*` / `dispatch-envelope-*` 残留。
+- 2026-12-23（最近对话查看更多，随 v0.1.25 发布）：`client-navigation`、`ui-polish`、`turn-posts`、`task-banner` **29/29** 通过；`node --check plugin/lib/client.js`、`git diff --check` 通过。
+- 2026-12-23（测试临时目录隔离与清理，随 v0.1.25 发布）：`task-access` 4/4；带未关闭 SQLite 句柄的用例、`computers`（41 通过 / 4 既有环境失败 / 7 跳过）、`protocol` 13/13、`hub` 13/14、`hub-about` 16/16、`mira` 37/37、`personal` 10/16、`observation-client` 2/20、`device-sources` 8/11、`files` 10/13、`personal-index` 12/15 均正常退出；结束后 Temp 无 `mira-*` / `dshc-*` / `dispatch-envelope-*` 与 `mira-test-run-*` 沙盒残留；`node --check` 三个改动文件与 `git diff --check` 通过。
 - 2026-12-22（交付正文文件标签，随 v0.1.24 发布）：新增 `posted-files` **4/4**；连同 `turn-posts` 6、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`task-recovery-ui` 9、`live-reply` 12、`file-cards` 10、`package-root` 1，共 10 个文件 **76/76** 通过；`node --check plugin/lib/client.js`、`git diff --check` 干净。无头 Chrome 离线截图未能出图（环境限制），真实 GUI 的视觉效果以用户刷新后的实际界面为准；后端未改、不新增或改写项目数据。
 - 2026-12-22（v0.1.23 发布前）：相关 30 个测试文件 **283/283** 通过（`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10、`protocol` 13、`team-mode` 22、`dispatch-materials` 31、`task-experience` 12、`complete-delivery` 7、`turn-posts` 6、`live-reply` 12、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`task-model` 21、`members` 10、`model-effort` 10、`package-root` 1、`external-runtime` 6）；两处 `package.json` 均为 0.1.23；`node --check` 15 个改动 JS 文件通过；`git diff --check` 干净；`npm pack --dry-run` 117 个文件、版本 0.1.23。
 - 2026-12-22（任务权限交还 DSH，随 v0.1.23 发布）：相关 30 个测试文件 **283/283** 通过（29 个核心相关文件 **277/277**：`dispatch-envelope` 10、`task-access` 4、`task-recovery-ui` 9、`driver-reliability` 17、`audit3-regressions` 6、`runtime-protocol` 8、`workspace-lease` 5、`prompt-audit` 10、`protocol` 13、`team-mode` 22、`dispatch-materials` 31、`task-experience` 12、`complete-delivery` 7、`turn-posts` 6、`live-reply` 12、`ui-polish` 4、`client-navigation` 13、`parity` 12、`snapshot-feed` 5、`inbox` 11、`kanban` 2、`delivery-order` 4、`execution-view` 2、`task-banner` 6、`task-groups` 4、`task-model` 21、`members` 10、`model-effort` 10、`package-root` 1；另 `external-runtime` 6/6）；`task-runner` 9/9、`v4-native` 23/23、`navigation` 5/5、`mira` 37/37、`dispatch-context` 10/10、`native-inbox` 6/6、`reveal` 5/5。全量 `--test-force-exit --test-concurrency=4 test/`：**973 例，881 通过、83 失败、9 跳过**；83 个失败按文件与 v0.1.22 基线完全一致（`computers` 5、`connectors` 3、`device-sources` 3、`files` 3、`gitlab` 1、`hub` 1、`mac-files` 11、`observation-client` 18、`observations` 1、`personal-index` 3、`personal` 6、`repositories` 10、`runtime-takeover` 2、`shots` 1、`source-retention` 12、`worktrees` 3），均为本机既有环境项。全部改动文件 `node --check` 通过；`git diff --check` 干净。

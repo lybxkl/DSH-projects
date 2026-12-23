@@ -62,11 +62,12 @@ async function world(t, options = {}) {
   driver.external = external
   const gateway = new DeviceGateway({ computers, program: computers.program, devices: [], logger })
   const port = await gateway.listen(0)
-  const links = []
+  const links = [], children = new Set()
   t.after(async () => {
+    for (const child of children) { try { child.kill('SIGKILL') } catch {} }
     for (const link of links) link.stop()
     driver.stop(); await external.stop(); computers.stop(); gateway.server.closeAllConnections?.(); await gateway.close()
-    rmSync(root, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const { projectId } = actions.createProject({ name: '电脑项目' })
   const base = `http://127.0.0.1:${port}`
@@ -85,7 +86,9 @@ async function world(t, options = {}) {
     driver.slots.get(`${projectId}|${workerKey(threadId)}`) && clearTimeout(driver.slots.get(`${projectId}|${workerKey(threadId)}`).timer)
     return { threadId, key: workerKey(threadId), thread: () => store.get(projectId).threads.get(threadId) }
   }
-  return { root, store, hubStore, driver, actions, files, blobs, computers, external, gateway, tools, projectId, base, port, add, task, project: () => store.get(projectId) }
+  // Children that hold the world's working directory open must be stopped before its root is removed.
+  const keep = child => { children.add(child); return child }
+  return { root, store, hubStore, driver, actions, files, blobs, computers, external, gateway, tools, projectId, base, port, add, task, project: () => store.get(projectId), keep }
 }
 
 /** Speaks to the tool server (tools.mjs) the way an agent does. */
@@ -193,7 +196,7 @@ test('installed without a code, the program waits by itself and goes online when
   assert.match(said.out, new RegExp(`找到「新来的」，核对四个数字  ${join1.digits}`))
   assert.equal(statSync(join(home, 'join.json')).mode & 0o077, 0)
   assert.match((await run(['status'])).out, new RegExp(`还差一步.*${join1.digits}`))
-  const child = spawn(process.execPath, [main, 'run'], { env, stdio: 'ignore' })
+  const child = w.keep(spawn(process.execPath, [main, 'run'], { env, stdio: 'ignore' }))
   t.after(() => child.kill('SIGKILL'))
   await new Promise(r => setTimeout(r, 500))
   assert.equal(w.computers.any(), false)
@@ -216,7 +219,7 @@ test('the AI on a computer looks at the other computers and the projects only wh
   const note = Buffer.from('项目说明'), sum = createHash('sha256').update(note).digest('hex')
   await w.files.commitUpload(w.projectId, 'owner', { path: '说明.md', expected_revision: 0, chunks: [await w.blobs.put(w.projectId, note)], sha256: sum, size: note.length, requestId: 'r1' })
   // The tool server, started the way an AI starts it, with this computer's own key.
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../computer/main.mjs', import.meta.url)), 'mcp'], { cwd: work, env: { ...process.env, DSH_COMPUTER_HOME: win.home }, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = w.keep(spawn(process.execPath, [fileURLToPath(new URL('../computer/main.mjs', import.meta.url)), 'mcp'], { cwd: work, env: { ...process.env, DSH_COMPUTER_HOME: win.home }, stdio: ['pipe', 'pipe', 'pipe'] }))
   t.after(() => child.kill('SIGKILL'))
   const waiting = new Map(); let n = 0
   createInterface({ input: child.stdout }).on('line', line => { const m = JSON.parse(line); waiting.get(m.id)?.(m); waiting.delete(m.id) })
@@ -408,7 +411,7 @@ test('those conversations are given to the owner\'s other computers only when tu
   for (const what of ['write', 'constructor', undefined]) await assert.rejects(ask({ what }), /不支持/)
   await assert.rejects(net.post('/api/desktop/computer/look', { op: 'chats', place: '总台', what: 'list' }), /没有这台电脑/)
   // As the AI there sees it.
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../computer/main.mjs', import.meta.url)), 'mcp'], { env: { ...process.env, DSH_COMPUTER_HOME: win.home }, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = w.keep(spawn(process.execPath, [fileURLToPath(new URL('../computer/main.mjs', import.meta.url)), 'mcp'], { env: { ...process.env, DSH_COMPUTER_HOME: win.home }, stdio: ['pipe', 'pipe', 'pipe'] }))
   t.after(() => child.kill('SIGKILL'))
   const waiting = new Map(); let n = 0
   createInterface({ input: child.stdout }).on('line', line => { const m = JSON.parse(line); waiting.get(m.id)?.(m.result.content); waiting.delete(m.id) })

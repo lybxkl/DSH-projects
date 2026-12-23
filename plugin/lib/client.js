@@ -2602,9 +2602,9 @@ window.__ModuleLoader__.load({
 			return { shown, tucked, tuckedWaiting };
 		}
 
-		function recentTasks(snap) {
+		function recentTasks(snap, limit = 5) {
 			return allTasks(snap).filter(({ t }) => !t.resolved && t.state !== "done")
-				.sort((a, b) => (b.t.updatedAt || 0) - (a.t.updatedAt || 0)).slice(0, 5);
+				.sort((a, b) => (b.t.updatedAt || 0) - (a.t.updatedAt || 0)).slice(0, limit);
 		}
 		/** The error line carried by an abnormal-stop view. */
 		function abnormalMessage(stop) {
@@ -2801,8 +2801,14 @@ window.__ModuleLoader__.load({
 						stop ? h("small", { className: "mp-workspace-meta mp-workspace-alert", title: abnormalTitle(stop) + (waiting ? `；另有 ${waiting} 项待处理` : "") }, "异常停止") : waiting ? h("small", { className: "mp-workspace-meta mp-workspace-meta-wait" }, `${waiting} 待处理`) : running ? h("small", { className: "mp-workspace-meta" }, `${running} 进行中`) : null));
 			};
 			// 最近 holds conversations only (tasks); a project's own chat is reached from its row above.
-			const recent = recentTasks(snap)
+			// Keep the five most recent visible and reveal the rest on demand, like the project list above.
+			const recentAll = recentTasks(snap, Infinity)
 				.map(({ p, t }) => ({ key: p.id + t.id, at: t.updatedAt || 0, title: t.title, hint: parts(p.name, taskPill(t)[0]), status: taskStatus(t), abnormal: t.abnormal || null, selected: Boolean(onScreen && ownsSession(t, onScreen)), open: () => openTask(p.id, t) }));
+			const recent = recentAll.slice(0, 5), olderRecent = recentAll.slice(5);
+			const recentRow = r => h("button", { key: r.key, type: "button", className: "mp-workspace-thread mp-workspace-recent" + (r.selected ? " mp-workspace-selected" : ""), onClick: r.open },
+				h(StatusIcon, { status: r.status }),
+				h("span", null, h("span", { className: "mp-workspace-recent-title" }, r.title), h("small", { className: "mp-workspace-recent-meta" }, r.hint)),
+				r.abnormal ? h("small", { className: "mp-workspace-alert mp-workspace-recent-alert", title: abnormalTitle(r.abnormal) }, "异常停止") : null);
 			const personalStop = snap.personalAbnormal && snap.personalAbnormal.count > 0 ? snap.personalAbnormal : null;
 			const tuckedStop = tucked.filter(p => p.abnormal && p.abnormal.count > 0).length;
 			return h(React.Fragment, null,
@@ -2825,10 +2831,13 @@ window.__ModuleLoader__.load({
 						tucked.map(projectRow)),
 					!snap.projects.length ? h("div", { className: "mp-workspace-empty" }, "还没有项目，点上面的 + 新建") : null,
 					recent.length ? h("div", { className: "mp-workspaces-head" }, h("span", null, "最近")) : null,
-					recent.map(r => h("button", { key: r.key, type: "button", className: "mp-workspace-thread mp-workspace-recent" + (r.selected ? " mp-workspace-selected" : ""), onClick: r.open },
-						h(StatusIcon, { status: r.status }),
-						h("span", null, h("span", { className: "mp-workspace-recent-title" }, r.title), h("small", { className: "mp-workspace-recent-meta" }, r.hint)),
-						r.abnormal ? h("small", { className: "mp-workspace-alert mp-workspace-recent-alert", title: abnormalTitle(r.abnormal) }, "异常停止") : null)),
+					recent.map(recentRow),
+					// Keep the disclosure mounted while live updates briefly leave five or fewer conversations.
+					h("details", { className: "mp-workspace-more mp-workspace-recent-more", hidden: olderRecent.length === 0 },
+						h("summary", null, h(Icon, { name: "chevron", size: 16 }),
+							h("span", { className: "mp-workspace-more-expand" }, `查看更多（${olderRecent.length}）`),
+							h("span", { className: "mp-workspace-more-collapse" }, "收起旧对话")),
+						olderRecent.map(recentRow)),
 					notice ? h("p", { role: "status", className: "mp-workspace-empty" }, notice) : null,
 					snap.error ? h("p", { role: "status", className: "mp-workspace-empty" }, "正在重新连接") : null),
 				menu ? h(ProjectContextMenu, { project: menu.project, x: menu.x, y: menu.y, onClose: () => setMenu(null), onOpen: id => id === "open" ? openProject(menu.project.id) : openPanel(menu.project, id), onHistory: () => setHistory(menu.project), onArchive: () => archiveDone(menu.project), onDelete: () => setDeleting(menu.project) }) : null,
