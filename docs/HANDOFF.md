@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-23
+更新时间：2026-12-24
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.25`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.26`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.25`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.25`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.25
+- 最新发布：`v0.1.26`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.26`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.26
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- v0.1.26 内容：兼容 DSH 0.4.0-alpha.1：两处 `package.json` 的 `engines.dsh` 更新为 `^0.4.0-alpha.1`，Cordis / DSH 相关 peerDependencies 对齐 0.4 安装版本；真实 0.4 隔离加载验证通过并重新启用 profile 中的插件（见 2.30）
 - v0.1.25 内容：测试临时目录隔离与清理（每个测试进程独立沙盒、退出后自动清理，修复 computers 测试清理顺序与子进程残留，并清理本机 Temp 历史残留约 168 MB）；侧栏「最近」新增「查看更多（N）」，默认保留 5 条，展开后显示其余全部对话（见 2.28、2.29）
 - v0.1.24 内容：任务会话尾部「交付文件（N）」从逐行完整路径改为紧凑文件标签：类型色图标 + 文件名，完整路径放进悬停提示；任务会话通过项目快照匹配已发布记录，点击标签可打开与右栏「交付」相同的预览（见 2.27）
 - v0.1.23 内容：任务权限交还 DSH：去掉插件自管的只读/可写（不再固定/恢复会话权限预设、不再按任务模式拦写工具、任务右栏「工作区权限」切换删除，模式只表示任务目的），并修掉提到「只读」就把修复请求误派成只读的意图判定（见 2.26）
@@ -512,6 +513,20 @@ DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，�
 
 验证：`client-navigation`/`ui-polish`/`turn-posts`/`task-banner` 共 **29/29** 通过（含新增的使用 `Infinity` 取出全部排序结果、5 条默认上限与折叠区渲染断言）；`node --check plugin/lib/client.js`、`git diff --check` 通过。只改前端与测试，随 v0.1.25 发布。
 
+### 2.30 兼容 DSH 0.4.0-alpha.1（2026-12-24，v0.1.26）
+
+现象：DSH 升级到 `0.4.0-alpha.1` 后，`plugin_manager list_bundles` 中 `dsh-mira-projects 0.1.25` 为 `enabled:false`，错误码 `incompatible-version`：`runtimeVersion: 0.4.0-alpha.1`，未满足 `engines.dsh: >=0.2.0 <0.3.0`。peerDependencies 也过旧：`@deepseek-ai/cordis ~4.2.0-alpha.3` 不匹配实装的 `4.2.2-alpha.3`，`dsh-agent` / `dsh-llm` / `dsh-tools` 的 `<0.3.0` 拒绝 0.4。
+
+改动（只改版本兼容声明，业务代码与数据未动）：
+- `package.json` 与 `plugin/package.json`：版本升到 `0.1.26`；`engines.dsh` 改为 `^0.4.0-alpha.1`；peerDependencies 对齐 `@deepseek-ai/cordis: ^4.2.2-alpha.3`、`@deepseek-ai/dsh-agent: ^0.4.0-alpha.1`、`@deepseek-ai/dsh-llm: ^0.4.0-alpha.1`、`@deepseek-ai/dsh-tools: ^0.4.0-alpha.1`，两处保持一致。
+
+兼容核对：
+- 对照实装 0.4.0-alpha.1 自带的 `docs/upgrade-guide/v0.3.0-rc.4`：涉及的 Agent factory/start、`agent/request-finish`、compaction、credentials、CUA、forge 工作树、`/client/directories`、SessionPersistence、SSH、子代理 `outputSchema`、旧 tool-registry selector 均未被本插件使用；直接导入的 `defineTool`、`createUserMessage`、`BlockAssembler`、`installModelSelection`、`NativeToolRegistry`、`ToolExecutionPipeline` 均可解析，`ctx.agents.get` / `withoutInitiator` 与 `subagents.listChildren` 仍存在。`v0.4.0-alpha.1` 指南描述该版之后的变化，当前目标版本无需应用。
+- 在系统临时目录复制插件副本（仅在副本中放宽 `engines.dsh`）并挂到独立 `DSH_HOME` 的临时 profile，用真实 0.4.0-alpha.1 启动 `--profile probe --no-open --port 0`：插件成功初始化并写入隔离 hub 事件；`GET /api/mira-projects/state` 与 `GET /api/mira-projects/models` 均返回 200；启动 HTML 的 `__DSH_BOOT__` 枚举到 `dsh-mira-projects`，客户端脚本 URL 返回 200（783,351 字节）。隔离副本、profile 与进程随后全部清理，未动真实数据。
+- 声明更新后，在真实 desktop profile 调用 `plugin_manager set_bundle(dsh-mira-projects, enabled:true)` 返回 `application:"applied"`；最新 `list_plugins` 中 `include:mira-projects` 为 `enabled:true`、`fiberPhase:"active"`，profile 的 bundle 列表已包含 `dsh-mira-projects`。
+
+验证（2026-12-24）：`package-root` 1/1 通过（两处版本 0.1.26、engines、peerDependencies、入口与导出一致）；`npm pack --dry-run` 117 个文件、版本 0.1.26；`git diff --check` 干净。随 v0.1.26 发布。
+
 ## 3. 关键数据流
 
 ### 3.1 交付文件
@@ -598,6 +613,7 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+- 2026-12-24（DSH 0.4.0-alpha.1 兼容，v0.1.26 发布前）：两处 `package.json` 均为 0.1.26、`engines.dsh: ^0.4.0-alpha.1`、peer 依赖对齐 0.4 实装版本；`package-root` 1/1、`npm pack --dry-run` 117 个文件 / 0.1.26、`git diff --check` 通过；真实 0.4.0-alpha.1 隔离服务加载成功（state / models 路由 200、客户端 bundle 200），真实 desktop profile 启用结果 `applied`，插件行 `enabled:true` / `fiberPhase:active`。
 - 2026-12-23（v0.1.25 发布前）：相关 6 个测试文件 **34/34** 通过（`client-navigation` 13、`ui-polish` 4、`turn-posts` 6、`task-banner` 6、`task-access` 4、`package-root` 1）；两处 `package.json` 均为 0.1.25；`npm run test:package` 1/1；`npm pack --dry-run` 117 个文件、版本 0.1.25；`node --check`（`client.js`、`setup.mjs`、`temp-cleanup.mjs`、`computers.test.mjs`）通过；`git diff --check` 干净；测试后 Temp 无 `mira-*` / `dshc-*` / `dispatch-envelope-*` 残留。
 - 2026-12-23（最近对话查看更多，随 v0.1.25 发布）：`client-navigation`、`ui-polish`、`turn-posts`、`task-banner` **29/29** 通过；`node --check plugin/lib/client.js`、`git diff --check` 通过。
 - 2026-12-23（测试临时目录隔离与清理，随 v0.1.25 发布）：`task-access` 4/4；带未关闭 SQLite 句柄的用例、`computers`（41 通过 / 4 既有环境失败 / 7 跳过）、`protocol` 13/13、`hub` 13/14、`hub-about` 16/16、`mira` 37/37、`personal` 10/16、`observation-client` 2/20、`device-sources` 8/11、`files` 10/13、`personal-index` 12/15 均正常退出；结束后 Temp 无 `mira-*` / `dshc-*` / `dispatch-envelope-*` 与 `mira-test-run-*` 沙盒残留；`node --check` 三个改动文件与 `git diff --check` 通过。
