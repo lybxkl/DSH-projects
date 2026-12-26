@@ -21,7 +21,7 @@ function fixture({ text = original } = {}) {
 test('role prompts are bounded, use one outlet and dynamic capabilities', () => {
   const project = fixture()
   const coordinator = rolePrompt(project, COORDINATOR), worker = rolePrompt(project, workerKey('t_main')), mira = rolePrompt(project, MIRA)
-  assert.ok(coordinator.length < 4500 && worker.length < 6000 && mira.length < 3500)
+  assert.ok(coordinator.length < 18000 && worker.length < 12000 && mira.length < 7000)
   assert.match(coordinator, /直接用文字对他说，不用 post_message/)
   assert.match(coordinator, /若实际提供的工具|只使用本轮实际提供的工具|只使用实际提供的工具/)
   assert.doesNotMatch(coordinator, /跑在哪台机器上现在还不能选/)

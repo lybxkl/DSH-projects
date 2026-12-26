@@ -466,7 +466,8 @@ export class ProjectStore {
     project.seq = Math.max(project.seq, event.seq)
     // Bookkeeping about which model a Session was given, or whether its last turn stopped, is not owner activity:
     // it never reorders projects. An abnormal stop still bumps its task updatedAt below so it stays visible in 最近.
-    if (!['model.applied', 'turn.abnormal', 'turn.recovered', 'thread.sandbox'].includes(event.type)) project.updatedAt = event.at
+    // Progress summaries only describe the project and likewise never reorder it.
+    if (!['model.applied', 'turn.abnormal', 'turn.recovered', 'thread.sandbox', 'thread.progress', 'project.progress'].includes(event.type)) project.updatedAt = event.at
     project.events.push(event)
     switch (event.type) {
       case 'personal.protocol': project.personalVersion = event.version;project.configRevision = event.seq;break
@@ -633,6 +634,8 @@ export class ProjectStore {
           // null follows its executor's setting; a later thread.team overrides it.
           teamEnabled: event.teamEnabled ?? null,
           teamDecision: event.teamDecision ?? null,
+          // DSH Agent preset chosen when the task was dispatched: stored once, fixed for its Session.
+          agentMode: event.agentMode ?? null,
           // The exact materials the cited words carried, pinned to the version the task opened from.
           materials: [],
           envelope: event.envelope ?? null,
@@ -780,6 +783,15 @@ export class ProjectStore {
         if (wake !== undefined && wake.status === 'pending') { wake.status = event.type === 'wake.fired' ? 'fired' : 'cancelled'; wake.closedAt = event.at }
         break
       }
+      // 进展摘要 (thread-progress.js): a plain-words summary of one task, and one of the whole project. They describe, change nothing.
+      case 'thread.progress': {
+        const thread = project.threads.get(event.forThread)
+        if (thread !== undefined) thread.progress = { fingerprint: event.fingerprint, now: event.now, waiting: event.waiting ?? '', next: event.next ?? '', milestones: event.milestones ?? [], at: event.at, tried: event.tried ?? event.at, rules: event.rules }
+        break
+      }
+      case 'project.progress':
+        project.progress = { fingerprint: event.fingerprint, text: event.text, at: event.at, tried: event.tried ?? event.at, rules: event.rules }
+        break
       case 'thread.reopened': {
         const thread = project.threads.get(event.threadId)
         if (thread === undefined) break
@@ -840,6 +852,11 @@ export class ProjectStore {
       case 'thread.team': {
         const thread = project.threads.get(event.threadId)
         if (thread !== undefined) { thread.teamEnabled = event.enabled ?? null;bumpTask(thread, event.seq) }
+        break
+      }
+      case 'thread.agent_mode': {
+        const thread = project.threads.get(event.threadId)
+        if (thread !== undefined) { thread.agentMode = event.agentMode ?? null;bumpTask(thread, event.seq) }
         break
       }
       case 'thread.runner_model': {
@@ -1042,7 +1059,7 @@ export class ProjectStore {
         project.sessions.set(event.key, {
           sessionId: event.sessionId, node: event.node ?? 'local', boundAt: event.at,
           generation: event.generation ?? 1, assignee: event.assignee, continuity: event.continuity === true,
-          configRevision: event.configRevision ?? 0, runtime: event.runtime ?? 'dsh',
+          configRevision: event.configRevision ?? 0, runtime: event.runtime ?? 'dsh', agentPreset: event.agentPreset ?? null,
           externalSessionId: event.externalSessionId ?? null, takeoverCommand: event.takeoverCommand ?? null,
         })
         // A Session has one owner. If it is ever rebound to another key or project, an alert kept under its former

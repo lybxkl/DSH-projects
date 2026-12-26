@@ -11,6 +11,7 @@ import { STATE_LABEL, escapeText } from './protocol.js'
 import { activityRows } from './computer-history.js'
 import { owedReplies } from './followups.js'
 import { ATTENTION_DAILY_WAKES, attentionMode, attentionWokeToday } from './attention.js'
+import { PROGRESS_TYPES } from './thread-progress.js'
 import { boardView } from './board-digest.js'
 
 const DAY_MS = 24 * 60 * 60_000
@@ -146,7 +147,7 @@ export function buildDay(store, hub, { day, now = Date.now(), status, execution 
 
   for (const p of store.projects.values()) {
     if (p.hub) continue
-    const events = p.events.filter(e => e.removed !== true && inDay(e.at))
+    const events = p.events.filter(e => e.removed !== true && inDay(e.at) && !PROGRESS_TYPES.has(e.type))
     const row = {
       id: p.id, name: p.name, opened: [], done: [], review: [], blocked: [], failed: [], working: [],
       checklist: { done: 0, total: 0 }, events: events.length, lastAt: events.at(-1)?.at ?? null,

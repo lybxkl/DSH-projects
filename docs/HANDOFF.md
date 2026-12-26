@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-24
+更新时间：2026-12-26
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.26`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.27`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.26`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.26`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.26
+- 最新发布：`v0.1.27`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.27`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.27
 - 发布仓库：`lybxkl/DSH-projects`
-- `origin` 是上游仓库，日常发布以 `fork` 为准；本地 `main` 已包含与 `origin/main`（addc0ba）的合并，但没有推送到 `origin`
+- `origin` 仅作为只读参考仓库，日常发布以 `fork` 为准；本地 `main` 包含到 2026-12-24 为止的 `origin/main`（addc0ba）合并，但没有推送到 `origin`
+- v0.1.27 内容：任务看板进展摘要与项目速览、隐藏标签页轮询节流、纯文本模型看图防护；派单按任务选择 DSH Agent 模式（标准/创造/PTC，桌面控制优先 PTC）；角色提示词审计上限调整；并修复摘要撤回内容过滤、编辑指纹、速览刷新/清空、等待计数、规则版本失败计数与看图防护误拦等问题（见 2.31、2.32）
 - v0.1.26 内容：兼容 DSH 0.4.0-alpha.1：两处 `package.json` 的 `engines.dsh` 更新为 `^0.4.0-alpha.1`，Cordis / DSH 相关 peerDependencies 对齐 0.4 安装版本；真实 0.4 隔离加载验证通过并重新启用 profile 中的插件（见 2.30）
 - v0.1.25 内容：测试临时目录隔离与清理（每个测试进程独立沙盒、退出后自动清理，修复 computers 测试清理顺序与子进程残留，并清理本机 Temp 历史残留约 168 MB）；侧栏「最近」新增「查看更多（N）」，默认保留 5 条，展开后显示其余全部对话（见 2.28、2.29）
 - v0.1.24 内容：任务会话尾部「交付文件（N）」从逐行完整路径改为紧凑文件标签：类型色图标 + 文件名，完整路径放进悬停提示；任务会话通过项目快照匹配已发布记录，点击标签可打开与右栏「交付」相同的预览（见 2.27）
@@ -513,6 +514,55 @@ DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，�
 
 验证：`client-navigation`/`ui-polish`/`turn-posts`/`task-banner` 共 **29/29** 通过（含新增的使用 `Infinity` 取出全部排序结果、5 条默认上限与折叠区渲染断言）；`node --check plugin/lib/client.js`、`git diff --check` 通过。只改前端与测试，随 v0.1.25 发布。
 
+### 2.31 派单按任务选择 DSH Agent 模式：只启用标准、创造、PTC（v0.1.27）
+
+背景：DSH 0.4 有五种内置 Agent 预设（standard 标准、chat 聊天、ptc PTC、minimal 极简、cordis 创造）。项目的任务会话此前创建时从不传 `agentPreset`，会继承 profile 的 `selectedDefault`（本机是 `ptc`），导致信息整合等日常任务也跑在 PTC 上。按用户最终要求，本插件**只集成三种**：`standard`、`cordis`、`ptc`；极简（minimal）和聊天（chat）不在可选值、工具 schema 或可推荐范围里，用户点名时明确说明未启用。
+
+模式定位调研（已安装 DSH 0.4.0-alpha.1，只读官方说明与源码）：
+- 依据 `@deepseek-ai/dsh-sdk-preset/presets/{standard,cordis,ptc,minimal,chat}.patch.yml`（实际挂载的工具/插件组合）和 `@deepseek-ai/dsh-client-ui-agent-preset/src/client/guide-locales.ts` 的 `guideZh`（DSH 界面自带的三种模式帮助原文）；`@deepseek-ai/dsh-web-app/README.zh.md` 说明 per-session preset、创造模式角色句和 PTC 的 `run_code`；`@deepseek-ai/dsh-tool-registry-ptc/README.zh.md` 与 `dsh-ptc-runtime-node/README.zh.md` 说明 PTC 的 TypeScript 程序、生成 SDK、循环/条件/错误处理/并发及结果处理。
+- **standard（标准模式）**：日常默认。直接向模型提供文件、终端、搜索、Skills、计划、目标、子 Agent、插件管理、只读运行时检查、上下文压缩等；也能写脚本、批量处理文件。日常编程、文件处理、资料整理、调研写作、普通探索/多方案/做原型、写脚本批量处理都用它；查 DSH 文档、用插件管理、排查或修复现有 DSH 插件兼容问题也按标准。批量任务不是 PTC 专属。
+- **cordis（创造模式）**：专注定制 DSH 本身。角色设定额外写明帮助用户定制 DeepSeek Harness；用于写/改 DSH 插件（添加工具、服务、界面入口等）、创建并保存自定义预设、安装并验证效果。普通业务项目的功能开发、普通插件/扩展开发、探索多方案或做原型都不是创造模式；标准模式也有 dsh-doc 和插件管理。
+- **ptc（PTC 模式）**：PTC = Programmatic Tool Calling（程序化工具调用），**不是过程留痕/步骤日志模式**。Agent 用 `run_code` 写 TypeScript，通过生成的工具 SDK 调用工具；程序可组织循环、条件、错误处理、并发调用，工具返回数据先在程序中筛选、计算、合并，再把结果交给模型；嵌套工具调用仍被记录且受权限约束。适合任务核心是程序化工具编排或大量中间数据处理的场景：按 schema 校验 `configs/` 所有 JSON 并写成 CSV、单项失败也继续；汇总 `logs/` 大量日志按服务和错误类型统计并另存 CSV。标准模式也能编程、写脚本、批量处理；普通批量、脚本、工具调用多、任务长或想记录每一步不应自动选 PTC；速度和 token 用量取决于任务与结果处理方式，不保证更优；不确定选标准。
+- **桌面控制任务（用户补充要求，优先 PTC）**：任务涉及在用户电脑上做（open_thread 传了 `computer`），或需要看屏幕、操作鼠标/键盘、点击输入、打开应用/窗口、切换窗口、使用 `computer_look`/`computer_act` 等桌面 GUI 操作时，**优先选 `ptc`**，除非用户明确指定其他模式；桌面控制优先于跑分标准规则、定制 DSH 规则和一般程序化数据规则。PTC 的 `run_code` 可以经生成的工具 SDK 调用插件提供的 `computer_*` 工具，便于连续观察和操作。普通前端按钮样式/弹窗动画、窗口管理代码、截图内容分析、修鼠标键盘驱动、复现“用户点击按钮后弹窗不显示”的 bug 等只描述界面行为、不实际操作桌面的开发任务仍按标准。
+
+实现与数据流：
+- 新增 `plugin/lib/agent-mode.js`：`AGENT_MODE_REQUESTS` 只有 `auto/standard/ptc/cordis`，`AGENT_PRESET_IDS` 只有 `standard/ptc/cordis`，`AGENT_MODE_LABELS` 只有标准模式、PTC 模式、创造模式；`AGENT_MODE_HINTS` 使用上述官方定位并补充桌面控制优先 PTC。`normalizeAgentModeRequest()` 拒绝 fast/minimal/chat 等其余值并报中文错误。`decideAgentMode()` 顺序：派单显式 `agent_mode`（三种之一或 auto）> 任务文本明确点名标准/创造/PTC（中英文、需要/必须用/要用/切换到等动词，带否定识别，支持“用标准模式点击…”等后接动作）> **`input.computer`/`input.desktop` 为真或文本命中 `DESKTOP_CONTROL`（桌面控制）→ `ptc`** > 跑分/基准/对照测试/多模型横评评测 → `standard` > 明确是定制 DSH 本身（`DSH_CUSTOM`：写/改/安装 DSH 插件、工具、服务、界面入口或自定义预设）→ `cordis` > 明确程序化工具调用（`run_code`、程序化工具调用、通过代码/程序编排工具）或同时具备批处理数据线索与筛选聚合/结构化输出线索 → `ptc` > 默认 `standard`。**不再**把普通探索/多方案/原型判为创造，**不再**把“过程式留痕/记录每一步”判为 PTC；普通脚本、批量处理保持标准；普通 UI 开发 bug 不会被桌面控制规则误判。`agentModeOf()` 只认三种，旧记录里的 minimal/chat 或畸形值按未设置处理；`legacyAgentMode()` 和 `fallbackAgentMode()` 只产出三种。`resolveAgentPreset()` 只按「请求的 → standard → ptc → cordis」查找，绝不把宿主默认 preset（可能是 minimal/chat）当回退候选；全不可用抛中文错误，不绑定死任务。
+- `plugin/lib/actions.js` `openThread()`：校验 `args.agent_mode`（非法值在写入前失败、不建任务），把 `computer: typeof computer === "string" && computer.trim() !== ""` 传给 `decideAgentMode()`，使指定在用户电脑上做的任务自动优先 PTC；生成 `agentMode={preset,label,request,source,reason,note}` 写入 `thread.opened`，回执带 `agentMode`；`dispatchKey` 把 `agent_mode` 请求纳入幂等键，显式指定不同模式不会被当成同一派单；回执取当前线程的 `agentMode`，重试时也能反映已发生的回退。
+- `plugin/lib/protocol.js`：协调员规则第 8 条只作指引，独立「派单时选 DSH Agent 模式」章节写明只启用三种、极简/聊天未集成且禁止填写；逐条说明标准（日常默认/普通探索原型/脚本批量）、创造（定制 DSH 本身：插件/工具/界面/预设，普通项目开发与探索不算）、PTC（程序化工具调用，不是过程留痕；`run_code` + 工具 SDK，循环/条件/错误/并发、程序内筛选聚合；也优先用于桌面控制：任务指定了 computer 在用户电脑上做，或需要看屏幕、操作鼠标键盘、点击输入、打开应用/窗口等 GUI 操作）；选择顺序：明确指定 > 桌面控制优先 ptc（除非明确指定其他模式）> 跑分/基准/对照测试 → standard > 定制 DSH 本身 → cordis > 程序化工具调用/大量中间数据 → ptc > 其余 standard；并保留不得因 profile 默认 PTC/任务长/批量/脚本/工具多选 PTC、创建后固定、外部执行器只记录、回退如实转告、旧任务不编造、禁止 minimal/chat 等边界。2026-12-26 用户要求角色提示词预算全部翻倍，并精简补全模式章节：`plugin/test/prompt-audit.test.mjs` 上限先改为协调员 `< 9000`、执行者 `< 12000`、记忆助理 `< 7000` 字符，随后按用户要求将协调员再翻倍到 `< 18000`；测试夹具实测 **5201 / 3975 / 1766**，模式章节 **2299** 字符（原 1575），补回任务性质与执行模式区分、平台自动判定读取的输入（标题、brief、note、scope、constraints、acceptance、引用原话）、standard 完整工具能力（含 Skills/计划/目标/子 Agent/插件管理/只读运行时检查/上下文压缩）、cordis 定制范围与普通项目排除项、PTC 的 run_code + TypeScript + 生成 SDK + 循环/条件/错误/并发 + 程序内筛选聚合 + 图片另行附加 + 调用仍记录并受权限约束 + 配置校验/日志汇总示例 + 速度/token 不保证更优、桌面控制优先 PTC 的完整触发条件与 GUI 代码排除项、六步选择顺序、不得因 profile 默认或任务长/批量/脚本/工具多选 PTC、模式创建后固定、外部执行器仅记录、回执/回退/旧任务边界。任务包 `<agent-mode>`、卡片 `agent_mode` 属性、每轮实时上下文和任务详情展示实际模式与原因。
+- `plugin/lib/tools.js`：`open_thread` 的 `agent_mode` 枚举来自 `AGENT_MODE_REQUESTS`（auto/standard/ptc/cordis），参数描述嵌入三种模式的准确场景与选择顺序，明确桌面控制（填了 computer 或需要看屏幕/操作鼠标键盘/点击输入/打开应用/窗口/弹窗/切换窗口等 GUI 操作）优先 ptc、除非明确指定其他模式；同时明确 PTC 是程序化工具调用不是留痕、标准也能编程/脚本/批量、探索/原型不是创造、极简/聊天未启用禁止填；`computer` 参数说明补充“这种任务 agent_mode 优先填 ptc（用户明确指定其他模式除外）”；`mode` 与 `message_thread.mode` 说明它不是执行模式、不能中途更换。`execute` 调 `driver.prepareTaskAgentMode()` 做开单前预检，回执给出回退后的实际模式；三者都不可用时返回带 threadId 的中文可操作提示而不抛出。
+- `plugin/lib/store.js`：`thread.opened` 投影 `agentMode`；`thread.agent_mode` 事件记录旧任务补记或宿主预设缺失的回退，重放一致；`session.bound` 记录实际 `agentPreset`。
+- `plugin/lib/driver.js`：新增 `prepareTaskAgentMode()`，未绑定会话的新任务在 `open_thread` 返回前预检并写回退事件（只写一次）；首次创建 DSH 会话前由 `agentPresetChoice()` 解析实际 preset 传给 `sessionController.create({ agentPreset })`；回退只按标准 → PTC → 创造查找，失败报错且不绑定；已存在的任务 DSH 会话保持原会话预设；旧任务没有 `agentMode`（或其值已被停用）的新建会话默认 `standard` 并补记，不继承 profile 默认的 PTC；项目/个人助理自己的会话不受影响；外部执行器不使用 DSH 模式，界面标注“仅 DSH 使用”。
+- `plugin/lib/http.js` + `plugin/lib/client.js`：任务快照与卡片下发 `agentMode`（实际生效的模式）；任务摘要与「执行」面板显示模式、来源（派单指定/自动选择/自动回退/旧任务默认）与原因，悬停看完整说明；界面不提供极简/聊天选项。
+- 边界：`agent_mode` 在任务创建时固定，`message_thread` 不提供中途切换；用户明确要换执行方式时由协调员用 `open_thread(..., related_thread_id, agent_mode)` 新开后续任务；外部运行器（Claude Code/Codex 等）不支持 DSH 模式，由外部执行器决定。
+
+验证（2026-12-26，v0.1.27 发布前）：`plugin/test/agent-mode.test.mjs` **13/13** 通过（三模式枚举/标签、官方场景：日常/探索/多方案/原型/脚本批量落标准、创造仅定制 DSH 插件/工具/界面/预设、修复现有插件兼容与非 DSH 插件开发回落标准、PTC 的官方配置校验与日志汇总示例及程序化工具调用、过程留痕/普通脚本/普通批量不选 PTC；**新增桌面控制场景：computer_look/computer_act、打开记事本窗口输入、鼠标拖拽/双击、电脑上打开设置关闭弹窗、看屏幕、打开浏览器点击、安装软件、设置窗口点击、微信发消息、截图看桌面、窗口最大化/快捷键、桌面跑分、DSH 插件桌面验证均优先 PTC；普通 UI bug、按钮样式、窗口代码、截图分析、键盘/鼠标驱动修复、否定鼠标操作、浏览器样式调试保持标准；显式点名标准/创造仍覆盖桌面优先；open_thread 传 computer 与文本自动识别的回执/落盘均为 PTC 并记录原因**；否定与误判边界、显式请求与非法/停用值拒绝、`resolveAgentPreset` 不尝试 minimal/chat/宿主默认且全不可用报错、开单落盘/重放/幂等、提示词与工具 schema 只教三模式且旧场景措辞清除、驱动创建传参与绑定、缺失回退标准且不绑死任务、开单前预检回退只记一次、`projectLiveContext`/`taskPacket`/`wakeText` 一致、全不可用返回可操作回执、旧任务/已停用值默认标准且项目助理不受影响、界面接线）；相关 20 个测试文件 `agent-mode`、`protocol`、`dispatch-envelope`、`dispatch-context`、`dispatch-materials`、`task-model`、`team-mode`、`driver-reliability`、`task-recovery-ui`、`task-runner`、`client-navigation`、`ui-polish`、`task-banner`、`snapshot-feed`、`prompt-audit`、`parity`、`external-runtime`、`v4-native`、`native-inbox`、`package-root` 共 **241/241** 通过；全部改动文件 `node --check`、`git diff --check` 通过。
+
+### 2.32 任务进展摘要、项目速览与看图防护（v0.1.27）
+
+2026-12-26 为任务看板新增由模型生成的进展摘要与项目速览，并补充隐藏标签页轮询节流与看图防护。相关实现随 v0.1.27 发布。
+
+实现内容：
+- **任务进展摘要与项目速览**：新增 `plugin/lib/thread-progress.js`，用侧调用模型（`sideCall("mira-thread-progress", 3000)`）为任务生成一句话进展、是否等你处理、下一步与 3–5 条带记录时间的里程碑，并生成每个项目一句话速览；带指纹与冷却（2 分钟/项目速览 10 分钟等），失败保留旧摘要，校验长度并禁止泄露路径、文件名、编号。新增 `thread.progress` / `project.progress` 事件；`store.js` 投影且不因它们重排 `updatedAt`；`today.js` 不把进度事件当日常动态；`index.js` 构造 `hub.threadProgress` 并每 60 秒 tick；`http.js` 卡片/快照下发 `progress`（含 `current`）；`client.js` 新增任务行进展、等你处理、清单进度条与可折叠时间线，以及项目列表顶部的项目速览。
+- **隐藏标签页轮询节流**：`client.js` 新增 `pageHidden` / `whenShown`、读取节流与共享 feed 的 stale 机制，降低页面在后台时的快照请求。
+- **纯文本模型看图防护**：`computer_look` 在实际模型路由不支持图片（`driver.imageSupport` 调用 `llm.resolveModelInfo(inputModalities)`）或 provider 命中显式配置 `textOnlyProviders` 时拒绝截图，并提示换支持图片的视觉模型（例如 Gemini 3.8 Flash）；能力未知或查询失败时保持放行。`index.js` 从配置生成 `hub.computers.textOnly`，`tools.js` 传入 `modelOf` 与 `modelSupport`。
+
+兼容适配：
+- `client.js`：`ProjectTasks` 的 `onFiles` 参数与进展展开状态并存；`RecentFiles` 保留 `onFiles` 并加入 `ProjectGlance`；CSS 同时保留进展摘要样式与既有响应式规则。
+- `store.js`：`updatedAt` 排除列表包含 `model.applied`、`turn.abnormal`、`turn.recovered`、`thread.sandbox`、`thread.progress`、`project.progress`。
+- `today.js`：保留 `e.removed !== true` 过滤并排除进度事件；`thread-progress.test.mjs` 的源码正则已适配。
+- `tools.js`：保留材料相关代码块并加入 `modelOf` / `modelSupport`。
+
+复核与优化（2026-12-26）：
+- **摘要输入剔除已撤回内容**：`records()` 跳过 `e.removed === true` 的消息/转达事件；已撤回的拍板不再作为 `问他` 记录；决策卡消息不再与 `decision.requested` 重复进入摘要，撤回问题后卡片文本也不会误导模型。
+- **指纹覆盖真实变更**：任务指纹纳入 `taskRevision`、标题、负责人、清单每项文本/勾选状态（保留原状态/消息数/等待数/转达数/摘要字段）；消息编辑、清单改字、标题修改会触发摘要更新，写进度事件本身不会改变 `taskRevision`。
+- **项目速览可靠刷新与清理**：每次 `tick()` 重新考虑所有非 hub 项目，不再只限本轮成功写入任务摘要的项目；任务摘要失败耗尽重试后，速览仍按自身冷却更新。速览指纹覆盖项目名、目标、任务更新时间/进展时间/状态/归档/等待标记；等待任务数统计全部合格任务而非只统计前 12 条；没有近期合格任务时清空旧速览（`tried: 0`，不阻塞之后新任务），`http.js` 对空文本返回 `null`。
+- **规则版本与失败计数绑定**：任务与速览的失败记录带 `PROGRESS_RULES`，规则升级后旧失败计数不再阻塞重试；`http.card` 的 `progress.current` 同时校验规则版本与指纹。`one()` 把 `material()` 异常纳入单任务失败处理，不中断整批；`tick()` 清理已删除任务/项目的 `seen`/`failed`/`overviewFailed` 内存记录。
+- **看图防护自动识别实际路由**：`driver.imageSupport(agent)` 复用会话当前/请求模型与 `llm.resolveModelInfo(inputModalities)`；`computer_look` 在实际路由确认不支持 `image` 时直接拒绝截图并提示换视觉模型（例如 Gemini 3.8 Flash），未知或查询失败不拦截；仍保留 `textOnlyProviders` 显式 provider 列表作为强制覆盖，且当 `modelOf` 回退到全局默认模型、实际路由已是视觉模型时不再误拦截。
+- **客户端小修**：隐藏标签页首次订阅 `sharedFeed` 不再立即请求（只记 stale，等可见再读）；已归档任务不再显示进行中清单进度条、下一步或「等你」。
+
+验证（2026-12-26，v0.1.27 发布前）：`thread-progress` + `look-guard` **16/16** 通过（覆盖撤回过滤、编辑指纹、摘要失败后速览刷新、无近期任务清空、全部任务等待计数、归档展示、实际路由看图能力/未知回退/全局默认不误拦）；24 个相关测试文件 **282/282** 通过；`computers.test.mjs` 52 例 **41 通过 / 7 跳过 / 4 既有环境失败**（均为既有 Windows 路径正则、路径分隔符、symlink EPERM 与 WSL 环境问题）；`node --check`、`git diff --check` 通过。
+
+
 ### 2.30 兼容 DSH 0.4.0-alpha.1（2026-12-24，v0.1.26）
 
 现象：DSH 升级到 `0.4.0-alpha.1` 后，`plugin_manager list_bundles` 中 `dsh-mira-projects 0.1.25` 为 `enabled:false`，错误码 `incompatible-version`：`runtimeVersion: 0.4.0-alpha.1`，未满足 `engines.dsh: >=0.2.0 <0.3.0`。peerDependencies 也过旧：`@deepseek-ai/cordis ~4.2.0-alpha.3` 不匹配实装的 `4.2.2-alpha.3`，`dsh-agent` / `dsh-llm` / `dsh-tools` 的 `<0.3.0` 拒绝 0.4。
@@ -600,7 +650,9 @@ artifact_publish / project_files_write
 | --- | --- |
 | `plugin/lib/protocol.js` | 角色提示、实时上下文、唤醒文本、任务交付口径、冻结引用与材料条目 |
 | `plugin/lib/materials.js` | 材料记录（原生附件 / 共享文件版本）、读取、副本落盘与 git exclude |
-| `plugin/lib/actions.js` | 引用解析、材料快照、原生消息镜像 |
+| `plugin/lib/actions.js` | 引用解析、材料快照、原生消息镜像、Agent 模式派单决策 |
+| `plugin/lib/agent-mode.js` | 五种 DSH Agent 模式的自动选择策略、否定识别与预设回退 |
+| `plugin/lib/driver.js` | 创建任务 DSH 会话时解析/传入实际预设并记录回退 |
 | `plugin/lib/index.js` | 原生 file/image 块 → 材料、claim 记录本轮用户消息 |
 | `plugin/lib/tools.js` | `post_message`、`artifact_publish`、`update_card` 的工具说明 |
 | `plugin/lib/files.js` | 文件发布、附件解析、可恢复错误 |
@@ -613,6 +665,8 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+- 2026-12-26（任务进展摘要、项目速览与看图防护，v0.1.27 发布前）：`thread-progress` 与 `look-guard` **16/16**；连同本地模式/派单/材料/驱动/UI/审计测试 24 个文件 **282/282** 通过；`computers.test.mjs` 52 例 **41 通过 / 7 跳过 / 4 既有环境失败**（均为既有 Windows 路径正则、路径分隔符、symlink EPERM 与 WSL 环境问题）；`node --check`、`git diff --check` 通过。
+- 2026-12-26（派单 Agent 模式，v0.1.27 发布前，按官方定位校准为仅标准/创造/PTC 三模式，桌面控制任务优先 PTC；角色提示词审计上限翻倍为 18000/12000/7000 字符，夹具实测 5201/3975/1766）：`agent-mode` **13/13**；相关 20 个测试文件 **241/241** 通过（`agent-mode`、`protocol`、`dispatch-envelope`、`dispatch-context`、`dispatch-materials`、`task-model`、`team-mode`、`driver-reliability`、`task-recovery-ui`、`task-runner`、`client-navigation`、`ui-polish`、`task-banner`、`snapshot-feed`、`prompt-audit`、`parity`、`external-runtime`、`v4-native`、`native-inbox`、`package-root`）；改动文件 `node --check`、`git diff --check` 通过。未提交、未升版。
 - 2026-12-24（DSH 0.4.0-alpha.1 兼容，v0.1.26 发布前）：两处 `package.json` 均为 0.1.26、`engines.dsh: ^0.4.0-alpha.1`、peer 依赖对齐 0.4 实装版本；`package-root` 1/1、`npm pack --dry-run` 117 个文件 / 0.1.26、`git diff --check` 通过；真实 0.4.0-alpha.1 隔离服务加载成功（state / models 路由 200、客户端 bundle 200），真实 desktop profile 启用结果 `applied`，插件行 `enabled:true` / `fiberPhase:active`。
 - 2026-12-23（v0.1.25 发布前）：相关 6 个测试文件 **34/34** 通过（`client-navigation` 13、`ui-polish` 4、`turn-posts` 6、`task-banner` 6、`task-access` 4、`package-root` 1）；两处 `package.json` 均为 0.1.25；`npm run test:package` 1/1；`npm pack --dry-run` 117 个文件、版本 0.1.25；`node --check`（`client.js`、`setup.mjs`、`temp-cleanup.mjs`、`computers.test.mjs`）通过；`git diff --check` 干净；测试后 Temp 无 `mira-*` / `dshc-*` / `dispatch-envelope-*` 残留。
 - 2026-12-23（最近对话查看更多，随 v0.1.25 发布）：`client-navigation`、`ui-polish`、`turn-posts`、`task-banner` **29/29** 通过；`node --check plugin/lib/client.js`、`git diff --check` 通过。

@@ -33,6 +33,7 @@ const DAILY_CARDS = 3
 const CONTEXT_MEDIA_MESSAGES_MAX = 8
 import { DISPATCH_MODES, readOnlyMode as readMode, dispatchIntent } from './dispatch-intent.js'
 import { TEAM_POLICIES, TEAM_REQUESTS, taskComplexity, decideTeam } from './team-policy.js'
+import { decideAgentMode, normalizeAgentModeRequest } from './agent-mode.js'
 function dispatchMode(mode) {
   if (!DISPATCH_MODES.includes(mode)) throw new Error('mode 必须是 ' + DISPATCH_MODES.join('、'))
   return mode
@@ -1448,6 +1449,7 @@ export class Actions {
     let { title, brief, note, assignee, priority, cite_message_ids, related_thread_id, computer } = args
     const teamRequest = args.team === undefined ? 'auto' : args.team
     if (!TEAM_REQUESTS.includes(teamRequest)) throw new Error('team 只能是自动、开启或关闭')
+    const agentRequest = normalizeAgentModeRequest(args.agent_mode)
     title = plain(title); brief = plain(brief); note = plain(note)
     if (related_thread_id !== undefined && !project.threads.has(related_thread_id)) throw new Error('来源线程必须属于当前项目')
     // An executor named on purpose (an older task's, or one the owner set up) still takes the task; otherwise the project's.
@@ -1460,6 +1462,12 @@ export class Actions {
     const { materials, contextSourceIds, counts } = this.dispatchMaterials(project, sources, true)
     const envelope = this.dispatchEnvelope(project, args, sources, contextSourceIds)
     const { mode, objective, scope, dependencies, acceptance, constraints } = envelope
+    // Which of DSH's five Agent presets this task starts with. Decided once at dispatch and stored on the opening
+    // record; a running Session's preset cannot change later, so later relays never rewrite it.
+    const agentMode = decideAgentMode({
+      request: agentRequest, title, brief, note, mode, scope, constraints, acceptance,
+      materials: materials.length, cited: sources.cited.map(item => item.text), computer: typeof computer === 'string' && computer.trim() !== '',
+    })
     // 智能体团队协作 for this new task: the dispatcher's own call, then the project policy, then how big the task is.
     // Decided once, here, and stored with the opening record so the card and the executor read the same reason.
     const team = decideTeam({
@@ -1468,10 +1476,11 @@ export class Actions {
       complexity: taskComplexity({ title, brief, note, scope, acceptance, constraints, dependencies, materials: materials.length, priority: level, mode }),
       available: this.driver.teamAvailable?.() === true,
     })
-    const id = dispatchKey(cited, agentId, callId, ['open', title.trim(), brief.trim(), plain(args.note ?? '').trim(), priority, objective, mode, scope, dependencies, acceptance, constraints, related_thread_id, computer, assignee, teamRequest])
+    const id = dispatchKey(cited, agentId, callId, ['open', title.trim(), brief.trim(), plain(args.note ?? '').trim(), priority, objective, mode, scope, dependencies, acceptance, constraints, related_thread_id, computer, assignee, teamRequest, agentRequest])
     const prior = id && project.events.findLast(e => e.type === 'thread.opened' && e.dispatchKey === id)
     const receipt = (event, repeated) => ({ threadId: event.threadId, ...dispatchReceipt(event, repeated),
       assignee: project.members.find(m => m.id === event.assignee)?.name ?? event.assignee, mode: event.envelope.mode,
+      agentMode: project.threads.get(event.threadId)?.agentMode ?? event.agentMode ?? null,
       ...(event.computerId !== undefined ? { computer: this.driver.computers?.get(event.computerId)?.name ?? event.computerId } : {}),
       team: { enabled: event.teamEnabled ?? null, source: event.teamDecision?.source ?? null, note: event.teamDecision?.note ?? '' } })
     if (prior) return receipt(prior, true)
@@ -1500,6 +1509,7 @@ export class Actions {
       ...(related_thread_id ? { relatedThreadId: related_thread_id } : {}),
       ...(place !== undefined ? { computerId: place } : {}),
       teamEnabled: team.enabled, teamDecision: { policy: team.policy, request: team.request, level: team.level, score: team.score, source: team.source, note: team.note, reasons: team.reasons },
+      agentMode,
       to: [workerKey(threadId)],
     }
     const cardDraft = {

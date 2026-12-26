@@ -92,8 +92,18 @@ window.__ModuleLoader__.load({
 			for (const kind of ["keydown", "pointerdown"]) globalThis.addEventListener(kind, tell, { capture: true, passive: true });
 		}
 
+		/** A page in a background tab reads nothing: every read goes through the public entrance, which has a daily request allowance. */
+		const pageHidden = () => typeof document !== "undefined" && document.hidden === true;
+		/** Resolves once the page is visible (at once if it already is), or when the signal aborts. */
+		function whenShown(signal) {
+			return new Promise(resolve => {
+				if (!pageHidden() || signal?.aborted) return resolve();
+				const done = () => { if (pageHidden() && !signal?.aborted) return; document.removeEventListener("visibilitychange", done); signal?.removeEventListener("abort", done); resolve(); };
+				document.addEventListener("visibilitychange", done); signal?.addEventListener("abort", done, { once: true });
+			});
+		}
 		/** One revision stream per origin, shared without sending source content between tabs. */
-		function createRevisionFeed({ fetcher, locks, Channel, channelName = "mira-projects:revision", fallbackMs = 3000, retryMs = 2000 }) {
+		function createRevisionFeed({ fetcher, locks, Channel, channelName = "mira-projects:revision", fallbackMs = 15000, retryMs = 2000 }) {
 			let state = { rev: -1, error: null }, active = null;
 			const listeners = new Set();
 			const update = (rev, error = null) => { if (state.rev !== rev || state.error !== error) { state = { rev, error };for (const listener of listeners) listener(); } };
@@ -125,6 +135,9 @@ window.__ModuleLoader__.load({
 				const loop = async longPoll => {
 					while (active === current && !signal.aborted) {
 						try {
+							// The leader keeps its long poll while hidden (one request per change) so visible tabs still hear of changes at once;
+							// a hidden follower stops its short reads.
+							if (!longPoll && pageHidden()) { await whenShown(signal); if (active !== current || signal.aborted) return; }
 							if (longPoll || !current.leader) await read(longPoll && state.rev >= 0);
 							await delay(longPoll ? 50 : current.coordinated ? fallbackMs : 1000, signal);
 						} catch (error) {
@@ -200,12 +213,13 @@ window.__ModuleLoader__.load({
 				});
 				(async () => { while (alive) {
 					try {
+						if (pageHidden()) { await whenShown(abort.signal); if (!alive) return; }
 						const body = await readView(url, abort.signal);
 						// Unchanged: the held view stays, with the new revision number (some panels refresh on it).
 						if (alive) setState(old => rememberSnapshot(url, body.same === true ? heldView(cachedSnapshot(url, old), body) : { ...body, loaded: true, error: null }));
 						// Child execution and device presence can change without a
 						// domain event. Preserve periodic refresh using short reads.
-						await pause(20000);
+						await pause(60000);
 					} catch (error) { if (!alive) return;setState(old => ({ ...old, loaded: true, error: error.message }));await pause(2000); }
 				} })();
 				return () => { alive = false;abort.abort(); };
@@ -221,8 +235,11 @@ window.__ModuleLoader__.load({
 			let feed = sharedFeeds.get(url);
 			if (feed) return feed;
 			const listeners = new Set(), revision = revisions();
-			let state = cachedSnapshot(url, initial), timer = null, abort = null, users = 0, seenRev = null, offRevision = null;
+			let state = cachedSnapshot(url, initial), timer = null, abort = null, users = 0, seenRev = null, offRevision = null, stale = false;
 			const emit = () => { for (const listener of listeners) listener(); };
+			// Hidden: remember that a read is owed and make it when the page shows again.
+			const request = () => { if (pageHidden()) { stale = true; return; } stale = false; load(); };
+			const onShown = () => { if (!pageHidden() && stale) request(); };
 			const load = async () => {
 				abort?.abort(); const controller = abort = new AbortController();
 				try {
@@ -236,14 +253,15 @@ window.__ModuleLoader__.load({
 				subscribe(listener) {
 					listeners.add(listener);
 					if (users++ === 0) {
-						load(); timer = setInterval(load, 20000);
+						if (pageHidden()) stale = true; else load();
+						timer = setInterval(request, 60000); if (typeof document !== "undefined") document.addEventListener("visibilitychange", onShown);
 						// The load just started already reads the current state: the first revision number it learns is not a change.
 						seenRev = revision.getSnapshot().rev;
-						offRevision = revision.subscribe(() => { const rev = revision.getSnapshot().rev; if (rev === seenRev) return; const first = seenRev < 0; seenRev = rev; if (!first) load(); });
+						offRevision = revision.subscribe(() => { const rev = revision.getSnapshot().rev; if (rev === seenRev) return; const first = seenRev < 0; seenRev = rev; if (!first) request(); });
 					}
 					return () => {
 						listeners.delete(listener);
-						if (--users === 0) { clearInterval(timer); offRevision?.(); abort?.abort(); if (sharedFeeds.get(url) === feed) sharedFeeds.delete(url); }
+						if (--users === 0) { clearInterval(timer); offRevision?.(); if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onShown); stale = false; abort?.abort(); if (sharedFeeds.get(url) === feed) sharedFeeds.delete(url); }
 					};
 				},
 				getSnapshot: () => state,
@@ -2986,6 +3004,51 @@ window.__ModuleLoader__.load({
 			const text = taskProgress(thread);
 			return text ? h("span", { className: "mp4-row-progress", title: "怎么算完成：已做到 " + text }, text) : null;
 		}
+		/** Whether a task waits on the owner now: a question, a delivery to accept, a failure. */
+		const waitsOnYou = t => !!t && !t.resolved && t.state !== "done" && ["blocked", "review_ready", "failed"].includes(t.state);
+		/**
+		 * The row's plain-words lines (thread-progress.js on the server): 现在 in one sentence, 等你 while the task really
+		 * waits, and the 怎么算完成 list as a bar with the step it is on. Without a summary the row says what it said before.
+		 */
+		function taskBrief(t) {
+			const p = t && t.progress, checks = Array.isArray(t && t.checklist) ? t.checklist : [];
+			const done = checks.filter(c => c.done).length, step = checks.find(c => !c.done);
+			const active = !!t && t.state !== "done" && !t.resolved;
+			const bar = active && checks.length && done < checks.length ? { done, total: checks.length, step: step ? String(step.text || "").split("\n")[0] : "" } : null;
+			const trim = x => String(x || "").trim().replace(/[。.]$/, "");
+			return {
+				now: p && p.now ? trim(p.now) : taskNow(t) || (t && t.summary) || "",
+				waiting: p && p.waiting && waitsOnYou(t) ? trim(p.waiting) : "",
+				bar, milestones: p && Array.isArray(p.milestones) ? p.milestones : [], next: p && p.next && active ? trim(p.next) : "",
+				written: !!(p && p.now),
+			};
+		}
+		/** The 怎么算完成 list as a thin bar, then 3/5 · the step it is on. */
+		function TaskBar({ bar }) {
+			if (!bar) return null;
+			return h("span", { className: "mp4-tbar", title: `怎么算完成：已做到 ${bar.done}/${bar.total}` },
+				h("span", { className: "mp4-tbar-track", "aria-hidden": true }, h("i", { style: { width: `${Math.round(bar.done / bar.total * 100)}%` } })),
+				h("span", { className: "mp4-ell mp4-tbar-text" }, `${bar.done}/${bar.total}`, bar.step ? ` · ${bar.step}` : ""));
+		}
+		/** 进展时间线: the milestones the summary picked, oldest first, each at the time of the record it points at; then 下一步. */
+		function TaskMilestones({ items, next }) {
+			return h("ol", { className: "mp4-tline-ms", "aria-label": "进展时间线" },
+				items.map((m, i) => h("li", { key: i, className: "mp4-tms" + (i === items.length - 1 ? " mp4-tms-latest" + (next ? "" : " mp4-tms-last") : "") },
+					h("i", { className: "mp4-tms-dot", "aria-hidden": true }),
+					h("span", { className: "mp4-tms-text" }, m.text),
+					h("time", { className: "mp4-tms-time", title: `${dayLabel(m.at)} ${clock(m.at)}` }, shortAgo(m.at) === "刚刚" ? "刚刚" : shortAgo(m.at) + "前"))),
+				next ? h("li", { className: "mp4-tms mp4-tms-next" }, h("i", { className: "mp4-tms-dot", "aria-hidden": true }), h("span", { className: "mp4-tms-text" }, "下一步：" + next)) : null);
+		}
+		/** 项目进展速览: one or two sentences over the whole project, and how many tasks wait on you (counted here, not by the model). */
+		function ProjectGlance({ project }) {
+			const p = project.progress, waiting = (project.threads || []).filter(waitsOnYou).length;
+			if (!p || !p.text) return null;
+			return h("section", { className: "mp4-glance", "aria-label": "项目进展速览" },
+				h("div", { className: "mp4-glance-head" }, h("span", null, "项目进展速览"),
+					waiting ? h("span", { className: "mp4-glance-wait" }, `${waiting} 件等你`) : null,
+					h("time", { className: "mp4-glance-time", title: `${dayLabel(p.at)} ${clock(p.at)}` }, shortAgo(p.at) === "刚刚" ? "刚刚更新" : `${shortAgo(p.at)}前更新`)),
+				h("p", { className: "mp4-glance-text" }, p.text));
+		}
 		/** How long ago, as Claude Projects writes it on a file card: 刚刚, 5分钟, 3小时, 1天, 2周, 3个月. */
 		function shortAgo(at, now = Date.now()) {
 			if (!at) return "";
@@ -3174,19 +3237,25 @@ window.__ModuleLoader__.load({
 			return [folded, toggle];
 		}
 		function ProjectTasks({ project, onOpen, activeId, sessionId, onFiles }) {
-			const snap = useSnapshot(), computers = snap.computers || [], [folded, toggle] = useFolded(), [seen, markSeen] = useSeenFiles(project.id), [q, setQ] = useState("");
+			const snap = useSnapshot(), computers = snap.computers || [], [folded, toggle] = useFolded(), [seen, markSeen] = useSeenFiles(project.id), [q, setQ] = useState(""), [opened, setOpened] = useState(() => new Set());
+			const flip = id => setOpened(old => { const next = new Set(old); next.has(id) ? next.delete(id) : next.add(id); return next; });
 			// A row as Claude Projects draws a thread: status, title, the computer it runs on; where it stands; what it delivered, hung off a thin line.
 			const row = t => {
-				const outs = taskOutputs(project, t), line = taskNow(t) || t.summary || "", pc = t.computer ? computers.find(c => c.id === t.computer) : null;
+				const outs = taskOutputs(project, t), brief = taskBrief(t), line = brief.now, pc = t.computer ? computers.find(c => c.id === t.computer) : null, open = opened.has(t.id);
 				return h("div", { key: t.id, className: "mp4-trow" + (activeId === t.id ? " mp4-trow-on" : "") },
 					h("button", { type: "button", className: "mp4-row mp4-row-line", title: [t.title, t.experience?.reason || taskPill(t)[0], t.summary].filter(Boolean).join("\n"), onClick: () => onOpen(t.id) },
 						h(StatusIcon, { status: isIdle(t) ? "idle" : taskStatus(t) }),
 						h("span", { className: "mp4-row-main" },
 							h("span", { className: "mp4-row-head" }, h("span", { className: "mp4-ell mp4-row-title" }, t.title),
 								t.computer ? h("span", { className: "mp4-row-pc", title: `在「${pc ? pc.name : "你的电脑"}」上做`, "aria-label": `在${pc ? pc.name : "你的电脑"}上做` }, h(Icon, { name: "monitor", size: 14 }), h("i", { className: "mp4-row-pc-dot" })) : null),
-							line ? h("span", { className: "mp4-ell mp4-row-now" }, line) : null),
-						h(TaskProgress, { thread: t }),
+							line ? h("span", { className: (brief.written ? "mp4-row-now mp4-row-brief" : "mp4-ell mp4-row-now") }, line) : null,
+							brief.waiting ? h("span", { className: "mp4-row-wait" }, h("b", null, "等你"), h("span", null, brief.waiting)) : null,
+							h(TaskBar, { bar: brief.bar })),
+						brief.bar ? null : h(TaskProgress, { thread: t }),
 						h("span", { className: "mp4-time mp4-muted" }, t.updatedAt ? shortAgo(t.updatedAt) : "")),
+					brief.milestones.length ? h("button", { type: "button", className: "mp4-tms-toggle", "aria-expanded": open, onClick: () => flip(t.id) },
+						open ? "收起进展" : `进展 · ${brief.milestones.length} 个节点`, h("span", { className: "mp-sec-chev" + (open ? " mp-sec-chev-on" : "") }, h(Icon, { name: "chevron", size: 12 }))) : null,
+					open ? h(TaskMilestones, { items: brief.milestones, next: brief.next }) : null,
 					h(TaskOutputs, { project, files: outs, seen, markSeen, onMore: () => onOpen(t.id) }));
 			};
 			// Grouped by what each task needs, as Claude Projects groups its threads; each heading folds its group.
@@ -3195,6 +3264,7 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tgroups" },
 				project.threads.length ? h("label", { className: "mp4-tsearch" }, h(Icon, { name: "search", size: 16 }),
 					h("input", { type: "search", value: q, placeholder: "搜索任务", "aria-label": "搜索任务", onChange: e => setQ(e.target.value) })) : null,
+				q.trim() ? null : h(ProjectGlance, { project }),
 				h(RecentFiles, { project, sessionId, folded, toggle, seen, markSeen, onFiles }),
 				groups.map(g => h("section", { key: g.key, className: "mp4-tgroup" },
 					h("button", { type: "button", className: "mp4-tgroup-head", "aria-expanded": !folded.has(g.key), onClick: () => toggle(g.key) },
@@ -3263,7 +3333,9 @@ window.__ModuleLoader__.load({
 			const teamNow = thread.teamEnabled === true ? "开启" : thread.teamEnabled === false ? "关闭" : "跟随执行者";
 			const teamWas = team ? (team.enabled === true ? "开启" : team.enabled === false ? "关闭" : "跟随执行者") : null;
 			const teamText = team ? `团队协作：${teamNow}` + (team.note ? `（派单时${teamWas === teamNow ? "" : `${teamWas}，`}${team.note}）` : "") : null;
-			return { mode, team: teamText, objective: text(packet.objective), rows: rows.filter(([, values]) => values.length),
+			const agent = thread.agentMode && typeof thread.agentMode === "object" && typeof thread.agentMode.label === "string" ? thread.agentMode : null;
+			const agentText = agent ? `${agent.label}（${agent.note || agent.reason || (agent.source === "explicit" ? "派单指定" : "自动选择")}）` : null;
+			return { mode, team: teamText, agentMode: agentText, objective: text(packet.objective), rows: rows.filter(([, values]) => values.length),
 				context: new Set(list(packet.contextSourceIds)), sources: list(packet.sourceIds).length, modeSources };
 		}
 		/** Never infer permission to retry from a failed turn: only the driver knows the unread checkpoint. */
@@ -3315,6 +3387,7 @@ window.__ModuleLoader__.load({
 				packet?.rows.map(([label, values]) => h("div", { key: label, className: "mp4-says" }, h("strong", null, label),
 					values.map((value, i) => h("div", { key: i }, value)))),
 				packet?.team ? h("div", { className: "mp4-says mp4-task-team" }, h("strong", null, "协作："), packet.team) : null,
+				packet?.agentMode ? h("div", { className: "mp4-says mp4-task-team" }, h("strong", null, "Agent 模式："), packet.agentMode) : null,
 				packet?.sources ? h("strong", { className: "mp4-says" }, `派单来源：${packet.sources} 条消息`) : null,
 				(packet ? asked : asked.slice(-2)).map(m => h("figure", { key: m.id, className: "mp4-quote", style: { overflowWrap: "anywhere" } },
 					h("blockquote", null, h(Clamp, { text: m.text })),
@@ -3331,7 +3404,7 @@ window.__ModuleLoader__.load({
 				related ? h("button", { type: "button", className: "mp4-setrow", onClick: () => openTask(project.id, related) }, h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, `接续「${related.title}」`)), h(Icon, { name: "chevron", size: 14 })) : null) : null;
 			// Promote the existing model controls on a stop rather than opening a second, independent picker.
 			const runner = h("details", { key: thread.id, className: "mp4-setfold", open: Boolean(recovery && !recovery.unavailable) },
-				h("summary", null, h("span", { className: "mp4-setline-k" }, "执行"), h("span", { className: "mp4-setline-v" }, recovery && !recovery.unavailable ? "调整模型或继续" : "模型与接手")),
+				h("summary", null, h("span", { className: "mp4-setline-k" }, "执行"), h("span", { className: "mp4-setline-v" }, recovery && !recovery.unavailable ? "调整模型或继续" : `${thread.agentMode?.label ? thread.agentMode.label + " · " : ""}模型与接手`)),
 				h("div", { className: "mp4-setfold-body" }, h(TaskRunner, { project, thread, recovery })));
 			return h(React.Fragment, null,
 				showTitle && !inTask ? h("div", { className: "mp4-detail-head" }, h("span", { className: "mp4-k" }, project.name), h("h2", null, thread.title || "任务")) : null,
@@ -3713,6 +3786,9 @@ window.__ModuleLoader__.load({
 			const computers = snap.computers || [], place = thread.computer ?? null, pc = place ? computers.find(c => c.id === place) : null, host = snap.hostName || "总台";
 			const here = id => id === "dsh" ? true : place ? Boolean(pc && pc.executors[id]) : Boolean(runtimes[id]);
 			const closed = thread.state === "done" || thread.resolved, running = thread.status === "running", held = thread.held;
+			const agentMode = thread.agentMode && typeof thread.agentMode === "object" && typeof thread.agentMode.label === "string" ? thread.agentMode : null;
+			const agentSource = agentMode ? ({ explicit: "派单指定", fallback: "自动回退", legacy: "旧任务默认", auto: "自动选择" }[agentMode.source] || "自动选择") : "";
+			const agentNote = agentMode ? (agentMode.note || agentMode.reason || undefined) : undefined;
 			const call = async (op, body) => {
 				setError(null);
 				try { await taskCommand(project.id, thread, op, body); }
@@ -3727,7 +3803,7 @@ window.__ModuleLoader__.load({
 			const menuOf = id => place ? (pc && pc.executors[id] && pc.executors[id].models ? { default: null, choices: pc.executors[id].models.map(m => ({ id: m, name: m })) } : null) : menus[id];
 			const runnerModelName = id => { const m = menuOf(id), v = m ? pickedFor(id) || m.default : ""; return v ? ((m.choices || []).find(c => c.id === v) || {}).name || v : ""; };
 			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) + effortTag(groups, current) : (bound || next) !== "dsh" && runnerModelName(bound || next) ? " " + runnerModelName(bound || next) : "") + (pc ? `，在「${pc.name}」上` : "");
-			if (closed) return h(Section, { label: "执行" }, h("p", { className: "mp4-muted" }, `由 ${used} 执行，任务已结束`), thread.handoff ? h("p", { className: "mp4-muted mp4-note" }, handoffNote(thread.handoff)) : null);
+			if (closed) return h(Section, { label: "执行" }, h("p", { className: "mp4-muted" }, `由 ${used} 执行，任务已结束`), agentMode ? h("p", { className: "mp4-muted mp4-note", title: agentNote }, `Agent 模式：${agentMode.label}（${agentSource}）`) : null, thread.handoff ? h("p", { className: "mp4-muted mp4-note" }, handoffNote(thread.handoff)) : null);
 			const key = sel => modelKey(sel);
 			const efforts = modelEfforts(groups, current), effort = current && current.reasoningEffort ? current.reasoningEffort : "";
 			const catalogKnown = Boolean(catalog?.groups?.length);
@@ -3774,6 +3850,7 @@ window.__ModuleLoader__.load({
 					h("option", { value: "" }, host), computers.map(c => h("option", { key: c.id, value: c.id }, c.name + (c.online ? (c.paused ? "（已暂停）" : "") : "（没连上）"))), place && !pc ? h("option", { value: place }, "已移除的电脑") : null)) : null,
 				row("harness", "执行方式", h("select", { className: "mp4-agent-select mp4-setline-select", value: next, disabled: busy, "aria-label": "用什么执行", onChange: e => call("setTaskRunner", { provider: e.target.value }) },
 					Object.keys(EXECUTOR_NAMES).filter(id => place ? here(id) || id === next || id === "codex" || id === "claude" : listedRunner(id, runtimes, next)).map(id => h("option", { key: id, value: id, disabled: !here(id) && next !== id }, EXECUTOR_NAMES[id] + (here(id) ? "" : place ? "（那台电脑没装）" : "（这台机器没装）"))))),
+				agentMode ? row("agent-mode", "Agent 模式", h("span", { className: "mp4-setline-v", title: agentNote }, next === "dsh" ? `${agentMode.label} · ${agentSource}` : `${agentMode.label}（仅 DSH 使用）`)) : null,
 				models ? row("model", "模型", models) : outsideModels ? row("model", "模型", outsideModels) : null,
 				effortControl ? row("effort", "思考强度", effortControl) : null,
 				teamControl,
@@ -7368,6 +7445,17 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-trow{display:flex;flex-direction:column;border-radius:var(--dsw-radius-sm,8px)}.mp4-trow-on>.mp4-row{background:var(--mp4-on)}.mp4-trow .mp4-row-now{color:var(--mp4-fg3)}
 .mp4-row-head{display:flex;align-items:center;gap:8px;min-width:0}.mp4-row-head .mp4-row-title{flex:0 1 auto}
 .mp4-row-pc{position:relative;flex:none;display:inline-flex;color:var(--mp4-fg3)}.mp4-row-pc-dot{position:absolute;right:-4px;top:-4px;width:8px;height:8px;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4176e6);box-shadow:0 0 0 2px var(--dsw-alias-bg-base,#fff)}
+.mp4-trow .mp4-row-now.mp4-row-brief{color:var(--mp4-fg2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mp4-row-wait{display:flex;gap:8px;min-width:0;margin:4px 0 0;padding:0 8px;border-radius:var(--dsw-radius-xs,4px);border-left:2px solid var(--dsw-alias-state-business-primary,#4176e6);background:var(--dsw-alias-state-business-tertiary,rgba(65,118,230,.08));font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-row-wait>b{flex:none;font-weight:500;color:var(--dsw-alias-state-business-primary,#4176e6)}.mp4-row-wait>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-tbar{display:flex;align-items:center;gap:8px;min-width:0;margin:4px 0 0;font-size:14px;line-height:24px;color:var(--mp4-fg3);font-variant-numeric:tabular-nums}.mp4-tbar-track{flex:none;position:relative;width:64px;height:4px;border-radius:999px;background:var(--mp4-hair2);overflow:hidden}.mp4-tbar-track>i{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:var(--dsw-alias-state-business-primary,#4176e6)}.mp4-tbar-text{min-width:0}
+.mp4-tms-toggle{all:unset;box-sizing:border-box;cursor:pointer;align-self:flex-start;display:inline-flex;align-items:center;gap:4px;margin:0 0 4px 36px;padding:0 8px;border-radius:var(--dsw-radius-sm,8px);font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-tms-toggle:hover{background:var(--mp4-hover);color:var(--mp4-fg2)}.mp4-tms-toggle:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6)}
+.mp4-tline-ms{list-style:none;margin:0 8px 8px 36px;padding:4px 0 4px 8px}.mp4-tms{position:relative;display:flex;gap:8px;align-items:baseline;padding:0 0 8px 16px;font-size:14px;line-height:24px;color:var(--mp4-fg2)}.mp4-tms::before{content:"";position:absolute;left:3.5px;top:16px;bottom:-4px;border-left:1px solid var(--mp4-hair2)}.mp4-tms-last::before,.mp4-tms-next::before{display:none}.mp4-tms-dot{position:absolute;left:0;top:8px;width:8px;height:8px;border-radius:999px;box-sizing:border-box;border:1.5px solid var(--mp4-fg3);background:var(--dsw-alias-bg-base,#fff)}.mp4-tms-latest .mp4-tms-dot{border-color:var(--dsw-alias-state-business-primary,#4176e6);background:var(--dsw-alias-state-business-primary,#4176e6)}.mp4-tms-next{color:var(--mp4-fg3)}.mp4-tms-next .mp4-tms-dot{border-style:dashed}.mp4-tms-text{flex:1;min-width:0}.mp4-tms-latest{color:var(--mp4-fg)}.mp4-tms-time{flex:none;color:var(--mp4-fg3);font-variant-numeric:tabular-nums}
+.mp4-glance{display:flex;flex-direction:column;gap:4px;margin:0 0 8px;padding:12px 16px;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2)}.mp4-glance-head{display:flex;align-items:center;gap:8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-glance-wait{padding:0 8px;border-radius:999px;background:var(--dsw-alias-state-business-tertiary,rgba(65,118,230,.08));color:var(--dsw-alias-state-business-primary,#4176e6);font-weight:500}.mp4-glance-time{margin-left:auto;font-variant-numeric:tabular-nums}.mp4-glance-text{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg)}
+.mp4-trow-outs{position:relative;display:flex;gap:8px;margin:4px 8px 12px 36px}.mp4-trow-outs::before{content:"";position:absolute;left:-21px;top:-16px;width:16px;height:56px;border-left:1px solid var(--mp4-hair2);border-bottom:1px solid var(--mp4-hair2);border-bottom-left-radius:8px}
+.mp4-trow-out{all:unset;box-sizing:border-box;cursor:pointer;position:relative;display:block;flex:0 1 128px;min-width:64px;margin:0;padding:0;overflow:hidden;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg))}.mp4-trow-out:hover{background:var(--mp4-hover)}.mp4-trow-out:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6)}
+.mp4-trow-out .mp4-thumb{height:80px;border:0;border-radius:0;background:transparent}.mp4-trow-out .mp4-thumb-none{background:var(--mp4-hover)}
+.mp4-trow-out .mp4-thumb-none{align-items:flex-start;justify-content:space-between;padding:8px}.mp4-thumb-none>.mp4-ell{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-trow-out-more>.mp4-thumb{opacity:.35}.mp4-trow-out-more>.mp4-thumb>*{visibility:hidden}.mp4-trow-out-plus{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
 @media (hover:none),(pointer:coarse){
 .mp4-filecard-actions{position:static;opacity:1;pointer-events:auto;transform:none;box-shadow:none;background:transparent;padding:0 10px 8px;justify-content:flex-end;gap:8px}
 .mp4-filecard-act{width:32px;height:32px}
@@ -7851,7 +7939,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.apply = apply;
 		exports.inject = inject;
 		exports.executionRows = executionRows;
-		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.mediaKind = mediaKind; exports.isPdfPath = isPdfPath; exports.isNativeDocPath = isNativeDocPath; exports.sessionResourceAddress = sessionResourceAddress; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelEfforts = modelEfforts; exports.modelListed = modelListed; exports.sameStoredSelection = sameStoredSelection; exports.effortTag = effortTag; exports.modelKey = modelKey; exports.samePick = samePick; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK;
 		exports.createRevisionFeed = createRevisionFeed;

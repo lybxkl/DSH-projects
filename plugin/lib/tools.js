@@ -15,6 +15,7 @@ import { MATERIAL_TEXT_MAX_BYTES, decodeText, materialView, findMaterial, projec
 import { addComputerTools, askComputer } from './computer-tools.js'
 import { folderName } from './folders.js'
 import { placeOf } from './computers.js'
+import { AGENT_MODE_REQUESTS, AGENT_MODE_HINTS } from './agent-mode.js'
 
 const STRING_OUT = {
   schema: { type: 'string' },
@@ -366,13 +367,14 @@ export function createTools({ defineTool, store, driver, actions, files, materia
 
   add('coordinator', {
     name: 'open_thread',
-    description: '协调员开新任务，返回任务 id、实际模式和材料回执。先查 list_threads，同一目标补充用 message_thread；已合并或执行者已移出的任务另开后续。',
+    description: '协调员开新任务，返回任务 id、任务性质、Agent 执行模式和材料回执。先查 list_threads，同一目标补充用 message_thread；已合并或执行者已移出的任务另开后续。每次派单都要考虑用哪种 DSH Agent 执行模式（agent_mode）：按 agent_mode 参数说明里的选择顺序填写，拿不准填 auto 或省略。',
     parameters: {
       title: { type: 'string', required: true, description: '线程标题：动词开头、三到十个字，说清目标。' },
       assignee: { type: 'string', description: '一般不填，任务交给项目的执行者。只有用户点名接着用老任务的执行者（比如「还让工程师做」）时，才填那个名字。' },
       brief: { type: 'string', required: true, description: '任务一句话：要交付什么。这句话会原样显示给项目主人，不要写「用户」；提到要他决定的事时省略主语（例：「先出两个风格方向，拍板后再定稿」）。' },
       note: { type: 'string', description: '开任务时对执行者说的一句话（任务边界、额外约束或顺序），会显示在项目对话里，不用再以 @ 谁开头；不要写成「选工程师：…」的选人批注，不要复述用户原话。' },
-      mode: { type: 'string', enum: DISPATCH_MODES, description: '任务性质：analysis 分析、review 审查、research 调研、implementation 实施、document 文档、execution 执行、continuation 接续。只表示任务目的，不改变权限；文件与命令权限跟随 DSH 会话自己的权限设置。' },
+      mode: { type: 'string', enum: DISPATCH_MODES, description: '任务性质：analysis 分析、review 审查、research 调研、implementation 实施、document 文档、execution 执行、continuation 接续。只表示任务目的，不是 DSH Agent 执行模式（执行模式用 agent_mode）；不改变权限，文件与命令权限跟随 DSH 会话自己的权限设置。' },
+      agent_mode: { type: 'string', enum: AGENT_MODE_REQUESTS, description: `这个任务用哪种 DSH Agent 执行模式（创建后固定，不能中途切换；和任务性质 mode 不同）。本项目只集成三种：standard 标准模式（${AGENT_MODE_HINTS.standard}）、ptc PTC 模式（${AGENT_MODE_HINTS.ptc}）、cordis 创造模式（${AGENT_MODE_HINTS.cordis}）；极简 minimal 和聊天 chat 未启用，禁止填写，用户点名时如实说明只支持这三种并按规则选实际模式。选择顺序（同时命中按此顺序）：① 用户明确指定三种之一；② 涉及桌面控制（open_thread 填了 computer 在用户电脑上做，或任务需要看屏幕、操作鼠标键盘、点击输入、打开应用/窗口/弹窗、切换窗口等桌面 GUI 操作）优先 ptc，除非①明确指定其他模式；③ 跑分、基准、对照测试、多个模型横评/评测一律 standard；④ 任务核心是定制 DSH 本身（编写/创建/修改/安装/验证 DSH 插件、工具、服务、界面入口，或创建保存自定义预设/模式）用 cordis；⑤ 任务核心是程序化工具调用（PTC），或大量工具返回数据需在程序中批量筛选、计算、聚合用 ptc；⑥ 其余日常干活、分析、写作、资料整理、探索多方案、做原型、写脚本批量处理默认 standard。注意 PTC 是 Programmatic Tool Calling（程序化工具调用），不是过程留痕模式；标准模式也能编程、写脚本和批量处理，不要因为项目助理自己用 PTC、任务长、批量、脚本或工具多就选 ptc，速度/token 也不保证更优。普通项目开发、探索或原型不是创造模式；只是查 DSH 文档、修现有插件兼容问题或使用插件管理用 standard。涉及桌面控制时优先 ptc；拿不准（非桌面控制）填 auto 或省略，平台按同一规则自动选。回执和任务卡显示实际生效模式；显示回退、不可用或失败时按实际结果转告用户，不要声称用了未生效的模式，旧任务没有记录不要编造。` },
       scope: { type: 'string', description: '明确涉及的对象和范围。' },
       constraints: { type: 'array', items: { type: 'string' }, description: '不可越过的边界，含禁止操作。' },
       acceptance: { type: 'array', items: { type: 'string' }, description: '明确给出的验收条件。' },
@@ -381,16 +383,28 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       cite_message_ids: CITES,
       related_thread_id: { type: 'string', description: '后续任务的来源线程 id；属于同一项目。原线程保持原状态与交付。' },
       team: { type: 'string', enum: ['auto', 'on', 'off'], description: '这个任务要不要开启智能体团队协作。默认 auto：按项目设置和任务复杂度决定——多模块、长说明、多条验收、带多份材料、涉及重构迁移这类大活会开启，其余跟随执行者的设置。任务明显是一个人就能做完的小事填 off；明显要拆开并行做的大工程填 on。' },
-      ...(computers ? { computer: { type: 'string', description: '在他自己的哪台电脑上做，填电脑名（先 list_computers 看）。要动他的电脑的事（装软件、打开程序、操作屏幕、改那台上的东西）才填：他点名了哪台就填哪台，并把那句原话放进 cite_message_ids；没点名就填他现在在用的那台。和他的电脑无关的事不填。' } } : {}),
+      ...(computers ? { computer: { type: 'string', description: '在他自己的哪台电脑上做，填电脑名（先 list_computers 看）。要动他的电脑的事（装软件、打开程序、操作屏幕、改那台上的东西）才填：他点名了哪台就填哪台，并把那句原话放进 cite_message_ids；没点名就填他现在在用的那台。和他的电脑无关的事不填。在这种任务上 agent_mode 优先填 ptc（用户明确指定其他模式除外）。' } } : {}),
     },
     output: STRING_OUT,
     async execute(args, exec) {
       const { project, key } = caller(exec)
       if (key !== COORDINATOR) throw new Error('只有协调员能开线程')
       const sent = actions.openThread(project, args, { agentId: exec.agent.id, callId: exec.callId })
+      // A new task's preset is checked here as well as at Session creation, so its receipt carries the actual
+      // fallback instead of promising a preset this DSH cannot mount. A task that already has a Session is left alone.
+      let modeProblem = null
+      if (sent.agentMode && typeof driver.prepareTaskAgentMode === 'function' && !project.sessions.has(workerKey(sent.threadId))) {
+        try {
+          const actual = await driver.prepareTaskAgentMode(project, sent.threadId)
+          if (actual) sent.agentMode = actual
+        } catch (error) { modeProblem = error?.message || String(error) }
+      }
       platform(exec); replied(exec)
       const receipt = sent.repeated ? '已复用任务（未重复派发）' : '已开任务'
-      return `${receipt} ${sent.threadId}「${args.title}」，交给${sent.assignee}${sent.computer ? `，在「${sent.computer}」上做` : ''}，模式 ${sent.mode}${sent.team?.note ? `，${sent.team.note}` : ''}${dispatchNote(sent)}。任务在右侧「项目任务」和左边栏里。`
+      const modeInfo = sent.agentMode ? `，Agent 模式 ${sent.agentMode.label}（${sent.agentMode.note}）` : ''
+      const base = `${receipt} ${sent.threadId}「${args.title}」，交给${sent.assignee}${sent.computer ? `，在「${sent.computer}」上做` : ''}，模式 ${sent.mode}${modeInfo}${sent.team?.note ? `，${sent.team.note}` : ''}${dispatchNote(sent)}。`
+      if (modeProblem) return `${base}但当前没有可用的 Agent 模式：${modeProblem}。请调整 DSH 模式后再重试，或如实告知用户这个任务暂时无法开始。`
+      return `${base}任务在右侧「项目任务」和左边栏里。`
     },
   })
 
@@ -401,7 +415,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
       thread_id: { type: 'string', required: true },
       text: { type: 'string', required: true },
       cite_message_ids: CITES,
-      mode: { type: 'string', enum: DISPATCH_MODES, description: '仅协调员在用户明确变更任务性质时填，须引用本轮新原话。只改变任务目的标签，不改变权限。' },
+      mode: { type: 'string', enum: DISPATCH_MODES, description: '仅协调员在用户明确变更任务性质时填，须引用本轮新原话。只改变任务目的标签，不改变权限；这不是 DSH Agent 执行模式，执行模式在任务创建时固定，不能在这里更换。' },
     },
     output: STRING_OUT,
     async execute(args, exec) {
@@ -812,7 +826,7 @@ export function createTools({ defineTool, store, driver, actions, files, materia
     })
   }
 
-  if (computers) addComputerTools({ add, caller, platform, turnOf: exec => driver.turnOf(exec.agent.id), computers, actions, files, attachments, TEXT: STRING_OUT })
+  if (computers) addComputerTools({ add, caller, platform, turnOf: exec => driver.turnOf(exec.agent.id), computers, actions, files, attachments, modelOf: exec => driver.modelOf?.(exec.agent.id) ?? null, modelSupport: exec => driver.imageSupport?.(exec.agent) ?? null, TEXT: STRING_OUT })
   if (devices) {
     const callDevice = async (exec, args, op, input) => {
       if (typeof exec.callId !== 'string' || !exec.callId) throw new Error('设备操作需要稳定的工具调用身份')

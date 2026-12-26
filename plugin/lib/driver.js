@@ -24,6 +24,7 @@ import { defaultFolder, folderName } from './folders.js'
 import { cutNotice, placeOf } from './computers.js'
 import { normalizeStopError, recordStop } from './anomaly.js'
 import { WorkspaceLeases } from './workspace-lease.js'
+import { agentModeOf, agentPresetLabel, fallbackAgentMode, legacyAgentMode, resolveAgentPreset } from './agent-mode.js'
 
 const DEBOUNCE_MS = 250
 /** A change of executor goes out after a moment, so the model or computer picked right after it counts from the first round. */
@@ -885,6 +886,28 @@ export class Driver {
     return job
   }
 
+  /** Resolve and record the preset a new task Session will run under; a missing choice falls back visibly. */
+  async agentPresetChoice(project, thread) {
+    const stored = agentModeOf(thread)
+    const previous = stored ?? legacyAgentMode()
+    const selected = await resolveAgentPreset(this.ctx.get?.('agentPresets'), previous.preset)
+    let mode = previous
+    if (selected.preset !== previous.preset) {
+      mode = fallbackAgentMode(previous, selected.preset, `这台 DSH 没有可用的${agentPresetLabel(previous.preset)}`)
+      this.store.append(project.id, { type: 'thread.agent_mode', threadId: thread.id, agentMode: mode, reason: 'host-preset-fallback' })
+    } else if (stored === null) {
+      this.store.append(project.id, { type: 'thread.agent_mode', threadId: thread.id, agentMode: mode, reason: 'legacy-default' })
+    }
+    return { preset: selected.preset, mode }
+  }
+
+  /** Resolve availability while the opening receipt is still being built, before the task's first wake. */
+  async prepareTaskAgentMode(project, threadId) {
+    const thread = threadId ? project.threads.get(threadId) : undefined
+    if (!thread || project.sessions.has(workerKey(thread.id))) return thread?.agentMode ?? null
+    return (await this.agentPresetChoice(project, thread)).mode
+  }
+
   async ensureAgentOnce(project, key) {
     const controller = this.controller
     const thread = key.startsWith('w:') ? project.threads.get(key.slice(2)) : undefined
@@ -922,23 +945,29 @@ export class Driver {
     const assignee = this.assigneeOf(project, key)
     const member = project.members.find(m => m.id === assignee)
     const sessionId = `session-${randomUUID()}`
+    // A task's DSH preset is fixed when its Session is created. Old tasks that never recorded one start in standard
+    // instead of inheriting the profile's PTC default; a missing preset falls back on this host with the reason stored.
+    let agentPreset = member?.preset
+    if (thread !== undefined) agentPreset = (await this.agentPresetChoice(project, thread)).preset
     // Bind before creation so the agent/created hook already knows this is a project session.
     this.store.append(project.id, {
       type: 'session.bound', key, sessionId, node: 'local', assignee,
       generation: (binding?.generation ?? 0) + 1, continuity: binding !== undefined,
       configRevision: project.configRevision ?? 0,
+      ...(agentPreset ? { agentPreset } : {}),
     })
     const workspaceId = await this.workspaceFor(project, thread)
     const created = await controller.create({
       sessionId,
       ...(workspaceId !== undefined ? { workspaceId } : thread?.workspace?.cwd || project.cwd ? { cwd: thread?.workspace?.cwd ?? project.cwd } : {}),
-      ...(member?.preset ? { agentPreset: member.preset } : {}),
+      ...(agentPreset ? { agentPreset } : {}),
     })
     if (created.sessionId !== sessionId) {
       this.store.append(project.id, {
         type: 'session.bound', key, sessionId: created.sessionId, node: 'local', assignee,
         generation: (binding?.generation ?? 0) + 1, continuity: binding !== undefined,
         configRevision: project.configRevision ?? 0,
+        ...(agentPreset ? { agentPreset } : {}),
       })
     }
     const resolved = await controller.resolveAgent(created.sessionId)
@@ -1014,22 +1043,28 @@ export class Driver {
     }
   }
 
-  /** Whether the route this session currently runs on can actually see a picture. Unknown refuses. */
-  async imageCapable(agent) {
+  /** The actual model route of an agent and whether it accepts images; null when that cannot be established. */
+  async imageSupport(agent) {
     try {
-      if (!agent?.session) return false
+      if (!agent?.session) return null
       const routed = agent.session.requestHeader?.()?.config
       const current = this.currentModel(agent)
       const provider = current?.provider ?? routed?.provider ?? agent?.options?.provider
       const model = current?.model ?? routed?.model ?? agent?.options?.model
-      if (!provider || !model) return false
+      if (!provider || !model) return null
       const llm = this.ctx.get('llm')
-      if (!llm) return false
+      if (!llm) return null
       const info = await llm.resolveModelInfo(provider, model)
-      return Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
+      if (!Array.isArray(info?.inputModalities)) return null
+      return { provider, model, canSeeImages: info.inputModalities.includes('image') }
     } catch {
-      return false
+      return null
     }
+  }
+
+  /** Whether the route this session currently runs on can actually see a picture. Unknown refuses. */
+  async imageCapable(agent) {
+    return (await this.imageSupport(agent))?.canSeeImages === true
   }
 
   /**

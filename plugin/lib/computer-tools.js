@@ -101,7 +101,7 @@ export async function changeSetup(computers, { place, name, what, path, folder, 
   return `他点了允许，已经配好：「${name}」${plan.say}。接着做。`
 }
 
-export function addComputerTools({ add, caller, platform, turnOf = () => undefined, computers, actions, files, attachments, TEXT }) {
+export function addComputerTools({ add, caller, platform, turnOf = () => undefined, computers, actions, files, attachments, modelOf = () => null, modelSupport = async () => null, TEXT }) {
   /** `hands: true` is DSH's own; `'look'` is for whoever carries the task out. */
   const HANDS = { hands: true }, LOOK = { hands: 'look' }
   const baseOf = (project, place) => ({ folder: project.computers?.get(place)?.folderId ?? null, project: { id: project.id, name: folderName(project) } })
@@ -326,7 +326,19 @@ export function addComputerTools({ add, caller, platform, turnOf = () => undefin
         render: (_args, value) => [{ type: 'text', text: value.text }, { type: 'image', attachment: value.image }],
       },
       async execute(_args, exec) {
-        const to = target(exec)
+        const to = target(exec), model = modelOf(exec)
+        // The explicit provider list is authoritative; otherwise ask the model catalogue about the actual route of
+        // this agent (not the global default, which may belong to a different model). Unknown capability stays allowed.
+        let support = null
+        try { support = await modelSupport(exec) } catch { support = null }
+        // `modelOf` falls back to the global default when a session has not been seen yet; when the actual route is
+        // known, trust that route's provider instead of blaming a different default provider.
+        const actualProvider = support?.provider ?? model?.provider
+        const forcedTextOnly = !!(actualProvider && computers.textOnly?.has(actualProvider))
+        if (forcedTextOnly || support?.canSeeImages === false) {
+          const used = support?.model ?? (forcedTextOnly ? model?.model : null) ?? '当前模型'
+          throw new Error(`现在用的模型（${used}）看不了图，截了屏你也看不到。告诉用户：在这个任务的模型菜单里换成能看图的视觉模型（例如 Gemini 3.8 Flash），换好再接着做`)
+        }
         if (computers.connected(to.place) && computers.info(to.place)?.screen === false) throw new Error(`「${to.name}」现在不让看屏幕。用 computer_setup（what 填 screen_on）请他点一下允许，点了就能看`)
         const data = await ask(to, 'look', {}, 60_000)
         const image = await attachments().saveImage({ data: Buffer.from(data.data, 'base64'), mediaType: data.type, name: 'screen.' + (data.type === 'image/png' ? 'png' : 'jpg') })

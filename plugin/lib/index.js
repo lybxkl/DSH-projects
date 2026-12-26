@@ -58,6 +58,7 @@ import { computerNote, hereNote } from './computer-tools.js'
 import { computerLook } from './computer-look.js'
 import { Shots } from './shots.js'
 import { BoardDigest } from './board-digest.js'
+import { ThreadProgress } from './thread-progress.js'
 import { ExternalRuntime } from './external-runtime.js'
 import { Materials } from './materials.js'
 import { registerNativeInbox } from './native-inbox.js'
@@ -175,6 +176,8 @@ export function apply(ctx, config = {}) {
       hub.computers.noteText = (project, key) => computerNote(hub.computers, project, key)
       hub.computers.hereText = role => hereNote(hub.computers, role)
       hub.computers.onReady = id => driver.computerReady(id)
+      // Models that cannot see pictures (2026-12-15): computer_look refuses on them instead of sending a picture that is dropped.
+      hub.computers.textOnly = new Set((Array.isArray(config.textOnlyProviders) ? config.textOnlyProviders : []).filter(p => typeof p === 'string'))
       hub.computers.hostName = typeof config.hostName === 'string' && config.hostName.trim() ? config.hostName.trim().slice(0, 20) : '总台'
       driver.computers = hub.computers
       // This machine is one more place the tasks on the other computers can look at: the project's folder here, and the
@@ -229,6 +232,8 @@ export function apply(ctx, config = {}) {
       everyMs: Number(config.nextStepsMinutes ?? NEXT_STEPS_EVERY_MINUTES) * 60_000 })
     // 待你决定's project paragraphs: a short spoken summary per moving project, rewritten when that project changes.
     hub.boardDigest = new BoardDigest({ hubStore, projects: store, logger: ctx.logger, complete: sideCall('mira-board-digest', 6000) })
+    // 进展摘要: each task's row on the board in plain words, rewritten after the task changed; and a line over the project.
+    hub.threadProgress = new ThreadProgress({ store, logger: ctx.logger, complete: sideCall('mira-thread-progress', 3000) })
     hub.attention = new FeishuAttention({ hubStore, request: reason => hubActions.request(reason) })
     hub.feishuLive = new FeishuLive({ executable: config.feishuCliExecutable })
     ctx.effect(() => () => hub.feishuLive.stop(), 'mira-projects: feishu live')
@@ -236,7 +241,7 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => () => hub.personal.close(), 'mira-projects: personal search index')
     ctx.effect(() => () => retention.close(), 'mira-projects: source retention')
     ctx.effect(() => {
-      const timer = setInterval(() => { try { retention.collect() } catch (error) { ctx.logger.warn('原文保留清理未完成', error) };hub.observations.summarize().catch(error => ctx.logger.warn('观察窗口摘要失败', error));hub.observations.retryImportant().catch(error => ctx.logger.warn('观察重要信号重试失败', error));hub.observations.maintenance.collect().catch(error => ctx.logger.warn('观察图片GC失败', error));hub.history.tick().catch(error => ctx.logger.warn('电脑历史整理失败', error));hub.followups.tick().then(() => hub.attention.tick()).catch(error => ctx.logger.warn('待回复检查失败', error));hub.autoMemory.tick().catch(error => ctx.logger.warn('记忆提炼失败', error));hub.projectIcons.tick().catch(error => ctx.logger.warn('项目图标没选出来', error));hub.dream.tick();hub.nextSteps.tick();hub.boardDigest.tick().catch(error => ctx.logger.warn('看板段落没写成', error)) }, 60_000)
+      const timer = setInterval(() => { try { retention.collect() } catch (error) { ctx.logger.warn('原文保留清理未完成', error) };hub.observations.summarize().catch(error => ctx.logger.warn('观察窗口摘要失败', error));hub.observations.retryImportant().catch(error => ctx.logger.warn('观察重要信号重试失败', error));hub.observations.maintenance.collect().catch(error => ctx.logger.warn('观察图片GC失败', error));hub.history.tick().catch(error => ctx.logger.warn('电脑历史整理失败', error));hub.followups.tick().then(() => hub.attention.tick()).catch(error => ctx.logger.warn('待回复检查失败', error));hub.autoMemory.tick().catch(error => ctx.logger.warn('记忆提炼失败', error));hub.projectIcons.tick().catch(error => ctx.logger.warn('项目图标没选出来', error));hub.dream.tick();hub.nextSteps.tick();hub.boardDigest.tick().catch(error => ctx.logger.warn('看板段落没写成', error));hub.threadProgress.tick().catch(error => ctx.logger.warn('任务进展摘要没写成', error)) }, 60_000)
       timer.unref()
       return () => { clearInterval(timer);hub.observations.close() }
     }, 'mira-projects: observation maintenance')
