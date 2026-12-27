@@ -47,3 +47,15 @@ test('the sidebar 最近 rows are one line, and an empty task list says how a ta
   assert.match(src, /function TasksEmpty\(\)/)
   assert.match(src, /groups\.length \+ archived\.length === 0 \? \(q\.trim\(\) \? h\(\"p\", \{ className: \"mp4-tsearch-none\" \}, `没有找到「\$\{q\.trim\(\)\}」`\) : h\(TasksEmpty\)\)/, 'a search with no match says so; an empty project shows how a task gets there')
 })
+
+test('plugin composer-dock rows keep their intrinsic height inside DSH shrinking composer stack', () => {
+  const css = clientCss(src).replace(/\/\*[\s\S]*?\*\//g, '')
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(m => ({ selectors: m[1].split(',').map(s => s.trim()), body: m[2] }))
+  for (const cls of ['mp4-dock-sugs', 'mp4-dock-notes', 'mp4-dock-asks']) {
+    const classRe = new RegExp('\\.' + cls + '(?![\\w-])')
+    const declarations = rules.filter(r => r.selectors.some(s => classRe.test(s))).flatMap(r => r.body.split(';').map(d => d.trim()).filter(Boolean))
+    const noShrink = declarations.some(d => /^flex\s*:\s*(?:none|0\s+0\s+auto)$/.test(d) || /^flex-shrink\s*:\s*0$/.test(d))
+    assert.ok(noShrink, cls + ' must not shrink inside the host composer stack')
+  }
+  assert.match(css, /\.mp4-sugs\.mp4-dock-sugs\{[^}]*flex-wrap:nowrap[^}]*overflow-x:auto/, 'long suggestion rows stay on one horizontally scrollable line once their height is protected')
+})

@@ -1,16 +1,17 @@
 # DSH-projects 维护交接
 
-更新时间：2026-12-26
+更新时间：2026-12-27
 
 ## 1. 仓库与发布状态
 
-- 当前版本：`0.1.27`（已发布到 `fork/main`，tag 与 Release 见下）
+- 当前版本：`0.1.28`（已发布到 `fork/main`，tag 与 Release 见下）
 - 分支：`main`，跟踪 `fork/main`
-- 最新发布：`v0.1.27`（tag 指向发布提交，见下）
-- 最新 tag：`v0.1.27`
-- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.27
+- 最新发布：`v0.1.28`（tag 指向发布提交，见下）
+- 最新 tag：`v0.1.28`
+- Release：https://github.com/lybxkl/DSH-projects/releases/tag/v0.1.28
 - 发布仓库：`lybxkl/DSH-projects`
 - `origin` 仅作为只读参考仓库，日常发布以 `fork` 为准；本地 `main` 包含到 2026-12-24 为止的 `origin/main`（addc0ba）合并，但没有推送到 `origin`
+- v0.1.28 内容：修复个人助理输入区上方的建议胶囊被压缩裁切：插件注入 DSH composer 输入区的建议、状态便签与待答卡根节点改为 `flex:0 0 auto`，不再被可收缩的纵向 flex 压成细条，超宽建议仍单行横向滚动；新增对应回归测试（见 2.33）
 - v0.1.27 内容：任务看板进展摘要与项目速览、隐藏标签页轮询节流、纯文本模型看图防护；派单按任务选择 DSH Agent 模式（标准/创造/PTC，桌面控制优先 PTC）；角色提示词审计上限调整；并修复摘要撤回内容过滤、编辑指纹、速览刷新/清空、等待计数、规则版本失败计数与看图防护误拦等问题（见 2.31、2.32）
 - v0.1.26 内容：兼容 DSH 0.4.0-alpha.1：两处 `package.json` 的 `engines.dsh` 更新为 `^0.4.0-alpha.1`，Cordis / DSH 相关 peerDependencies 对齐 0.4 安装版本；真实 0.4 隔离加载验证通过并重新启用 profile 中的插件（见 2.30）
 - v0.1.25 内容：测试临时目录隔离与清理（每个测试进程独立沙盒、退出后自动清理，修复 computers 测试清理顺序与子进程残留，并清理本机 Temp 历史残留约 168 MB）；侧栏「最近」新增「查看更多（N）」，默认保留 5 条，展开后显示其余全部对话（见 2.28、2.29）
@@ -576,6 +577,13 @@ DSH 0.3.0-rc.4 自带 `@deepseek-ai/dsh-agent-team`（服务名 `agentTeams`，�
 - 声明更新后，在真实 desktop profile 调用 `plugin_manager set_bundle(dsh-mira-projects, enabled:true)` 返回 `application:"applied"`；最新 `list_plugins` 中 `include:mira-projects` 为 `enabled:true`、`fiberPhase:"active"`，profile 的 bundle 列表已包含 `dsh-mira-projects`。
 
 验证（2026-12-24）：`package-root` 1/1 通过（两处版本 0.1.26、engines、peerDependencies、入口与导出一致）；`npm pack --dry-run` 117 个文件、版本 0.1.26；`git diff --check` 干净。随 v0.1.26 发布。
+### 2.33 修复个人助理输入区建议胶囊被压缩裁切（2026-12-27，v0.1.28）
+
+现象：个人助理会话输入区上方只露出建议胶囊底部一小条，文字被裁掉。DSH 的 composerStack 是纵向可收缩 flex 列；个人助理欢迎标题、工作区行、插件 dock 与输入卡片共同参与分配，插件的建议条为默认 `flex:0 1 auto`，被压到内容高约 8px、外高约 28px，而胶囊本身需要 33px，因此被自身的横向滚动容器纵向裁切。
+
+改动：`plugin/lib/client.js` 的 CSS 增加 `.mp4-dock-sugs,.mp4-dock-notes,.mp4-dock-asks{flex:0 0 auto}`，让插件注入 `conversation.input.dock` 的建议、状态便签和待答卡根节点保持固有高度；超宽建议仍由既有 `nowrap` + `overflow-x:auto` 单行横向滚动。没有改动数据结构、接口或宿主代码。
+
+验证（2026-12-27）：`plugin/test/ui-polish.test.mjs` 新增输入区 dock 不得被压缩的回归断言；`ui-polish` 5/5，连同 `client-navigation`、`navigation`、`task-banner`、`package-root` 共 30/30；`node --check`、`git diff --check` 通过。DSH 个人助理实机（浅色、右栏展开、确认临时调试样式已移除）建议条高 53px，两枚胶囊各高 33px 且中心可点击命中，与输入卡片间距 8px；临时追加长建议后高度仍为 53px、仅横向溢出滚动。
 
 ## 3. 关键数据流
 
@@ -665,6 +673,7 @@ artifact_publish / project_files_write
 ## 5. 验证状态
 
 已验证：
+- 2026-12-27（个人助理输入区建议胶囊被压缩裁切，v0.1.28 发布前）：`ui-polish` **5/5**（新增 dock 防收缩断言）；连同 `client-navigation`、`navigation`、`task-banner`、`package-root` 共 **30/30**；`node --check plugin/lib/client.js`、`git diff --check`、`npm pack --dry-run` 通过；实机确认建议条及胶囊完整显示、无重叠，多枚长建议时单行横向滚动。随 v0.1.28 发布。
 - 2026-12-26（任务进展摘要、项目速览与看图防护，v0.1.27 发布前）：`thread-progress` 与 `look-guard` **16/16**；连同本地模式/派单/材料/驱动/UI/审计测试 24 个文件 **282/282** 通过；`computers.test.mjs` 52 例 **41 通过 / 7 跳过 / 4 既有环境失败**（均为既有 Windows 路径正则、路径分隔符、symlink EPERM 与 WSL 环境问题）；`node --check`、`git diff --check` 通过。
 - 2026-12-26（派单 Agent 模式，v0.1.27 发布前，按官方定位校准为仅标准/创造/PTC 三模式，桌面控制任务优先 PTC；角色提示词审计上限翻倍为 18000/12000/7000 字符，夹具实测 5201/3975/1766）：`agent-mode` **13/13**；相关 20 个测试文件 **241/241** 通过（`agent-mode`、`protocol`、`dispatch-envelope`、`dispatch-context`、`dispatch-materials`、`task-model`、`team-mode`、`driver-reliability`、`task-recovery-ui`、`task-runner`、`client-navigation`、`ui-polish`、`task-banner`、`snapshot-feed`、`prompt-audit`、`parity`、`external-runtime`、`v4-native`、`native-inbox`、`package-root`）；改动文件 `node --check`、`git diff --check` 通过。未提交、未升版。
 - 2026-12-24（DSH 0.4.0-alpha.1 兼容，v0.1.26 发布前）：两处 `package.json` 均为 0.1.26、`engines.dsh: ^0.4.0-alpha.1`、peer 依赖对齐 0.4 实装版本；`package-root` 1/1、`npm pack --dry-run` 117 个文件 / 0.1.26、`git diff --check` 通过；真实 0.4.0-alpha.1 隔离服务加载成功（state / models 路由 200、客户端 bundle 200），真实 desktop profile 启用结果 `applied`，插件行 `enabled:true` / `fiberPhase:active`。
